@@ -281,7 +281,7 @@ claude 每个回合默认起一个 CLI 进程，回合结束即退出；18MB 级
 - `sessions/workspace-admission.ts`：会话入库前的工作区准入闸门，见下节。
 - `sessions/session-worktree-placement.ts`：会话目录的工作树认亲改判，见下节。
 - `sessions/session-project-path-canonicalization.ts`：引擎记录的目录与注册项目为同一目录的两种写法（软链还原）时，会话归并到已注册项目的存储写法，见下节。
-- `mcp/mcp.provider.ts`、`skills/skills.provider.ts`：MCP 与技能的校验/扫描基类；受管技能写入目标由各引擎覆盖 `getGlobalSkillSource()` 决定（claude → `~/.claude/skills`；codex / cursor / zcode / antigravity → `~/.agents/skills`；opencode → `~/.config/opencode/skills`），不覆盖即拒绝写入。
+- `mcp/mcp.provider.ts`、`skills/skills.provider.ts`：MCP 与技能的校验/扫描基类；受管技能写入目标由各引擎覆盖 `getGlobalSkillSource()` 决定（claude → `~/.claude/skills`；codex / cursor / zcode / antigravity → `~/.agents/skills`；opencode → `~/.config/opencode/skills`），不覆盖即拒绝写入。技能扫描按各引擎的发现顺序遍历声明根，同一 `SKILL.md` 经 realpath 还原后只保留首个条目——各家引擎（agy/claude/codex/zcode/opencode）通过软链共享 `~/.agents/skills` 等技能库时，多根重叠不产生重复技能项，与引擎自身按真实路径去重的加载行为一致；列表去重发生在 `SkillsProvider` 一处，斜杠命令菜单与设置页技能列表共用同一接口结果。
 
 Codex 的模型目录由 `codex-models.provider.ts` 通过 `codex-app-server.client.ts` 的连接读取（`model/list` 全分页、过滤隐藏模型、按 id 去重；查询用对话运行时同一份内置 `@openai/codex`）。成功目录缓存五分钟、并发共用一次加载；失败保留最近成功目录、十秒后允许重试；首次加载失败/空目录/格式异常会报错，前端走模型加载失败的重试入口。自定义模型由 `provider-models.service.ts` 合并：同 ID 记录只显示一项（保留用户名称并继承引擎推理强度），删除仅存在于自定义记录中的型号才切回默认型号。
 

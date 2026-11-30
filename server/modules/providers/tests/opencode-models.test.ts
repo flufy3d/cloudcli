@@ -634,3 +634,47 @@ test('readOpenCodeModelContextLimit reads limit.context from the cached catalog'
   );
 
 });
+
+test('OpenCode back-fills an app session effort from the engine variant', async () => {
+  // Sessions created through the Agent API never persisted an effort, so the
+  // app row reads NULL while the engine kept `variant: max`. The active-model
+  // lookup must return that variant and write it back, or the composer opens
+  // on the browser's per-provider default.
+  const tempSessionsDirectory = await mkdtemp(path.join(os.tmpdir(), 'opencode-session-effort-'));
+  const previousDatabasePath = process.env.DATABASE_PATH;
+  try {
+    closeConnection();
+    process.env.DATABASE_PATH = path.join(tempSessionsDirectory, 'auth.db');
+    await initializeDatabase();
+    sessionsDb.createAppSession('app-session-effort', 'opencode', '/tmp/project', 'Effort');
+    sessionsDb.assignProviderSessionId('app-session-effort', 'ses_effort');
+
+    await withOpenCodeHome(
+      (homeDir) => writeOpenCodeSessionDatabase(homeDir, [
+        {
+          id: 'ses_effort',
+          model: JSON.stringify({
+            id: 'deepseek-v4.1-flash',
+            providerID: 'opencode-go',
+            variant: 'max',
+          }),
+        },
+      ]),
+      async (adapter) => {
+        const active = await adapter.getCurrentActiveModel('app-session-effort');
+
+        assert.equal(active.model, 'opencode-go/deepseek-v4.1-flash');
+        assert.equal(active.effort, 'max');
+        assert.equal(sessionsDb.getSessionById('app-session-effort')?.effort, 'max');
+      },
+    );
+  } finally {
+    closeConnection();
+    if (previousDatabasePath === undefined) {
+      delete process.env.DATABASE_PATH;
+    } else {
+      process.env.DATABASE_PATH = previousDatabasePath;
+    }
+    await rm(tempSessionsDirectory, { recursive: true, force: true });
+  }
+});
