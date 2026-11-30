@@ -29,6 +29,7 @@ function createSessionRow(overrides: Record<string, unknown> = {}) {
     model: null,
     effort: null,
     context_window: null,
+    permission_mode: null,
     forked_from_session_id: null,
     worktree_path: null,
     worktree_branch: null,
