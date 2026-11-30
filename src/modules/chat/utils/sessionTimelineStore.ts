@@ -50,6 +50,7 @@ import {
   readFrameSeq,
   readFrameSessionId,
 } from '@shared/protocol/frameNarrowing';
+import type { ChatSubscribedEvent } from '@shared/protocol/frames';
 import {
   isOptimisticPromptRow,
   reconcileOptimisticPrompts,
@@ -133,6 +134,12 @@ export type SessionSlot = {
    */
   realtimeArrivalAnchors: Map<string, string>;
   merged: NormalizedMessage[];
+  /**
+   * @internal Set while a subscribe backlog is being applied: the merge and
+   * the notify wait for the backlog's last frame, so a replay of thousands of
+   * frames costs one merge instead of one per frame.
+   */
+  mergeDeferred?: boolean;
   /** @internal Cache-invalidation refs for computeMerged */
   _lastServerRef: NormalizedMessage[];
   _lastRealtimeRef: NormalizedMessage[];
@@ -162,6 +169,17 @@ const SESSION_HISTORY_REQUEST_TIMEOUT_MS = 30_000;
 const STALE_THRESHOLD_MS = 30_000;
 
 const MAX_REALTIME_MESSAGES = 500;
+
+/** How long a subscribe backlog may stay open before the store stops waiting for its tail. */
+const REPLAY_BACKLOG_TIMEOUT_MS = 3_000;
+
+type ReplayBacklog = {
+  /** The ack's watermark: the last frame of the replay. */
+  untilSeq: number;
+  /** Stale replay: the frames are dropped and REST history reconciles instead. */
+  discard: boolean;
+  timer: number;
+};
 
 function createEmptySlot(): SessionSlot {
   return {
@@ -1021,6 +1039,9 @@ function recordRealtimeArrivalAnchors(slot: SessionSlot): void {
  * (by reference). Returns true if merged was recomputed.
  */
 function recomputeMergedIfNeeded(slot: SessionSlot): boolean {
+  if (slot.mergeDeferred) {
+    return false;
+  }
   if (slot.serverMessages === slot._lastServerRef && slot.realtimeMessages === slot._lastRealtimeRef) {
     return false;
   }
@@ -1188,6 +1209,8 @@ export class SessionTimelineStore {
   /** Retains each open text segment's body and cross-transport identity until it is finalized. */
   private readonly accumulatedStreams = new Map<string, AccumulatedStream>();
   private readonly resumeSeqs = new Map<string, number>();
+  /** The subscribe backlog each session is still receiving (see applyServerEvent). */
+  private readonly replayBacklogs = new Map<string, ReplayBacklog>();
 
   constructor(options: SessionTimelineStoreOptions = {}) {
     this.fetchPage = options.fetchPage ?? requestSessionHistoryPage;
@@ -1195,6 +1218,9 @@ export class SessionTimelineStore {
   }
 
   private notify(sessionId: string): void {
+    if (this.slots.get(sessionId)?.mergeDeferred) {
+      return;
+    }
     if (sessionId === this.activeSessionId) {
       this.notifyListener(sessionId);
     }
@@ -1225,6 +1251,75 @@ export class SessionTimelineStore {
   applyServerEvent(
     msg: ServerEvent,
     options: ApplyServerEventOptions = {},
+  ): ServerEventDirective | null {
+    const sid = readFrameSessionId(msg) || options.fallbackSessionId || null;
+    const frameSeq = readFrameSeq(msg);
+    let backlog = sid ? this.replayBacklogs.get(sid) : undefined;
+    // A newer ack, or a frame past the watermark, means the backlog's tail
+    // never came; close it before applying anything else.
+    if (sid && backlog && (frameSeq === null ? isChatSubscribedEvent(msg) : frameSeq > backlog.untilSeq)) {
+      this.endReplayBacklog(sid);
+      backlog = undefined;
+    }
+    const inBacklog = Boolean(sid && backlog && frameSeq !== null);
+
+    if (inBacklog && backlog!.discard) {
+      // A stale replay starts mid-run and cannot bridge the client's gap; the
+      // ack already asked for a REST refresh, which owns everything up to the
+      // watermark. Applying the window anyway re-streamed hours of a long run,
+      // truncated fragments first, beneath the transcript's real tail.
+      this.noteSeq(sid!, frameSeq!);
+      if (frameSeq! >= backlog!.untilSeq) this.endReplayBacklog(sid!);
+      return null;
+    }
+
+    const resumeSeqBeforeFrame = sid ? this.getResumeSeq(sid) : 0;
+    const directive = this.routeServerEvent(msg, options);
+
+    if (inBacklog && frameSeq! >= backlog!.untilSeq) {
+      this.endReplayBacklog(sid!);
+    } else if (sid && isChatSubscribedEvent(msg)) {
+      this.beginReplayBacklog(sid, msg, resumeSeqBeforeFrame);
+    }
+    return directive;
+  }
+
+  /**
+   * Opens the window of replayed frames a `chat_subscribed` ack announces:
+   * the server sends them right after the ack, up to its watermark.
+   */
+  private beginReplayBacklog(sessionId: string, ack: ChatSubscribedEvent, resumeSeqBeforeAck: number): void {
+    const replayFrom = ack.replayFromSeq ?? resumeSeqBeforeAck + 1;
+    const after = Math.max(resumeSeqBeforeAck, ack.replayAfterSeq ?? 0);
+    if (!ack.isProcessing || replayFrom > ack.lastSeq || ack.lastSeq <= after) {
+      return;
+    }
+    const discard = ack.stale === true;
+    if (!discard) {
+      this.getSlot(sessionId).mergeDeferred = true;
+    }
+    // Backstop for a backlog cut short (dropped socket, trimmed buffer): the
+    // view must not stay frozen waiting for a frame that is not coming.
+    const timer = window.setTimeout(() => this.endReplayBacklog(sessionId), REPLAY_BACKLOG_TIMEOUT_MS);
+    this.replayBacklogs.set(sessionId, { untilSeq: ack.lastSeq, discard, timer });
+  }
+
+  private endReplayBacklog(sessionId: string): void {
+    const backlog = this.replayBacklogs.get(sessionId);
+    if (!backlog) return;
+    window.clearTimeout(backlog.timer);
+    this.replayBacklogs.delete(sessionId);
+    const slot = this.slots.get(sessionId);
+    if (slot?.mergeDeferred) {
+      slot.mergeDeferred = false;
+      recomputeMergedIfNeeded(slot);
+      this.notify(sessionId);
+    }
+  }
+
+  private routeServerEvent(
+    msg: ServerEvent,
+    options: ApplyServerEventOptions,
   ): ServerEventDirective | null {
     const sid = readFrameSessionId(msg) || options.fallbackSessionId || null;
     const provider = options.provider ?? 'claude';
@@ -2127,6 +2222,9 @@ export class SessionTimelineStore {
    * session selected) — a fresh view must not inherit stale fragments.
    */
   resetStreamingState(): void {
+    for (const sessionId of [...this.replayBacklogs.keys()]) {
+      this.endReplayBacklog(sessionId);
+    }
     for (const timer of this.streamTimers.values()) {
       clearTimeout(timer);
     }

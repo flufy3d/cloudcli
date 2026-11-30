@@ -2392,3 +2392,93 @@ test('an id-less frame does not wedge the replay of the frames behind it', () =>
     'the id-less row is the only one dropped',
   );
 });
+
+// ─── Subscribe backlog ──────────────────────────────────────────────────────
+
+function subscribeAck(overrides: Record<string, unknown>) {
+  return {
+    kind: 'chat_subscribed', sessionId: SESSION_ID, streamEpoch: 'gateway-a',
+    isProcessing: true, pendingPermissions: [], timestamp: '2026-11-30T00:00:00Z',
+    ...overrides,
+  } as never;
+}
+
+function replayed(seq: number, extra: Record<string, unknown> = {}) {
+  return {
+    id: `reasoning-${seq}`, sessionId: SESSION_ID, timestamp: '2026-11-30T00:00:00Z',
+    provider: 'opencode', kind: 'thinking', content: `chunk ${seq}`,
+    seq, streamEpoch: 'gateway-a', ...extra,
+  } as never;
+}
+
+test('a stale replay is dropped: REST owns everything up to the watermark, live frames still apply', async () => {
+  // A run longer than the replay buffer answers a fresh page with a window
+  // that starts mid-run. Applying it re-streamed hours of output, truncated
+  // fragments first, beneath the transcript's real tail.
+  const store = new SessionTimelineStore({
+    fetchPage: async () => ({ messages: [msg(1), msg(2)], total: 2, hasMore: false }),
+  });
+  store.setActiveSession(SESSION_ID);
+  await store.fetchFromServer(SESSION_ID, { limit: 100, offset: 0 });
+
+  const ack = store.applyServerEvent(subscribeAck({ lastSeq: 5000, replayFromSeq: 4001, stale: true }));
+  assert.equal(ack?.effect, 'chat_subscribed');
+  for (let seq = 4001; seq <= 5000; seq += 1) {
+    assert.equal(store.applyServerEvent(replayed(seq)), null);
+  }
+  assert.deepEqual(store.getMessages(SESSION_ID).map((row) => row.id), ['m1', 'm2']);
+  assert.equal(store.getResumeSeq(SESSION_ID), 5000);
+
+  store.applyServerEvent(replayed(5001, { content: 'live' }));
+  assert.equal(store.getMessages(SESSION_ID).at(-1)?.content, 'live');
+});
+
+test('a replay backlog merges and notifies once, at its last frame', () => {
+  let notifies = 0;
+  const store = new SessionTimelineStore({ notify: () => { notifies += 1; } });
+  store.setActiveSession(SESSION_ID);
+  store.applyServerEvent(subscribeAck({ lastSeq: 300, replayFromSeq: 1, stale: false }));
+  notifies = 0;
+
+  for (let seq = 1; seq < 300; seq += 1) {
+    store.applyServerEvent(replayed(seq, { id: 'reasoning-0' }));
+  }
+  assert.equal(notifies, 0, 'nothing renders while the backlog is still arriving');
+  store.applyServerEvent(replayed(300, { id: 'reasoning-0' }));
+
+  assert.equal(notifies, 1);
+  const rows = store.getMessages(SESSION_ID);
+  assert.equal(rows.length, 1);
+  assert.ok(rows[0].content?.startsWith('chunk 1chunk 2'));
+  assert.ok(rows[0].content?.endsWith('chunk 300'));
+});
+
+test('a backlog cut short stops deferring the view', () => {
+  vi.useRealTimers(); // an earlier test leaves the system time mocked
+  vi.useFakeTimers();
+  try {
+    let notifies = 0;
+    const store = new SessionTimelineStore({ notify: () => { notifies += 1; } });
+    store.setActiveSession(SESSION_ID);
+    store.applyServerEvent(subscribeAck({ lastSeq: 10, replayFromSeq: 1, stale: false }));
+    store.applyServerEvent(replayed(1));
+    notifies = 0;
+
+    vi.advanceTimersByTime(5_000);
+    assert.equal(notifies, 1);
+    assert.deepEqual(store.getMessages(SESSION_ID).map((row) => row.id), ['reasoning-1']);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('an ack with nothing to replay opens no backlog', () => {
+  let notifies = 0;
+  const store = new SessionTimelineStore({ notify: () => { notifies += 1; } });
+  store.setActiveSession(SESSION_ID);
+  // A fresh page whose running turn has produced nothing yet.
+  store.applyServerEvent(subscribeAck({ lastSeq: 40, replayFromSeq: 41, replayAfterSeq: 40, stale: false }));
+  notifies = 0;
+  store.applyServerEvent(replayed(41));
+  assert.equal(notifies, 1);
+});

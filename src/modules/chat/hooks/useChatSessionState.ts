@@ -508,11 +508,15 @@ export function useChatSessionState({
     if (!selectedSession || !selectedProject || !ws) return;
 
     statusCheckSentAtRef.current.set(selectedSession.id, Date.now());
+    const lastSeq = sessionStore.getResumeSeq(selectedSession.id);
     sendMessage({
       type: 'chat.subscribe',
       sessions: [{
         sessionId: selectedSession.id,
-        lastSeq: sessionStore.getResumeSeq(selectedSession.id),
+        lastSeq,
+        // With no cursor yet, earlier turns come from REST history; only the
+        // running turn is worth replaying.
+        ...(lastSeq === 0 ? { replayScope: 'current_run' } : {}),
       }],
     });
   }, [selectedProject, selectedSession, sendMessage, sessionStore, statusCheckSentAtRef, ws]);

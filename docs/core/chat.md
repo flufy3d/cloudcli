@@ -104,7 +104,7 @@ flowchart TD
 
 ## 断线恢复
 
-- `seq` 由 run registry 按 session 维护单调水位：跨 run 续数、不随缓冲驱逐失效，服务端单方定义，客户端只透传（取 max 对账）。重连后发 `chat.subscribe`（带 `lastSeq`）→ 活跃 run 从缓冲精确补发；ack 带权威 `lastSeq` 与 `stale` 标志——`stale: true` 表示 `lastSeq` 已落在缓冲窗之前（5000 条上限 / 5 分钟保留），客户端补一次 REST 刷新。完成态 run 不 replay，走 REST。刷新后的新页面没有本地游标（`lastSeq: 0`），ack 的 `replayAfterSeq`（= 当前 run 起点）让客户端只补当前回合，长回合不会把整段缓冲从第一条重放；重连仍用已证明的游标，网关代次变化则退回完整重放 + REST 对账。
+- `seq` 由 run registry 按 session 维护单调水位：跨 run 续数、不随缓冲驱逐失效，服务端单方定义，客户端只透传（取 max 对账）。重连后发 `chat.subscribe`（带 `lastSeq`）→ 活跃 run 从缓冲精确补发；ack 带权威 `lastSeq` 与 `stale` 标志——`stale: true` 表示 `lastSeq` 已落在缓冲窗之前（5000 条上限 / 5 分钟保留），客户端补一次 REST 刷新，并**丢弃**随 ack 补发的那段事件（`seq ≤ lastSeq`）——它从 run 中段截起、接不上缺口，照单全收会把几小时的旧输出以碎片开头重新流到真实末尾下方。完成态 run 不 replay，走 REST。刷新后的新页面没有本地游标（`lastSeq: 0`），订阅带 `replayScope: 'current_run'`，ack 的 `replayAfterSeq`（= 当前 run 起点）让服务端只补当前回合；重连仍用已证明的游标，网关代次变化则退回完整重放 + REST 对账。非 stale 的补发积压在 store 里成批应用：合并与通知推迟到水位那一帧只做一次（3 秒兜底），不按帧重算。
 - WS 鉴权用 query token 或 Authorization 头（`websocket-auth.service.ts`）；30s 心跳在 `websocket-server.service.ts`。
 - `websocket_reconnected` 帧是前端 `src/shared/context/WebSocketContext.tsx` 本地合成的，用于各订阅方追赶。
 
