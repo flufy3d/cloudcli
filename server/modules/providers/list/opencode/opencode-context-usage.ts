@@ -39,6 +39,7 @@ import {
   readUsageNumber,
 } from '@/shared/utils.js';
 
+import { readOpenCodeConfiguredModels } from './opencode-config.js';
 import {
   getOpenCodeModelsCachePath,
   readOpenCodeSessionModelKey,
@@ -98,7 +99,9 @@ export function readOpenCodeStepTokens(value: unknown): OpenCodeStepTokens | nul
 /**
  * Context window for one `providerId/modelId` pair.
  *
- * The running engine's own catalog (the models.dev copy in `opencode.db`'s
+ * A `limit.context` the user's OpenCode config declares for the model wins:
+ * the engine applies it over models.dev, and a custom model has no other
+ * source. Otherwise the running engine's own catalog (the models.dev copy in `opencode.db`'s
  * `kv` table) is read first: it is refreshed by the CLI and carries models the
  * legacy `~/.cache/opencode/models.json` file can lack outright — notably free
  * account models such as `opencode-go/beam-free`. That file remains the
@@ -117,6 +120,14 @@ export function readOpenCodeStepTokens(value: unknown): OpenCodeStepTokens | nul
 let openCodeContextWindowCache: { key: string; windows: Map<string, number> } | null = null;
 
 export function resolveOpenCodeContextWindow(providerId: string, modelId: string): number | undefined {
+  // A model declared in the user's OpenCode config: its `limit.context`
+  // overrides models.dev in the engine, and is the only source for a custom
+  // (e.g. local openai-compatible) model.
+  const configuredWindow = readOpenCodeConfiguredModels().get(`${providerId}/${modelId}`)?.contextLimit;
+  if (configuredWindow) {
+    return configuredWindow;
+  }
+
   const catalogWindow = resolveOpenCodeCatalogContextWindow(providerId, modelId);
   if (catalogWindow) {
     return catalogWindow;
