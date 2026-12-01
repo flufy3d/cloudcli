@@ -225,6 +225,7 @@ ZCode 的 `SendMessage` 能把已结束的 agent 复活到后台。引擎把这�
 - **`supportsNativeScheduling` 只是提示位，不参与启停**：CloudCLI 的循环定时任务（`scheduled-jobs`）对所有引擎可用；该位为 true（目前仅 claude 的 CronCreate/ScheduleWakeup）时，任务表单与 composer 重复入口提示"引擎自身也有会话内定时、冲突回合会被跳过"，行为不变。
 - **前端零 provider 分支**：composer/设置页完全按 `GET /api/providers/capabilities` 渲染。首屏与请求失败时的回退镜像在 `src/shared/providerCatalogFallback.ts`（`PROVIDER_FALLBACK_CATALOG`），由跨树 parity 测试（`server/modules/providers/tests/provider-catalog-parity.test.ts`）钉住与后端目录一致；**其 key 顺序就是全应用的引擎规范顺序**。
 - **账号配额（`auth.getQuota`）现状**：antigravity（`agy` CLI）、codex（app-server JSON-RPC）、zcode（BigModel / Z.AI HTTP）、opencode（OpenCode Go 官方 `GET /zen/go/v1/usage`，`list/opencode/opencode-quota.provider.ts`；凭证顺序：v2 `opencode.db` 的 `opencode-go` API key → 同库 `opencode` 控制台 OAuth（需 orgID）→ v1 `auth.json` 的 key；key 不带 org 头。Zen 按量账号无公开端点，返回 null 即不渲染卡片）。前端按 `supportsQuota` 能力位渲染配额卡片，不再维护同名名单。
+- **登录态检测（`auth.getStatus`）**：antigravity 以 `agy` 自己写的凭据位置为准——数据根的 `antigravity-oauth-token`，文件不在时再探平台凭据库（macOS 钥匙串 `service=gemini`+`account=antigravity`、Windows Credential Manager `gemini:antigravity`、Linux Secret Service `service=gemini`+`username=antigravity`，用 `gdbus` 查会话总线，`DBUS_SESSION_BUS_ADDRESS` 缺失时按 `XDG_RUNTIME_DIR` 兜底）。agy 1.5+ 在 Linux 只写 Secret Service、不再落 token 文件，缺这条会一直显示未登录；凭据库命中按"存在即已登录"处理（读不到 email/expiry），只有无 refresh token 且过期才判未登录。
 
 ## 上下文占用与按需压缩
 
