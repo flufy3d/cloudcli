@@ -1954,20 +1954,18 @@ export function useChatComposerState({
       return;
     }
 
-    const activity = processingSessions?.get(targetSessionId);
-    if (backgroundTasks.length > 0 && backgroundTasks.every((task) => task.taskId)
-      && !(activity && !activity.background)) {
-      handleAbortBackgroundTasks();
-      return;
-    }
-
+    // Stop means the whole session: with only background work left, aborting
+    // the held session releases the CLI process and the tasks it runs. The
+    // task strip's own stop remains the narrower per-task control, so a stop
+    // here must not degrade into `chat.stop-task` — that leaves the process
+    // up and lets the tasks' completion wake the model for another turn.
     // The backend resolves the provider from the session row, so no provider
     // field is needed here.
     sendMessage({
       type: 'chat.abort',
       sessionId: targetSessionId,
     });
-  }, [backgroundTasks, canAbortSession, currentSessionId, handleAbortBackgroundTasks, processingSessions, selectedSession?.id, sendMessage]);
+  }, [canAbortSession, currentSessionId, selectedSession?.id, sendMessage]);
 
   const handleGrantToolPermission = useCallback(
     (suggestion: { entry: string; toolName: string }) => {

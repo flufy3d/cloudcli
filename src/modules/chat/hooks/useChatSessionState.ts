@@ -228,7 +228,11 @@ export function useChatSessionState({
   // Background-only work is not a response in flight: whether it holds new
   // input back is the provider's call (`backgroundWorkQueuesInput`).
   const isProcessing = sessionActivity !== null && !sessionActivity.background;
-  const canAbortSession = isProcessing && sessionActivity.canInterrupt;
+  // Background-only work is not a reply, but the activity tab still offers
+  // Stop for it: the composer sends `chat.abort`, which ends the held session
+  // and the tasks it is running. Gating this on `isProcessing` left the button
+  // visible and inert.
+  const canAbortSession = sessionActivity !== null && sessionActivity.canInterrupt;
 
   // Ref mirror so effects can read the latest map without re-running on
   // every activity transition.
