@@ -117,3 +117,39 @@ test('the task strip still stops individual tasks by their engine id', async () 
 
   expect(sent).toEqual([{ type: 'chat.stop-task', sessionId: session.id, taskId: 'bash-1' }]);
 });
+
+/**
+ * The strip follows the store live. The hook used to memoize the slot's task
+ * list on the (stable) store, so it froze at whatever the slot held when the
+ * session was opened: a task finishing in front of the user stayed listed
+ * until a reload, and one launched in front of them never showed.
+ */
+test('the task strip follows background_tasks frames without a reload', async () => {
+  const { result } = renderHook(() => {
+    const sessionStore = useSessionStore();
+    return {
+      sessionStore,
+      state: useChatSessionState({
+        isActive: true, selectedProject: project, selectedSession: session,
+        ws: null, sendMessage: () => undefined, resetStreamingState: () => {}, statusCheckSentAtRef: { current: new Map() },
+        sessionStore, showThinking: false, processingSessions: new Map(),
+      }),
+    };
+  });
+  await waitFor(() => expect(result.current.state.isLoadingSessionMessages).toBe(false));
+
+  const emitTasks = (backgroundTasks: ActiveBackgroundTask[]) => act(() => {
+    result.current.sessionStore.applyServerEvent(
+      { kind: 'status', sessionId: session.id, text: 'background_tasks', backgroundTasks } as never,
+      { provider: 'claude' },
+    );
+  });
+
+  emitTasks([task]);
+  expect(result.current.state.backgroundTasks.map((entry) => entry.id)).toEqual(['toolu_bash']);
+  expect(result.current.state.hasActiveBackgroundTasks).toBe(true);
+
+  emitTasks([]);
+  expect(result.current.state.backgroundTasks).toEqual([]);
+  expect(result.current.state.hasActiveBackgroundTasks).toBe(false);
+});

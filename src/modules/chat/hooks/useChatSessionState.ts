@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { MutableRefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import type { MarkSessionIdle, SessionActivityMap } from '@/shared/types';
+import type { ActiveBackgroundTask, MarkSessionIdle, SessionActivityMap } from '@/shared/types';
 import type { SessionSlot, SessionStore, NormalizedMessage } from '@/modules/chat/hooks/useSessionStore';
 import { SESSION_MESSAGES_PAGE_SIZE } from '@/modules/chat/utils/sessionMessagePagination';
 import type { Project, ProjectSession, LLMProvider } from '@/shared/types';
@@ -22,6 +22,8 @@ import { findSearchTargetIndex } from '@/modules/chat/utils/searchTargetLocator'
 
 /** How long a jumped-to row stays flashed after the jump lands. */
 const ROW_HIGHLIGHT_DURATION_MS = 4000;
+/** One empty list for every render with no session, so its identity holds. */
+const NO_BACKGROUND_TASKS: ActiveBackgroundTask[] = [];
 
 type UseChatSessionStateArgs = {
   isActive: boolean;
@@ -923,9 +925,12 @@ export function useChatSessionState({
     }
   }, [currentSessionId, isActive, isLoadingAllMessages, selectedProject, selectedSession, sessionStore]);
 
-  const backgroundTasks = useMemo(() => {
-    return currentSessionId ? sessionStore.getBackgroundTasks(currentSessionId) : [];
-  }, [currentSessionId, sessionStore]);
+  // Read on every render, like the transcript: the store mutates in place and
+  // re-renders through its notify tick, so a memo keyed on the (stable) store
+  // froze the strip at whatever it held when the session was opened — a
+  // finished task stayed listed, a new one never showed, until a reload.
+  // The slot keeps one array until a frame replaces it, so identity is stable.
+  const backgroundTasks = currentSessionId ? sessionStore.getBackgroundTasks(currentSessionId) : NO_BACKGROUND_TASKS;
   const hasActiveBackgroundTasks = backgroundTasks.length > 0 || Boolean(sessionActivity?.background);
 
   return {
