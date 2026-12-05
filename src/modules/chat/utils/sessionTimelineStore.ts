@@ -533,28 +533,32 @@ function isOpenStreamingRow(message: NormalizedMessage): boolean {
  * placeholder's: a row that may still grow can share its opening with an
  * earlier reply of the turn, so only a near-equal body counts — the same text
  * once whitespace is ignored, or lengths within a tenth of each other with
- * the coverage threshold met.
+ * the coverage threshold met — and only in the turn's LAST persisted row. An
+ * earlier row is never the twin: a new step that happens to repeat an earlier
+ * reply's text is a new reply, and retiring it mid-stream split its deltas
+ * into a tail row. The engine persists a tool row (or ends the turn) between
+ * one text step and the next, so the twin of a still-open segment is last.
  */
 function isOpenSegmentPersisted(openRow: NormalizedMessage, serverTurnRows: NormalizedMessage[]): boolean {
   const liveBody = stripWhitespace(openRow.content || '');
   if (!liveBody) return false;
-  return serverTurnRows.some((row) => {
-    if (
-      row.kind !== 'text'
-      || row.role !== 'assistant'
-      || row.provider !== openRow.provider
-      || (row.contentCompleteness ?? 'complete') !== 'complete'
-    ) {
-      return false;
-    }
-    const body = stripWhitespace(row.content || '');
-    if (!body) return false;
-    if (body === liveBody) return true;
-    const shorter = Math.min(body.length, liveBody.length);
-    const longer = Math.max(body.length, liveBody.length);
-    return shorter * 10 >= longer * 9
-      && measureSegmentCoverage(liveBody, body) >= SEGMENT_COVERAGE_THRESHOLD;
-  });
+  const row = serverTurnRows[serverTurnRows.length - 1];
+  if (
+    !row
+    || row.kind !== 'text'
+    || row.role !== 'assistant'
+    || row.provider !== openRow.provider
+    || (row.contentCompleteness ?? 'complete') !== 'complete'
+  ) {
+    return false;
+  }
+  const body = stripWhitespace(row.content || '');
+  if (!body) return false;
+  if (body === liveBody) return true;
+  const shorter = Math.min(body.length, liveBody.length);
+  const longer = Math.max(body.length, liveBody.length);
+  return shorter * 10 >= longer * 9
+    && measureSegmentCoverage(liveBody, body) >= SEGMENT_COVERAGE_THRESHOLD;
 }
 
 /**
