@@ -797,12 +797,18 @@ test('the name the engine generated reaches the app row and is announced as a na
         data: { sessionID: 'ses_new', title: 'The name the engine chose' },
       });
 
-      await waitFor(() => {
-        assert.equal(sessionsDb.getSessionById('app-1')?.custom_name, 'The name the engine chose');
-      });
-
-      const upserts = sent.filter((payload): payload is { kind: string; metadataOnly?: boolean; session: { summary: string } } =>
+      const upsertsOf = () => sent.filter((payload): payload is { kind: string; metadataOnly?: boolean; session: { summary: string } } =>
         (payload as { kind?: string }).kind === 'session_upserted');
+      // The row is written first and the announcement follows an async
+      // module load, so wait for both before counting. A plain predicate, not
+      // an assertion: a failing message-less assert re-parses this whole file
+      // to word its error, which starves the poll.
+      await waitFor(() => (
+        sessionsDb.getSessionById('app-1')?.custom_name === 'The name the engine chose'
+        && upsertsOf().length > 0
+      ));
+
+      const upserts = upsertsOf();
       assert.equal(upserts.length, 1);
       assert.equal(upserts[0].metadataOnly, true);
       assert.equal(upserts[0].session.summary, 'The name the engine chose');

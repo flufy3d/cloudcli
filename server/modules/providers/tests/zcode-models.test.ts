@@ -1106,7 +1106,9 @@ test('getSupportedModels pins the trial option to the start-plan catalog head', 
       zcodejwttoken: encryptZCodeCredentialValue('trial-jwt-token'),
     }), 'utf8');
 
-    const definition = await new ZCodeProviderModels().getSupportedModels();
+    // Pin the on-disk catalog: the default reader spawns the fixture engine,
+    // whose restart loop would keep the test process alive.
+    const definition = await new ZCodeProviderModels(async () => null).getSupportedModels();
 
     // The trial option follows the catalog head (GLM-5.4 during a promo
     // rotation), keyed by its account-scoped id; personal options stay bare.
