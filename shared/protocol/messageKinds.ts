@@ -16,6 +16,9 @@
 
 import type {
   ActiveBackgroundTask,
+  AnsweredQuestion,
+  ApprovalNoteStatus,
+  AsyncQuestion,
   CompactionInfo,
   LLMProvider,
   MemoryCitation,
@@ -59,6 +62,12 @@ export type MessageFieldsByKind = {
     images?: NormalizedMessage['images'];
     files?: NormalizedMessage['files'];
     memoryCitations?: MemoryCitation[];
+    /** Assistant rows: questions the engine asked mid-turn and kept working through. */
+    asyncQuestions?: AsyncQuestion[];
+    /** User rows: the questions this turn answers. */
+    answeredQuestions?: AnsweredQuestion[];
+    /** User rows: the client message id the turn was sent with, when the engine echoes it back. */
+    clientMessageId?: string;
     parentToolUseId?: string;
     commandName?: string;
     commandMessage?: string;
@@ -172,6 +181,9 @@ export type MessageFieldsByKind = {
     usage?: NormalizedMessage['usage'];
     outputFile?: string;
     agents?: NormalizedMessage['agents'];
+  };
+  approval_note_status: {
+    approvalNote?: ApprovalNoteStatus;
   };
 };
 

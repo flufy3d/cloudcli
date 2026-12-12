@@ -24,6 +24,7 @@ import {
 import type {
   ActiveBackgroundTask,
   AnyRecord,
+  ApprovalNoteStatus,
   AuthenticatedWebSocketRequest,
   LLMProvider,
   NormalizedMessage,
@@ -96,7 +97,7 @@ export type ProviderRuntimeGateway = {
   abort(provider: LLMProvider, sessionId: string): Promise<boolean>;
   stopBackgroundTask(provider: LLMProvider, sessionId: string, taskId: string): Promise<boolean>;
   /** 把消息送进在途回合（steering）；false 表示没有能接它的回合。 */
-  steer(provider: LLMProvider, sessionId: string, command: string, options: { messageId: string; images?: unknown; files?: unknown }): Promise<boolean>;
+  steer(provider: LLMProvider, sessionId: string, command: string, options: { messageId: string; images?: unknown; files?: unknown; answeredQuestions?: unknown }): Promise<boolean>;
   /** 旁路问题：由 provider 自身会话的只读 fork 回答；永不 reject，失败走 error outcome。 */
   askSideQuestion(provider: LLMProvider, request: SideQuestionRequest, sink: SideQuestionSink): Promise<SideQuestionOutcome>;
   /** Whether a provider runtime still holds background work for the session after its turn ended. */
@@ -116,6 +117,7 @@ export type ProviderRuntimeGateway = {
    * Fire-and-forget; providers without a re-readable pending set omit it.
    */
   reconcilePendingInteractions?(sessionId: string): void;
+  getApprovalNoteStatusesForSession?(sessionId: string): ApprovalNoteStatus[];
   getBackgroundTasksForSession?(sessionId: string): ActiveBackgroundTask[];
   /** False when the session's background work is held by a runtime that can no longer stop it. */
   canInterruptBackgroundWork?(sessionId: string): boolean;
@@ -148,6 +150,26 @@ function readClientRuntimeOptions(value: unknown): AnyRecord {
   return Object.fromEntries(
     Object.entries(value).filter(([key]) => !CLIENT_RESERVED_RUNTIME_OPTIONS.has(key)),
   );
+}
+
+/**
+ * Validates the optional client-supplied `turnBaseRowId` anchor on `chat.send`
+ * and `chat.edit-send`. `null` explicitly denotes the first turn of an empty
+ * session; invalid or oversized strings are ignored so the turn falls back to
+ * tail-append without failing the request.
+ */
+function readOptionalTurnBaseRowId(value: unknown): string | null | undefined {
+  if (value === null) {
+    return null;
+  }
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 256) {
+    return undefined;
+  }
+  return trimmed;
 }
 
 /** The session title the client put in its send options, if any. */
@@ -244,6 +266,9 @@ async function handleChatSteer(
       images: attachments.filter(isImageAttachmentDescriptor),
       files: attachments.filter((descriptor) => !isImageAttachmentDescriptor(descriptor)),
       messageId,
+      // Read by the provider alone: it decides what an answer to its engine's
+      // question looks like, or sends the text as any other message.
+      answeredQuestions: clientOptions.answeredQuestions,
     })
     : false;
 
@@ -676,6 +701,8 @@ async function dispatchRun(
   // answer.
   const interactive = data.type === 'chat.send' || data.type === 'chat.edit-send';
 
+  const baseRowId = readOptionalTurnBaseRowId(data.turnBaseRowId);
+
   const run = chatRunRegistry.startRun({
     appSessionId: sessionId,
     provider,
@@ -684,6 +711,7 @@ async function dispatchRun(
     userId,
     // The composer sends the title it shows; a stored name is the fallback.
     sessionName: readSessionSummary(data.options) ?? session.custom_name,
+    ...(baseRowId !== undefined ? { baseRowId } : {}),
   });
 
   if (!run) {
@@ -1123,6 +1151,7 @@ function handleChatSubscribe(
     // Pending approvals are tracked under the app session id inside the
     // Claude runtime, so they can be looked up directly.
     const pendingPermissions = dependencies.runtime.getPendingApprovalsForSession(sessionId);
+    const approvalNoteStatuses = dependencies.runtime.getApprovalNoteStatusesForSession?.(sessionId) || [];
     const backgroundTasks = dependencies.runtime.getBackgroundTasksForSession?.(sessionId) || [];
 
     // `lastSeq` is the session's authoritative watermark (clients realign to
@@ -1131,9 +1160,10 @@ function handleChatSubscribe(
     // A new page loads completed turns through paginated REST history. Replaying
     // the entire session would resurrect rows outside that page at its tail.
     // Existing cursors still catch up across turns, including transient output.
+    const activeRun = isProcessing ? chatRunRegistry.getRun(sessionId) : undefined;
     const replayAfterSeq = (target as AnyRecord).replayScope === 'current_run'
       && epoch === undefined && lastSeq === 0 && isProcessing
-      ? chatRunRegistry.getRun(sessionId)?.replayAfterSeq
+      ? activeRun?.replayAfterSeq
       : undefined;
     let replay = chatRunRegistry.replayEvents(sessionId, replayAfterSeq ?? lastSeq);
     const changedEpoch = epoch !== undefined && epoch !== replay.streamEpoch;
@@ -1147,8 +1177,14 @@ function handleChatSubscribe(
       streamEpoch: replay.streamEpoch,
       replayFromSeq: isProcessing ? Math.max(replay.replayFromSeq, (replayAfterSeq ?? 0) + 1) : replay.lastSeq + 1,
       ...(replayAfterSeq !== undefined ? { replayAfterSeq } : {}),
+      ...(activeRun ? {
+        activeRunId: activeRun.runId,
+        ...(activeRun.baseRowId !== undefined ? { activeRunBaseRowId: activeRun.baseRowId } : {}),
+        replayCompleteForCurrentRun: activeRun.channel.lastDroppedSeq <= activeRun.replayAfterSeq,
+      } : {}),
       stale: changedEpoch || replay.stale || (!isProcessing && lastSeq < replay.lastSeq),
       pendingPermissions,
+      ...(approvalNoteStatuses.length > 0 ? { approvalNoteStatuses } : {}),
       backgroundTasks,
       backgroundWorkPending: dependencies.runtime.isBackgroundWorkPending(sessionId),
       backgroundCanInterrupt: dependencies.runtime.canInterruptBackgroundWork?.(sessionId) ?? true,

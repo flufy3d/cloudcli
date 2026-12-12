@@ -45,7 +45,8 @@ export type MessageKind =
   | 'session_created'
   | 'history_truncated'
   | 'task_notification'
-  | 'task_status';
+  | 'task_status'
+  | 'approval_note_status';
 
 /**
  * Event kinds added by the chat gateway layer on top of provider message kinds.
@@ -90,6 +91,36 @@ export type MemoryCitation = {
   source: string;
   /** What the reply took from that range, when the provider states it. */
   note?: string;
+};
+
+/**
+ * One question an engine asked mid-turn without stopping for the answer
+ * (Codex's `request_user_input_async`). The turn keeps running, so the row
+ * stays answerable while it is open; a reply comes back as an `AnsweredQuestion`.
+ */
+export type AsyncQuestion = {
+  /**
+   * The engine's own identity for the question, as its own clients spell it in
+   * a reply (Codex: the JSON text `["request_user_input_async", <item id>, <index>]`).
+   * It is what pairs a question with its answer, on a live stream and on a
+   * later history read alike.
+   */
+  id: string;
+  title: string;
+  /** Suggested answers in display order, the recommended one first. Empty when the engine asked for a free-text answer only. */
+  options: string[];
+};
+
+/**
+ * One question a user turn answers, read off the engine's reply envelope, which
+ * never reaches the client as text: `content` carries the answers themselves.
+ */
+export type AnsweredQuestion = {
+  /** The `AsyncQuestion.id` this answers. */
+  id: string;
+  /** The question as the reply restates it. */
+  question: string;
+  answer: string;
 };
 
 /**
@@ -584,6 +615,25 @@ export type NormalizedMessage = {
   subagent?: SubagentInfo;
   /** Stored memory the reply drew on, when the provider reports it. */
   memoryCitations?: MemoryCitation[];
+  /**
+   * Assistant `text` rows only: the questions the engine asked mid-turn and
+   * kept working through (Codex's `request_user_input_async`). The client
+   * renders them as an answerable card and sends each answer back as a user
+   * turn carrying `answeredQuestions`.
+   */
+  asyncQuestions?: AsyncQuestion[];
+  /**
+   * User `text` rows only: the questions this turn answers. Set by the
+   * provider when it reads the engine's reply envelope off the user's text.
+   */
+  answeredQuestions?: AnsweredQuestion[];
+  /**
+   * User `text` rows only: the client-generated message id the turn was sent
+   * with, when the engine echoes it back (Codex's `clientId`). The echo's own
+   * id is the engine's generated one, so the composer pairs its steered
+   * messages' echoes by this instead.
+   */
+  clientMessageId?: string;
   toolUseResult?: unknown;
   /**
    * The app session id a `complete` frame settles on. Provider-native ids never
@@ -612,6 +662,77 @@ export type NormalizedMessage = {
   parentToolUseId?: string;
   sequence?: number;
   rowid?: number;
+  /** Live delivery progress for a note attached to a tool approval decision. */
+  approvalNote?: ApprovalNoteStatus;
+};
+
+//----------------- APPROVAL NOTE TYPES ------------
+
+export type PermissionNoteDeliveryStage =
+  | 'none'
+  | 'queued_after_cards'
+  | 'accepted_by_engine'
+  | 'recorded_in_session'
+  | 'read_by_model'
+  | 'cancelled'
+  | 'failed';
+
+export type PermissionNoteTiming =
+  | 'after_tool'
+  | 'after_rejection'
+  | 'after_pending_cards';
+
+/**
+ * Live delivery status for a note attached to a tool approval decision.
+ *
+ * Emitted on the session channel (never persisted as a chat bubble) so every
+ * open tab accurately distinguishes "engine accepted the request" from
+ * "recorded in the session transcript" and "read by the model".
+ */
+export type ApprovalNoteStatus = {
+  noteId: string;
+  requestId: string;
+  sessionId: string;
+  provider: LLMProvider;
+  allow: boolean;
+  stage: PermissionNoteDeliveryStage;
+  timing: PermissionNoteTiming | null;
+  noteText: string;
+  toolName?: string;
+  transcriptStepIndex?: number | null;
+  error?: string;
+  code?: string;
+  timestamp: string;
+};
+
+/**
+ * Structured host receipt returned when submitting a tool approval decision
+ * through the synchronous permission-response endpoint.
+ */
+export type PermissionDecisionReceipt = {
+  ok: boolean;
+  requestId: string;
+  sessionId: string | null;
+  provider: string | null;
+  status:
+    | 'resolved'
+    | 'accepted'
+    | 'queued_after_cards'
+    | 'cancelled'
+    | 'already_resolved'
+    | 'expired'
+    | 'not_found'
+    | 'validation_error'
+    | 'unsupported'
+    | 'note_delivery_failed';
+  /** True once the engine was answered; false means the card stays pending. */
+  decisionCommitted: boolean;
+  noteAccepted: boolean;
+  noteStage: PermissionNoteDeliveryStage;
+  noteTiming: PermissionNoteTiming | null;
+  noteId?: string | null;
+  error?: string;
+  code?: string;
 };
 
 //----------------- SIDE QUESTION TYPES ------------

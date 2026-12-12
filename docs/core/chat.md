@@ -4,7 +4,7 @@
 > **核心文档**：改动 `server/modules/websocket/**` 或 `src/modules/chat/**` 时**必须同步更新本文**。
 > 普通 bug 修复不动架构的不需要更新（提交时走 `--no-verify`，见 `AGENTS.md`）。
 
-一个值得先记住的模型：**同一段对话有两条路**。实时事件从 WebSocket 下来，持久化历史从 REST 上去，前端 store 把两者分数组保存、合并渲染。这个区域的大部分诡异行为（重复消息、闪空、乱序）都是两条路不一致造成的。
+一个值得先记住的模型：**同一段对话有两条路**。实时事件从 WebSocket 下来，持久化历史从 REST 上去；前端 `SessionTimelineStore` 采用**三区互斥的回合级单权威模型**（持久化历史 `serverMessages` + 仅限当前在途/待结算回合的 `liveOverlay` + 永不落盘的本地 `ephemeralNotices`），同一回合在任意时刻只由一个数据源拥有渲染权，回合结束且持久化追平后整批原子切权清零，杜绝两路混排重复与孤儿实时行滞留。
 
 深度细节（帧表、握手、滚动、工具视图的逐文件分析）在上游自带文档 `docs/architecture/`（英文，6 篇）。**注意**：其中《04 message store》《05 scrolling》写作早于本 fork 的重构，消息存储与滚动以本文为准。
 
@@ -104,7 +104,7 @@ flowchart TD
 
 ## 断线恢复
 
-- `seq` 由 run registry 按 session 维护单调水位：跨 run 续数、不随缓冲驱逐失效，服务端单方定义，客户端只透传（取 max 对账）。重连后发 `chat.subscribe`（带 `lastSeq`）→ 活跃 run 从缓冲精确补发；ack 带权威 `lastSeq` 与 `stale` 标志——`stale: true` 表示 `lastSeq` 已落在缓冲窗之前（5000 条上限 / 5 分钟保留），客户端补一次 REST 刷新，并**丢弃**随 ack 补发的那段事件（`seq ≤ lastSeq`）——它从 run 中段截起、接不上缺口，照单全收会把几小时的旧输出以碎片开头重新流到真实末尾下方。完成态 run 不 replay，走 REST。刷新后的新页面没有本地游标（`lastSeq: 0`），订阅带 `replayScope: 'current_run'`，ack 的 `replayAfterSeq`（= 当前 run 起点）让服务端只补当前回合；重连仍用已证明的游标，网关代次变化则退回完整重放 + REST 对账。非 stale 的补发积压在 store 里成批应用：合并与通知推迟到水位那一帧只做一次（3 秒兜底），不按帧重算。
+- `seq` 由 run registry 按 session 维护单调水位：跨 run 续数、不随缓冲驱逐失效，服务端单方定义，客户端只透传（取 max 对账）。重连后发 `chat.subscribe`（带 `lastSeq`）→ 活跃 run 从缓冲精确补发；ack 带权威 `lastSeq` 与 `stale` 标志——`stale: true` 表示 `lastSeq` 已落在缓冲窗之前（5000 条上限 / 5 分钟保留），客户端补一次 REST 刷新，并**丢弃**随 ack 补发的那段事件（`seq ≤ lastSeq`）——它从 run 中段截起、接不上缺口，照单全收会把几小时的旧输出以碎片开头重新流到真实末尾下方。完成态 run 不 replay，走 REST。刷新后的新页面没有本地游标（`lastSeq: 0`），订阅带 `replayScope: 'current_run'`，ack 的 `replayAfterSeq`（= 当前 run 起点）让服务端只补当前回合；重连仍用已证明的游标，网关代次变化则退回完整重放 + REST 对账。非 stale 的补发积压在 store 里成批应用：合并与通知推迟到水位那一帧只做一次（3 秒兜底），不按帧重算。客户端不维护网关代次账本：store 只记每会话见过的最大 `seq`（`getResumeSeq`），订阅条目由 `getSubscriptionCursor` 生成并记下发送时刻，供空闲 ack 判断它描述的是不是当前叠加层。
 - WS 鉴权用 query token 或 Authorization 头（`websocket-auth.service.ts`）；30s 心跳在 `websocket-server.service.ts`。
 - `websocket_reconnected` 帧是前端 `src/shared/context/WebSocketContext.tsx` 本地合成的，用于各订阅方追赶。
 
@@ -119,6 +119,8 @@ flowchart TD
 
 权限卡片的推送通知由网关统一发（`ChatSessionWriter.send` 看到 `permission_request` 就调用通知服务），各引擎适配器不再各自发一份；没有前台回复在跑时到达的卡片（后台 agent 在一轮结束后发出的请求）不会把会话记成“处理中”，只记成后台工作。
 
+**审批附言**：`slot: "permission-card"` 插件可在审批卡上附一句说明（如「只执行这一步」），经 `POST /api/providers/permissions/:requestId/respond` 提交，同步拿到结构化回执 `PermissionDecisionReceipt`；`decisionCommitted` 区分「引擎已应答」与「卡片仍待处理」，提交前校验失败、过期、已被处理都不会降级成普通同意。附言的投递进度以 `approval_note_status` 帧在会话通道广播、不进历史：`queued_after_cards` → `accepted_by_engine` → `recorded_in_session` → `read_by_model`，终态另有 `failed` 与 `cancelled`（停止时还没发出的附言记 `cancelled`，已应答的审批决定不撤回）。附言在引擎转录里落定后，运行时补发一条与历史行同 id 的直播用户行（`msg_<引擎会话>_<步骤号>`），刷新后由历史接手。附言状态只存服务端内存（每会话最近 10 条、最多 200 个会话，重启即清），`chat_subscribed.approvalNoteStatuses` 随订阅带回，刷新与重连不丢。投递时序、转录核对与回执语义见 providers.md「审批附言」。
+
 回合结束的推送正文也由 writer 统一供料：run writer 构造时清掉该会话的通知回复预览，之后每条 `text`+`assistant` 帧都刷新它（五家引擎的出站消息都过这一处，runtime 零改动）；回合终止通知（completed/aborted）把预览作为推送正文。失败的最终错误文本由通知编排层落 `session_turn_failures` 表（见 [overview.md](./overview.md)），历史读取方据此让重载后的时间线与推送一致。
 
 
@@ -129,11 +131,12 @@ flowchart TD
   - `ActiveBackgroundTask` 表示输入框需要展示的执行任务，具体字段以共享协议为准。
   - `status(background_tasks)` 帧携带卡片列表 `backgroundTasks`；`chat_subscribed` 握手帧另带后台等待状态 `backgroundWorkPending`（由带 `backgroundTasks.isPending` 切面的引擎回答：opencode 的后台子会话/命令与 antigravity 的后台任务实现该切面；claude 以任务列表为准，切面报 false）。归一化网关放行两者。
   - 卡片描述任务本身，等待状态还包括任务完成后的汇报回复。任务完成或唤醒到期时卡片立即消失，后续回复结束后才解除等待。未提供等待字段的引擎按卡片列表判断。
+  - **已完成 run 的晚到帧**（`ChatSessionWriter.extraAudience`）：已完成的 run 只要会话仍有后台状态（retention guard 为真），其 writer 后续发出的帧同时投递给会话当前 audience——后来的一轮（如被拒的消息）会顶掉它在登记表里的位置，之后重连的 socket 已挂不到它上面。`status/background_tasks` 快照帧不看 guard、总是投递：runtime 先结算任务再广播清空后的任务条，这一帧发出时 guard 已为假。
 - **输入防打断与智能排队**：
   - `useChatComposerState` 监听 `hasActiveBackgroundTasks`：在后台任务执行期间（即使主轮次已发出 `complete`），是否把新消息转入队列由能力矩阵 `inputWhileBusy` 决定：`backgroundWorkQueuesInput` = 有后台任务且为 `queue`；`turnQueuesInput` = 回合进行中且不是 `always`；两者之或即 `queuesInput`，composer 的排队判断、排队卡与发送按钮形态都只看它。claude、opencode（`background`）后台任务期间直接发送、任务条照常显示但不排队：claude 写进同一驻留进程，opencode 投进服务 inbox；codex/zcode/antigravity/cursor（`queue`）后台任务期间排队，避免新 run 取代在跑的后台子进程；`always` 目前无引擎使用。注意 `useChatSessionState` 的 `isProcessing`（即 composer 的 `isLoading`）只表示"正在产出回复"，只剩后台任务的 `background` 活动条目不算——否则 `background` 档永远被回合排队吞掉；`hasActiveBackgroundTasks` 同时认这种条目，保证 `queue` 档照旧排队。
   - **后台发送确认对话框**：`queuesInput` 为真、主轮已结束、只剩后台任务且还没有排队草稿时（即 `inputWhileBusy: 'queue'` 的引擎），点发送先弹 `BackgroundSendDialog`：取消=原样退回文本与附件，不发送；排队=走排队路径；仍要发送=带 `forceInterrupt: true` 直发，新开回合并停掉后台任务。claude、opencode 后台阶段直接发送，不弹窗。
   - **排队消息由服务端保管与发送**：`queuesInput` 为真时提交走 `user.appendQueuedMessage`，写进 `session_drafts.queued_message`（同会话再次排队 = 文字与附件在事务里原子合并，并记录内容指纹）；`scheduled-messages` 调度器每 2s 轮询，会话没有活动 run 也没有后台工作时认领，用 `runDetachedChatTurn` 发出，成功后广播 `queued_message_dispatched`（只带会话 id 与指纹，不广播正文）。页面侧 `useQueuedMessageSync` 清掉本页的排队卡并在正查看该会话时回显本条消息；其他打开的页面通过 `subscribeToChatDrafts` 跟随服务端，因此多设备不会互相覆盖，也不会重复发送；刷新或断网重连后队列仍在。排队卡支持等待期编辑、追加与删除，权限设置对整条消息生效；「立即发送」(`forceSendQueuedDraft`) 仍可显式跳过等待（claude 不提供，因为新 run 会顶替驻留进程）。
-  - **插话（steer）与侧边提问**：`supportsSteering` 为真且回复仍在流式输出时，composer 在排队发送键旁提供 Steer，走 `chat.steer` 把消息送进正在跑的回合（斜杠命令永远排队）；服务端回 `chat_steer_accepted` 或 `STEER_UNAVAILABLE` 协议错误，实时流里回显的 user 行表示模型已读到，`useChatRealtimeHandlers` 把这三种结果交给 composer 的 `pendingSteers` 收卡。`supportsSideQuestions` 为真时可发 `chat.side_question`（`/btw`），答案以 `side_question` 帧进 `sideQuestionStore`，按提问位置拼进显示，从不进入会话转录与 timeline store。
+  - **插话（steer）与侧边提问**：`supportsSteering` 为真且回复仍在流式输出时，composer 在排队发送键旁提供 Steer，走 `chat.steer` 把消息送进正在跑的回合（斜杠命令永远排队）；服务端回 `chat_steer_accepted` 或 `STEER_UNAVAILABLE` 协议错误，实时流里回显的 user 行表示模型已读到（按 steer id 认领：Claude 直接以该 uuid 落行；Codex 回显行 id 由引擎生成，发送 id 记在 `clientId` 里随行带回为用户 `text` 行的 `clientMessageId`，配对优先用它），`useChatRealtimeHandlers` 把这三种结果交给 composer 的 `pendingSteers` 收卡。`supportsSideQuestions` 为真时可发 `chat.side_question`（`/btw`），答案以 `side_question` 帧进 `sideQuestionStore`，按提问位置拼进显示，从不进入会话转录与 timeline store。
   - `/compact` 与技能一样是发给引擎的消息文本（菜单项来自 `useProjectSlashCommands`，`type: 'engine'`），走 `chat.send` 与普通 run；没有单独的压缩帧。回合进行中发出时和其它斜杠命令一样进服务端队列（`session-drafts.db.ts` 的 `isSlashCommand` 不与其它排队消息合并），会话空闲后由调度器发出，不依赖页面在线。压缩刚结束时 claude 用边界自报的 `postTokens` 立即换上新占用；报不出新占用的引擎（见 [providers.md](./providers.md) 的 `compacted` 约定）前端收到后清空占用百分比（`ContextUsageBar`），`TokenUsageSummary` 改用 `summaryBytes` 显示压缩摘要的大小，等下一个回合的刷新再显示真实 K 数与百分比。
   - 停止语义对齐 Claude Code 的 Esc：停止按钮只打断回合；后台任务由任务条表头一次停掉所有可停条目（`handleAbortBackgroundTasks`，都走 `chat.stop-task`；只有带 `taskId` 的条目可停——子代理是子会话 id，OpenCode 后台命令是 shell id，服务端按类型分别走 interrupt / `DELETE /api/shell/:id`）。只剩后台工作（`background` 条目）时活动条的停止按钮必须真的能按：`useChatSessionState` 的 `canAbortSession` 也认 `background` 活动（`isProcessing` 仍只表示"正在产出回复"，不改变输入排队），点击直接发 `chat.abort`，不退化成逐任务 `chat.stop-task`——服务端没有 running 的 run 但 `hasBackgroundWork` 为真时转给 `runtime.abort`，结束驻留进程和它跑的后台工作，而不是停掉任务后再等 CLI 自己推一轮汇报。
   - **强制中断逃生通道**：排队卡片提供 `forceSendQueuedDraft`（`isForced: true`），允许用户在需要时显式跳过等待立即发送；新 run 会顶替仍在保活的进程，后台任务随之结束（`forceInterrupt: true` 只是随消息带上的标记，服务端不读）。
@@ -166,7 +169,7 @@ run 结束 → `sessions-watcher.service.ts`（chokidar，watch 根由各引擎 
 ```mermaid
 flowchart LR
   WS["WebSocketContext 单例"] -->|"帧同步分发，永不 per-frame setState"| H["useChatRealtimeHandlers<br/>执行副作用指令"]
-  H -->|"applyServerEvent：<br/>协议路由表驱动时间线状态"| S["SessionTimelineStore<br/>框架无关：server/realtime/merged<br/>分页 · 流式缓冲 · resume seq"]
+  H -->|"applyServerEvent：<br/>协议路由表驱动时间线状态"| S["SessionTimelineStore<br/>框架无关：三区互斥（server / liveOverlay / ephemeralNotices）<br/>分页 · 流式缓冲 · resume seq · 原子切权"]
   S -->|"notify → setTick（唯一提交边界）"| A["useSessionStore"]
   A --> N["useChatMessages<br/>normalizedToChatMessages + WeakMap 缓存"]
   N --> V["ChatMessagesPane → MessageComponent / ToolRenderer"]
@@ -174,7 +177,7 @@ flowchart LR
 
 - **`src/shared/context/WebSocketContext.tsx`**：全局单例，`subscribe(listener)`；帧绝不直接进 React state。帧类型 `ServerEvent` 是按 `kind` 判别的联合（`shared/protocol/frames.ts`，无索引签名），读字段前必须先用 `frameNarrowing.ts` 的谓词确定帧种类，详见 [frontend.md](./frontend.md)。
 - **`src/modules/chat/hooks/useChatRealtimeHandlers.ts`**：纯副作用层——外来帧（`websocket_reconnected`/侧边栏事件）前置分发，其余全部交给 store 的 `applyServerEvent`，按返回的副作用指令执行（通知音、权限列表、processing/idle、补刷）。
-- **`src/modules/chat/utils/sessionTimelineStore.ts`**（`SessionTimelineStore`）：不 import React。每会话一个 slot（`serverMessages` / `realtimeMessages` / `merged` + 分页元数据 + 流式分段缓冲 + 重连 resume seq）。`applyServerEvent` 是时间线状态的唯一入口：内部路由表 `SERVER_EVENT_ROUTES` 一行定义一个 kind 的 flush 门/持久化/动作，并产出副作用指令。
+- **`src/modules/chat/utils/sessionTimelineStore.ts`**（`SessionTimelineStore`）：不 import React。每会话一个三区互斥 slot（Zone 1 `serverMessages` / Zone 2 `liveOverlay` / Zone 3 `ephemeralNotices` + 分页元数据 + 流式分段缓冲 + 重连 resume seq）。`applyServerEvent` 是时间线状态的唯一入口：内部路由表 `SERVER_EVENT_ROUTES` 一行定义一个 kind 的 flush 门/动作，并产出副作用指令；交互发送走 `beginOptimisticTurn`，本地提示与错误走 `appendEphemeralNotice`。
 - **`src/modules/chat/hooks/useSessionStore.ts`**：React 适配器，每次应用挂载建一个 store，`notify` 触发重渲染——**非 React → React 的唯一提交边界**。
 - **渲染层对引擎无感**：`MessageComponent` 等共用渲染组件**不得**按引擎名分支。引擎的私有包装在各自适配器归一化掉（例如 Codex 的 `<proposed_plan>` 由适配器拆成与 Claude 一致的 `ExitPlanMode` 计划卡，实时/会话读取/持久化三条路都做），详见 [providers.md](./providers.md)。
 - **工具卡片**：`ToolRenderer` 通过工具名查询显示配置，实时与历史工具行共用同一入口。Antigravity 的 `update_steps` 在显示配置里把步骤标题和状态转换为 Checklist 清单项，兼容数组和 JSON 数组字符串。参数无法解析时保留原始输入和结果。
@@ -185,59 +188,30 @@ flowchart LR
 1. **行身份复用**：前翻旧页或替换尾部时，字节等价的行对象必须复用缓存实例——React memo、转换缓存、DOM 锚定全靠它。
 2. **更新只有两种形态**：按消息 id / toolId 的原地 upsert（思考、tool_use、流式行），或保持等价行身份的全量替换。没有第三种。
 
-模块内的次级排序契约见 `sessionTimelineStore.ts` 头注释：内容帧先 flush 流式缓冲再落表（路由表的 flush 门）；服务端覆盖剪枝必须先于内容级短路；旧页拉取期间的偏移漂移要先做一次有界最新页校准；流式行时间戳锚定在分段开始且不刷新。
+模块内的次级排序契约见 `sessionTimelineStore.ts` 头注释：内容帧先 flush 流式缓冲再落表（路由表的 flush 门），且只 flush 该帧自己的 scope——流式缓冲按（会话，`parentToolUseId`）分开，会话自身正文与各子代理正文互不截断，子代理的 `__streaming_` 行带父调用 id、永不成为顶层行；服务端覆盖剪枝必须先于内容级短路；旧页拉取期间的偏移漂移要先做一次有界最新页校准；流式行时间戳锚定在分段开始且不刷新。
 
 **子代理容器只有一条判定，时间线只有两个来源。** 判定发生在 `useChatMessages`：`tool_use` 行带后端归一化的 `subagent` 元数据，或其工具名属于引擎的启动族（Claude `Task`/`Agent`、OpenCode `subagent`/v1 `task`、Antigravity `invoke_subagent`；`manage_task`/`manage_subagents` 这类管理工具不算），该行就必须画成子代理卡而非普通工具行。时间线有两个来源，互斥成事实上的同一阴影：**历史**把子代理子会话自身的消息翻成 `subagentTools`/`subagent` 挂在启动行上（服务端归一化，见 providers.md）；**实时**里子代理行带 `parentToolUseId` 流入，投影把按同 id 流的正文/思考增量折成一条 activity、并把 `tool_result` 按 toolId 挂到对应工具上——这些行**永不**作为顶层消息渲染，且实时列表与历史列表取较长者（中途刷新时一边可能只拿到一半）。容器行缓存必须以"折叠进它的最新一行"为失效键，否则新到的子代理行不会重绘。
 
-**判重只有一条依据：`id` 相等。** 转录行（`text`/`thinking`/`tool_use`/`tool_result`/
-`task_notification`）的 `id` 由引擎自己的记录推导，同一条记录在实时路与历史路、读多少遍都字节
-相同（契约与逐引擎依据见 [providers.md](./providers.md)）。于是"这条实时行是不是已经落盘"是一次
-集合查找：`serverIds.has(row.id)`。不比正文、不看时钟、不数下标、不重建回合。
+### 回合级单权威所有权（三区互斥与原子切权）
 
-前端只有三类行没有引擎 id，它们各自有**有界**的退场方式，绝不靠猜：
-
-| 行 | 为什么没有 id | 怎么退场 |
-| --- | --- | --- |
-| 乐观用户行 `local_*` | 发送时引擎还没写任何东西 | 与发送时刻之后出现的第一条持久化用户行配对 |
-| 流式占位行 `__streamed_*` | 增量是还不存在的那一行的碎片 | 引擎随后发来的正式行就地顶替；或按 `providerRowKey` 由更完整的持久化行接管；无 key 的 ACP 正文则在本回合内按正文覆盖率退场 |
-| 合成结算行 `__finalized_*` | 本端为未收到结果的工具卡补的 | 随它结算的那张卡一起退场 |
-
-**外来帧没有 id 就不进时间线。** 引擎给每条转录行都推导出 id（契约见 providers.md），所以一条没有 id 的帧不是"待认领的行"，而是不可渲染的帧——`appendRealtime` 直接丢弃它。这类帧的杀伤力不在它自己：账本按 seq 缓冲乱序帧，一条应用失败就把连续游标卡在那一帧上，该会话之后每一帧都跟着失败。所以丢弃发生在入表之前，账本照常前进，后面的帧照常渲染。
-
-**乐观用户行按 id 锚点配对，不用行数、不用时钟、不看正文。** 发送时把当时转录的**最后一行 id**
-记进 slot 的 `pendingPrompts`；此后出现在该行之后的第一条持久化用户行就是它的副本，一对一认领。
-用 id 而不是行数，是因为这个数组会被整页刷新替换、被旧页前插——行数戳在这两种情况下会静默失配，
-而失配的结果是乐观行永远退不了休，与自己的持久化副本并排显示到会话结束。发送时转录为空则没有锚点：
-此时配对仍然进行（宁可乐观行早退，也不要重复），但这种配对**不算已证明**，不能用来给工具卡定位回合。
-锚点行被 fork/编辑改写而消失时，`complete` 是兜底期限——run 结束后允许与任意未认领的用户行配对，
-以保证重复不会变成永久。
-**配对一旦做出就不再重算**（编辑截断会整体清空重来）：配对记在 slot 的 `retiredOptimisticUserAnchors` 里，每次对账先原样带上这些配对并占住它们认领的行，只给还没配对的乐观行找副本。
-长会话只加载最新一页转录，早期轮次的副本会滑出窗口；如果每次从头配对，锚点为空或锚点已滑出窗口（走 `complete` 兜底）的早期乐观行会去认领后面轮次的用户行，
-后面的乐观行跟着一路下错，最新一条无行可认，和自己的副本并排显示。旧配对和新配对按同一标准判"已证明"：锚点在窗口里，且配对行在锚点之后；发送时没有锚点的，run 结束后配对行在窗口里即算已证明。
-**已证明是事实，不是当前 run 的状态**：证明一旦成立就记进 slot 的 `provenOptimisticUserAnchors`，不随下一条消息把 `runEnded` 清掉而失效——否则完成时那次刷新若还没等到回复落盘，之后的刷新就再也叫不出这个回合，占位行与它的持久化副本会一直并排显示。
-
-**ACP 的实时正文没有 key，只能在本回合内按正文覆盖率退场。** Antigravity 的 ACP 路由里，引擎只在落盘记录上写原生 `step_index`（`assistant-step:N`），`agent_message_chunk` 发来的 `stream_delta` 不带任何行 key，所以临时占位行无法像 print 路由那样按 `providerRowKey` 对账。退场条件：先按已证明的配对定位本回合的持久化行，正文完全相等、或完整落盘行以它开头即退休；落盘行明确截断而实时行是它的更长前缀时实时接管；否则看**覆盖率**——去掉空白后按 8 字窗口切实时正文，≥90% 的窗口原样出现在本回合完整落盘行里就退休（单行覆盖要求实时正文不短于该行一半；跨多行覆盖要求至少 4 个窗口）。实时与落盘走两条管道，丢块、空白被裁剪或重排、分段边界不同都会让正文不再逐字相等，按"是否已在盘上"判断才不会每出一种漂移就重复显示一次。定位不到回合、或正文大半不在盘上，就保留占位行——宁可多显示一段，也不删掉只存在于实时路里的输出。配对证明缺失时这条退场路径根本不会执行。还没闭合的无 key 流式行（`__streaming_`）同样在本回合内对账，但更严：只认本回合**最后一条**持久化行，且它是完整的同 provider 助手正文、与流式行去空白后相等或长度相差不到一成且覆盖率达标才退休——仍在增长的行可能和本回合更早的回复开头相同，更早的行永远不算它的落盘副本（引擎在两段正文之间总会落一条工具行或结束回合），否则段落写到一半被收走、后续增量被切成一条孤立的尾巴。引擎可能在正文结束后很久都不闭合段落（Antigravity 在 `end_turn` 后为后台任务 drain 时），运行时因此在 `end_turn` 当下就发 `stream_end`，不等 drain 结束。这套对账同时在两处执行：历史刷新时的裁剪（真正删除实时行）和每次合并（只隐藏）——合并随每次变更重跑，所以历史先到、实时行后出现（刷新抢在 100ms 流节流之前）也不会重复。已加载窗口里一行用户消息都没有时（回合长于一页、中途刷新的标签页），整个窗口都属于最新回合，无 key 正文可在其中对账；工具指纹不用这条，仍要求可命名的回合。
-
-**一条实时行的 id 就是它的身份，实时之间也一样。** 转录行的 id 由引擎自己的记录推导，因此两帧同 id = 同一行（后一帧是前一帧的增长或更正），`appendRealtime` 按 id 顶替而非追加，并保留首次落位的时间戳以免被后到的帧重排。逐帧新造的 `vol_` id 不参与（它对跨帧不作任何承诺）。**正文流式必须走 `stream_delta`**：把整段正文当 `text` 行逐帧重发，等于每个片段各占一条消息——codex 曾这样发过一版，时间线里留下了一串"我 / 我先 / 我先核…"。
-
-**引擎回显的用户行同样是"顶替"而非"并排"。** codex 会在实时流里回显用户消息（`UserMessage` 项，id 与 rollout 里同一项相同），claude 不会
-（实测：SDK 的 query 输出只有 system/assistant/user(tool_result)/result，没有提示词回显）。
-回显行带引擎 id，到达时直接顶替尚未配对的乐观行，于是这条行从那一刻起就有了真身份和编辑/Fork 锚点。
-
-**两路合并的排序依据按 `源内顺序 > 因果锚点 > 时间戳` 取，时间戳永不单独裁决跨路先后。** 各路内部顺序本身就是权威的（服务端是转录序，实时是到达序），需要裁决的只有交错位置；而两路的时间戳来自不同机器（流式行由浏览器打戳，历史行由引擎落盘时打戳），拿它定跨路先后会让时钟偏斜直接变成乱序。因此每条实时行取两个因果下界中较晚的一个，有下界时时间戳不参与：
-
-- **回合锚点**——实时行属于其上方最近一条用户行开启的回合。该用户行的持久化副本（乐观行的配对结果，或引擎回显行自己的 id）即成为这一回合所有实时行的下界。这条路径覆盖"服务端还没跟上"。
-- **到达锚点**——实时行首次出现时服务端数组的末行，记在 slot 的 `realtimeArrivalAnchors` 上，只记一次不修正。当时已在转录里的行必然发生在它之前。这条路径覆盖"服务端早已有"（他端标签页、重连后补看的会话没有乐观行可锚）。
-
-因此剪枝阶段**必须保留乐观用户行**：它是回合边界的唯一记录，隐藏它是合并阶段的职责。两个锚点都不适用的行才退回时间戳排列。
-
-**`providerRowKey` 处理"同一行、两边正文不一样长"。** 流式缓冲从 delta 到 `__streaming_`、再到定稿占位行全程保留该 key；key 变化以及有 key/无 key 的切换都会先闭合旧段，避免相邻 provider 行或普通 stdout 被拼成一条。历史刷新只在 provider、会话、key 唯一对应时裁决：完整历史接管；历史明确截断而实时完整时实时接管；两边都明确截断时保留较长正文。正文不参与身份判断。Antigravity 的纯 assistant 正文使用原生 `step_index` 派生 key；zcode 的实时流只发 delta，用 `zcode-message:<message_id>` 对账；opencode 在 client-mode 下实时与历史行 id 不同源（见 [providers.md](./providers.md) 的身份表），assistant 正文改由 `opencode-part:<消息id>_text:<正文段序号>` 对账（序号由引擎在 `session.text.*` 事件里给出，历史侧按同一序数数正文块），工具行靠 toolId 指纹层配对。
-
-**工具卡：先 id，再原生 call id，最后才是指纹兜底。** 引擎在两路用同一 id 命名的调用由上面的 id 判重直接解决（codex 现在属于这一类：两路都读同一个 ThreadItem，`exec-<uuid>` 两边同值）；两路行 id 不同但原生 call id 相同的走 `toolIdentity.ts` 的精确匹配。两者都没有的引擎才落到"规范工具名 + 完整参数指纹"的一对一认领，且**只在已证明的同一回合内**生效：回合证明来自乐观行的已证明配对或非空 `transcriptAnchorId`，证明不了就两张卡都留着（宁可重复一张卡，不可吞掉用户真跑过的命令）。Edit/Write 的指纹包含修改内容；仅当实时 Edit/Write 的两侧 diff 都未到达、历史端有完整 diff 时，才按路径与顺序一对一认领。
+- **Zone 1 `serverMessages`**：来自 REST 的持久化权威历史，支撑分页前插与尾部桥接刷新。
+- **Zone 2 `liveOverlay`**：仅承载**当前在途或待结算这一轮**（或一次后台自发汇报段）的实时行；`phase` 区分 `'running'` 与 `'settling'`，`ownership` 区分两种模式：
+  - **`'full_turn'`（常态）**：发送页、编辑重发页、以及 `chat_subscribed` 携带完整回放（`replayCompleteForCurrentRun: true`）且具备 `activeRunBaseRowId` 的旁观页，独占 `baseServerRowId` 之后的整个当前回合。`computeMerged` 仅取 `serverMessages[0..cutIdx]`（若 `serverMessages[cutIdx + 1]` 已落盘为本轮首条 `user` 行，则无缝延展前缀接管该用户行以立刻获得真 ID、附件 URL 与 `transcriptAnchorId`，并跳过叠加层对应的 `local_*` 或 Codex 回显用户行）拼接 `liveOverlay.rows`——`prefixEnd` 之后的同回合半截持久化步骤在运行中绝不混入视图，数学上消除切标签、后台挂起、中途刷新导致的双份并排；当刷新仅变更被遮蔽的同回合服务端行时，`merged` 复用原数组引用避免无效重渲染。当长回合把 `baseServerRowId` 挤出最新分页窗口（`hasMore === true` 且开启时已有历史）时，整页视作本轮之后；若锚点未知（`undefined`）或已被外部重写，降级走 `'tail_append'`。
+  - **`'tail_append'`（降级路径）**：仅用于 `stale` 断线缺口恢复（stale 的 `chat_subscribed` 把既有 `full_turn` 降级，随它补发的那段事件整体丢弃、由 REST 刷新补齐）、无 `turnBaseRowId` 的 detached run 旁观页（定时任务/排队消息/Agent API）、或后台自发汇报段。以 `serverMessages` 为基线，按精确 `id`、`toolId`、最新回合内工具指纹、`providerRowKey`、已结算 `tool_result`、`thinking` 内容过滤增量；无 key 的 ACP 正文按**覆盖率**判断是否已落盘——去掉空白后按 8 字窗口切实时正文，≥90% 的窗口原样出现在最新回合的完整落盘行里即隐藏（单行覆盖要求实时正文不短于该行一半，跨多行覆盖要求至少 4 个窗口）；仍在增长的 `__streaming_` 行更严，只认最新回合**最后一条**完整同 provider 助手行，去空白后相等或长度差不到一成且覆盖率达标才隐藏。实时与落盘走两条管道，丢块、空白重排、分段边界不同都会让正文不再逐字相等。已加载窗口里没有任何用户行时（回合长于一页、中途重载的标签页），整个窗口都算最新回合，供无 key 正文对账；工具指纹不用这条。回合结束后同样走统一原子切权整体清零。
+- **Zone 3 `ephemeralNotices`**：所有永不落盘的本地消息（`protocol_error_*`、`/memory`、`/clear` 等本地命令提示、composer 校验失败错误、以及失败/中止回合在磁盘无记录时迁出的终态 `error` 卡），不创建 `liveOverlay`、不参与历史对账。
+- **原子切权与落盘延迟保护**：
+  - 每次 `complete`（含 `aborted: true`）将 `liveOverlay.phase` 置为 `'settling'` 并触发当前查看会话的历史刷新（非活跃会话留在 `'settling'`，切回激活时由 `needsSettle` 无视 30s `isStale` 立即刷新）；后台任务从 `pending: true → false` 时同样触发刷新。
+  - 成功回合切权前校验四项：顶层 `user` 行数对齐（覆盖 `chat.steer` 轮内插话）、基础输出存在、无 `contentCompleteness === 'truncated'` 滞后（保护 Antigravity `transcript_full.jsonl` 追平）、以及末段正文进度已追平（防多步长回合前半段已落盘但结论未刷盘时早切丢尾）。
+  - 暂未就绪时保留 `liveOverlay` 并由 `useChatSessionState` 按 `300ms → 800ms → 2000ms` 最多短重试 3 次（期间收到 `session_upserted` 自然合流）；就绪后立即原子清零 `liveOverlay` 与流式缓冲，内存态与 F5 刷新字节等价；3 次耗尽后若磁盘已有非截断助手回复则稳态收敛切权，避免跨引擎正文清洗差异留下永久幽灵行。
+  - 后台自发汇报段（无 `complete` 帧，含 ZCode `SendMessage` 复活旧 `Agent` 卡片原地更新 `subagentTools` 而尾部行 ID 不变的场景）在 `hasPendingBackgroundWork === false` 且完成历史刷新、无 `truncated` 滞后时直接原子切权。
+  - 协议协同：`chat.send` / `chat.edit-send` 可选附带客户端锚点 `turnBaseRowId?: string | null`（服务端在入口做类型与长度校验后记入 `ChatRun.baseRowId`）；`chat_subscribed` 在 `isProcessing: true` 时可选附带 `activeRunId`、`activeRunBaseRowId` 与 `replayCompleteForCurrentRun`（`channel.lastDroppedSeq <= run.replayAfterSeq`）。Antigravity ACP 翻译器将 `usage_update` 纳入段落闭合边界，先发 `stream_end` 再发 `status(token_budget)`，避免无工具步骤的相邻回复拼成一段。
+  - **外来帧没有 id 就不进时间线**：`appendRealtime` 入表前直接丢弃无 `id` 帧，不让一条不可渲染的帧污染叠加层；`liveOverlay` 内同引擎 `id` 帧原地顶替并保留首次落位时间戳，`vol_` 临时 id 不折叠；引擎正式文本行只认领本 scope 的占位（会话自身记在 `streamingPlaceholderId`，子代理按 `parentToolUseId` 记在 `subagentPlaceholderIds`），Codex 回显用户行顶替首个 `local_*` 乐观行；`history_truncated` 截断 `serverMessages`、清旧 `liveOverlay` 并把替换乐观行重锚到存活尾部。
 
 **提问卡的选择在渲染层兜底折叠。** 用户对 `AskUserQuestion` 的选择，服务端只在历史读取时由 `prepareTranscriptMessages` 从结果确认句折进调用的 `input.answers`（见 [providers.md](./providers.md)）；直播回合内结构化记录还没落盘，结果只有确认句，卡片读不到折入的答案会错显成 Skipped。因此 ToolRenderer 渲染提问卡（`contentType: 'question-answer'`）时做同一折叠兜底：结果已附到卡上且 `input.answers` 为空时，按 `toolUseResult.answers` → 结果 JSON → 确认句（`User has answered your questions: "问题"="回答".` / `Your questions have been answered: "问题"="回答".`）的顺序折出答案，按问题文本对齐；引擎写"用户未回答"的结果句不含确认措辞，折不出答案，卡片照常显示 Skipped。折叠只改渲染入参，不动时间线数据。
 
-**已知缺口（不伪造，写在这里）**：zcode 的 thinking 行两路 id 不同（实时是开段事件的 `${id}_reasoning`，落盘是 `(message_id, part_id)`），目前仍靠 `sessionThinkingRows.ts` 的整段正文相等来判重。要彻底收口需要引擎在 reasoning 事件上带出 part id——它的 `tool_result` 事件已经带了 `resultPartId`，文本与推理事件没有对应字段。zcode 的 assistant **正文**不受此影响：两路都发布 `zcode-message:<message_id>` 作为 `providerRowKey`，走身份对账。
+**Codex 的回合中途提问是卡片而不是正文。** `request_user_input_async` 不结束回合：提问作为 `agentMessage`（`delivery: "async"` + `questions`）下发，正文是引擎自己拼的「标题 + 选项行」。服务端收进 `text` 行的 `asyncQuestions`（id 是官方客户端回信用的 `questionItemId`）、把应答信封解析成用户行的 `answeredQuestions`（正文换成回答本身），实时与历史共用一条路径（见 [providers.md](./providers.md)）。前端 `collectAsyncQuestions` 只从行推导未答/已答，无平行状态：助手行下渲染可点提问卡（点选项即答），输入框上方有 `AsyncQuestionBar` 待回答条，用户行在正文上方引用所答问题。回答发送：回合在跑时经 `chat.steer` 插话进当前回合，`answeredQuestions` 随 options 走、由服务端包成官方信封（信封只在服务端构造，不经 websocket）；回合已结束按 `chat.send` 普通发送，服务端同样包信封。插话被拒（`STEER_UNAVAILABLE`）时前端转排队兜底，排队选项带上答案；回答在途（回显未到）时卡片按钮禁用，状态随插话卡片的生命周期清理。
+
+**已知缺口（不伪造，写在这里）**：在 `tail_append` 降级路径运行中，zcode 的 thinking 行因两路 id 不同（实时是开段事件的 `${id}_reasoning`，落盘是 `(message_id, part_id)`）仍靠 `sessionThinkingRows.ts` 的整段正文相等判重，回合结束切权后整体清零。zcode 的 assistant **正文**不受此影响：两路都发布 `zcode-message:<message_id>` 作为 `providerRowKey`，走身份对账。
 
 **压缩行在转换之后统一折叠。** 各引擎的压缩行（带 `compact`）与摘要行（`isCompactSummary`）见 [providers.md](./providers.md)。
 `normalizedToChatMessages` 逐行转换完后由 `foldCompactionRows` 走一遍：摘要折进紧邻的压缩行（历史里摘要在后、实时可能在前，两种顺序都折），

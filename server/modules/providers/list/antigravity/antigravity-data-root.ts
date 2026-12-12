@@ -36,10 +36,20 @@ export const ACP_APP_DATA_DIR_NAME = 'cloudcli-acp';
 
 /**
  * ACP settings, transcript lookups, and token snapshots share the same root.
- * Used by the Antigravity runtime, session manager, and brain path helpers.
+ * Used by the Antigravity runtime, session manager, session synchronizer
+ * (its secondary summaries database) and brain path helpers.
+ *
+ * Retired write location: new sessions never write here, but history reads
+ * keep working. The `CLOUDCLI_ANTIGRAVITY_DATA_DIR` override moves it under
+ * the override root like every other location in this module, so sandboxed
+ * setups and the sessions watcher never touch the real home's retired tree;
+ * without the override the historical home path stands unchanged.
  */
 export function getAntigravityAcpDataRoot(): string {
-  return path.join(os.homedir(), '.gemini', ACP_APP_DATA_DIR_NAME);
+  const override = process.env.CLOUDCLI_ANTIGRAVITY_DATA_DIR?.trim();
+  return override
+    ? path.join(override, ACP_APP_DATA_DIR_NAME)
+    : path.join(os.homedir(), '.gemini', ACP_APP_DATA_DIR_NAME);
 }
 
 /**
@@ -101,4 +111,23 @@ export function getAntigravityTranscriptCandidates(safeSessionId: string): strin
     path.join(getAntigravityAcpDataRoot(), 'brain', safeSessionId, '.system_generated', 'logs', 'transcript.jsonl'),
     path.join(os.homedir(), '.gemini', 'antigravity', 'brain', safeSessionId, '.system_generated', 'logs', 'transcript.jsonl'),
   ];
+}
+
+/**
+ * Returns `conversations/<id>.db` candidates for one session, newest layout
+ * first. When `CLOUDCLI_ANTIGRAVITY_DATA_DIR` is set, lookup stays inside the
+ * override tree instead of leaking into the host's legacy home directory.
+ * Consumed by `antigravity-context-window.ts` to read the engine's recorded
+ * `max_context_tokens`. `safeSessionId` must already be sanitized with
+ * `sanitizeLeafDirectoryName`.
+ */
+export function getAntigravityConversationDbCandidates(safeSessionId: string): string[] {
+  const candidates = [
+    path.join(getAntigravityDataRoot(), 'conversations', `${safeSessionId}.db`),
+    path.join(getAntigravityAcpDataRoot(), 'conversations', `${safeSessionId}.db`),
+  ];
+  if (!process.env.CLOUDCLI_ANTIGRAVITY_DATA_DIR?.trim()) {
+    candidates.push(path.join(os.homedir(), '.gemini', 'antigravity', 'conversations', `${safeSessionId}.db`));
+  }
+  return candidates;
 }

@@ -2,8 +2,9 @@ import { useEffect, useRef } from 'react';
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 
 import type { ServerEvent } from '@/shared/context/WebSocketContext';
-import type { SteerOutcome, SideQuestionEvent } from '@/shared/types';
+import type { ApprovalNoteStatus, SteerOutcome, SideQuestionEvent } from '@/shared/types';
 import { showCompletionTitleIndicator } from '@/shared/utils';
+import { approvalNoteStatusStore } from '@/modules/chat/utils/approvalNoteStatusStore';
 import { sideQuestionStore } from '@/modules/chat/hooks/useSideQuestions';
 import { playChatCompletionSound, playNotificationSound } from '@/modules/chat/utils/notificationSound';
 import type { MarkSessionIdle, MarkSessionProcessing } from '@/shared/types';
@@ -124,12 +125,17 @@ export function useChatRealtimeHandlers({
       }
       // A user message on the live stream is a steered message the agent just
       // read (the turn's own prompt is never echoed); the composer drops its
-      // card if it is one of its own.
-      const liveFrame = msg as unknown as { kind?: unknown; sessionId?: unknown; role?: unknown; id?: unknown };
+      // card if it is one of its own. The echo's id is the engine's generated
+      // one, so the pairing prefers the client message id the provider echoes
+      // back on the row when it has one (Codex's `clientId`).
+      const liveFrame = msg as unknown as { kind?: unknown; sessionId?: unknown; role?: unknown; id?: unknown; clientMessageId?: unknown };
       if (liveFrame.kind === 'text' && liveFrame.role === 'user' && typeof liveFrame.id === 'string') {
+        const echoId = typeof liveFrame.clientMessageId === 'string' && liveFrame.clientMessageId
+          ? liveFrame.clientMessageId
+          : liveFrame.id;
         onSteerOutcome?.(
           typeof liveFrame.sessionId === 'string' ? liveFrame.sessionId : (activeViewSessionIdRef.current ?? ''),
-          liveFrame.id,
+          echoId,
           'delivered',
         );
       }
@@ -139,6 +145,22 @@ export function useChatRealtimeHandlers({
       // falls through to the transcript handling below.
       if (msg.kind === 'side_question') {
         sideQuestionStore.applyEvent(msg as unknown as SideQuestionEvent);
+        return;
+      }
+
+      if (msg.kind === 'approval_note_status') {
+        const noteFrame = msg as unknown as { approvalNote?: ApprovalNoteStatus; sessionId?: string };
+        if (noteFrame.approvalNote && typeof noteFrame.approvalNote === 'object') {
+          const targetSessionId =
+            (typeof noteFrame.sessionId === 'string' && noteFrame.sessionId)
+            || noteFrame.approvalNote.sessionId;
+          if (targetSessionId) {
+            approvalNoteStatusStore.applyEvent({
+              ...noteFrame.approvalNote,
+              sessionId: targetSessionId,
+            });
+          }
+        }
         return;
       }
 
@@ -195,6 +217,10 @@ export function useChatRealtimeHandlers({
             onSessionIdle?.(directive.sessionId, {
               ifStartedBefore: statusCheckSentAtRef.current.get(directive.sessionId),
             });
+          }
+
+          if (directive.approvalNoteStatuses?.length) {
+            approvalNoteStatusStore.hydrateSession(directive.sessionId, directive.approvalNoteStatuses);
           }
 
           if (directive.sessionId === activeViewSessionIdRef.current && directive.pendingPermissions) {
@@ -257,32 +283,30 @@ export function useChatRealtimeHandlers({
             if (sessionId) {
               sessionHadBackgroundTasksRef.current.delete(sessionId);
             }
-            if (aborted) {
-              // Abort was requested — the complete event confirms it. No
-              // further UI action is needed beyond clearing the entry above.
-              return;
+          }
+
+          if (!aborted) {
+            // Celebrate only successful runs (failed runs end with success: false).
+            // If background tasks are still running, defer celebration until they complete.
+            const hasRunningBgTasks = Boolean(
+              sessionId && sessionStore.hasPendingBackgroundWork(sessionId),
+            );
+            if (sessionId && hasRunningBgTasks) {
+              sessionHadBackgroundTasksRef.current.set(sessionId, true);
+            }
+            if (success && !hasRunningBgTasks) {
+              if (sessionId) {
+                sessionHadBackgroundTasksRef.current.delete(sessionId);
+              }
+              showCompletionTitleIndicator();
+              void playChatCompletionSound();
             }
           }
 
-          // Celebrate only successful runs (failed runs end with success: false).
-          // If background tasks are still running, defer celebration until they complete.
-          const hasRunningBgTasks = Boolean(
-            sessionId && sessionStore.hasPendingBackgroundWork(sessionId),
-          );
-          if (sessionId && hasRunningBgTasks) {
-            sessionHadBackgroundTasksRef.current.set(sessionId, true);
-          }
-          if (success && !hasRunningBgTasks) {
-            if (sessionId) {
-              sessionHadBackgroundTasksRef.current.delete(sessionId);
-            }
-            showCompletionTitleIndicator();
-            void playChatCompletionSound();
-          }
-
-          // The session id is stable for the whole conversation (allocated
-          // before the first send), so the only follow-up is syncing the
-          // viewed conversation with the now-persisted transcript.
+          // Sync the viewed conversation with the now-persisted transcript on
+          // every terminal outcome (including aborted runs) so the settling
+          // overlay hands off cleanly. Non-viewed sessions stay marked settling
+          // in the store and refresh automatically when switched back into view.
           if (sessionId && sessionId === activeViewSessionIdRef.current) {
             void requestLatestMessages(sessionId, isActiveRef.current);
           }
@@ -314,6 +338,10 @@ export function useChatRealtimeHandlers({
               });
               showCompletionTitleIndicator();
               void playChatCompletionSound();
+              // Reconcile spontaneous background reports and resumed subagent
+              // cards with persisted history once background work finishes.
+              const allowNetwork = isActiveRef.current && directive.sessionId === activeViewSessionIdRef.current;
+              void requestLatestMessages(directive.sessionId, allowNetwork);
             }
           } else if (directive.text && directive.sessionId) {
             onSessionProcessing?.(directive.sessionId, {

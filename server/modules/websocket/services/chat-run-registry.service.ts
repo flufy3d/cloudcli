@@ -95,6 +95,13 @@ type ChatRun = {
   writer: ChatSessionWriter;
   /** Last session event before this run; fresh pages replay only this turn. */
   readonly replayAfterSeq: number;
+  /**
+   * Last persisted row id before this turn started, supplied by an interactive
+   * client (`null` for an empty session's first turn, `undefined` for detached
+   * runs or legacy clients). Forwarded on `chat_subscribed` so mid-run tabs can
+   * anchor their live overlay at the exact turn boundary.
+   */
+  readonly baseRowId?: string | null;
   startedAt: number;
   completedAt: number | null;
   /**
@@ -181,6 +188,11 @@ const sessionChannels = new Map<string, ChatSessionChannel>();
  */
 const sessionWatermarks = new Map<string, number>();
 
+/** The composer strip's full snapshot: session state, safe for every tab watching the session. */
+function isBackgroundTasksSnapshot(message: NormalizedMessage): boolean {
+  return message.kind === 'status' && message.text === 'background_tasks';
+}
+
 /**
  * Sockets that have asked to watch a session, kept even while the session has
  * no active run.
@@ -197,11 +209,6 @@ const sessionWatermarks = new Map<string, number>();
  * (`forgetSessionSubscriber`) and dead sockets are pruned lazily on attach.
  */
 const sessionSubscribers = new Map<string, Set<RealtimeClientConnection>>();
-
-/** The composer strip's full snapshot: session state, safe for every tab watching the session. */
-function isBackgroundTasksSnapshot(message: NormalizedMessage): boolean {
-  return message.kind === 'status' && message.text === 'background_tasks';
-}
 
 /**
  * Answers whether a completed run must stay registered a while longer. Set by
@@ -505,6 +512,8 @@ export const chatRunRegistry = {
     userId: string | number | null;
     /** What the user calls the session, for notification titles. */
     sessionName?: string | null;
+    /** Last persisted row id before this turn started, when supplied by the sender. */
+    baseRowId?: string | null;
   }): ChatRun | null {
     const existing = runs.get(input.appSessionId);
     if (existing && existing.status === 'running') {
@@ -539,6 +548,7 @@ export const chatRunRegistry = {
       },
       writer: null as unknown as ChatSessionWriter,
       replayAfterSeq: channel.lastSeq,
+      ...(input.baseRowId !== undefined ? { baseRowId: input.baseRowId } : {}),
       startedAt: Date.now(),
       completedAt: null,
       endReason: null,
@@ -753,8 +763,10 @@ export const chatRunRegistry = {
       run.writer.updateWebSocket(connection);
       return true;
     }
-    // A finished run's late events reach the socket through the session's
-    // audience (its writer's `extraAudience`), so it is not attached here.
+    // A finished run is not attached here: its `background_tasks` snapshots
+    // still reach the socket through the session's audience (its writer's
+    // `extraAudience`), and a run whose background work is outstanding is
+    // attached by the caller through `includeRun`.
     return Boolean(channel);
   },
 

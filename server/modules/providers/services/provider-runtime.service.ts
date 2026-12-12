@@ -2,13 +2,15 @@ import { providerRegistry } from '@/modules/providers/provider.registry.js';
 import { providerModelsService } from '@/modules/providers/services/provider-models.service.js';
 import { sessionsService } from '@/modules/providers/services/sessions.service.js';
 import type { IProvider } from '@/shared/interfaces.js';
-import { errorMessage } from '@/shared/utils.js';
+import { errorMessage, permissionDecisionReceipt } from '@/shared/utils.js';
 import type {
   ActiveBackgroundTask,
+  ApprovalNoteStatus,
   TaskBridgeEngineCall,
   AnyRecord,
   LLMProvider,
   NormalizedMessage,
+  PermissionDecisionReceipt,
   ProviderPermissionDecision,
   ProviderRunFunction,
   ProviderRuntimeContext,
@@ -273,7 +275,7 @@ export function createProviderRuntimeService(
       return Boolean(await runtime.stopBackgroundTask?.(sessionId, taskId));
     },
 
-    async steer(providerName: LLMProvider, sessionId: string, command: string, options: { messageId: string; images?: unknown; files?: unknown }): Promise<boolean> {
+    async steer(providerName: LLMProvider, sessionId: string, command: string, options: { messageId: string; images?: unknown; files?: unknown; answeredQuestions?: unknown }): Promise<boolean> {
       // A runtime that cannot write into a running turn has nothing to steer.
       const { runtime } = dependencies.resolveProvider(providerName);
       return Boolean(await runtime.steer?.(sessionId, command, options));
@@ -331,6 +333,47 @@ export function createProviderRuntimeService(
       }
     },
 
+    /**
+     * Resolves a pending tool approval with a structured receipt.
+     *
+     * Providers that expose `permissions.resolveWithReceipt` handle atomic
+     * locking, expiry reporting, and optional approval-note delivery directly.
+     * Providers without it fall back to `resolve` only when `requireNote` is
+     * not set (refusing `requireNote: true` so a note is never dropped silently).
+     */
+    async resolveToolApprovalWithReceipt(
+      requestId: string,
+      decision: ProviderPermissionDecision,
+    ): Promise<PermissionDecisionReceipt> {
+      const providers = dependencies.listProviders();
+      for (const provider of providers) {
+        if (!provider.runtime.permissions?.resolveWithReceipt) continue;
+        const receipt = await provider.runtime.permissions.resolveWithReceipt(requestId, decision);
+        if (receipt !== null) {
+          return receipt;
+        }
+      }
+
+      if (decision.requireNote || (typeof decision.note === 'string' && decision.note.trim().length > 0)) {
+        return permissionDecisionReceipt(
+          { requestId, sessionId: null, provider: null, status: 'not_found' },
+          {
+            noteStage: 'failed',
+            code: 'APPROVAL_NOT_FOUND',
+            error: 'No active approval request supporting notes was found for this requestId.',
+          },
+        );
+      }
+
+      return permissionDecisionReceipt(
+        { requestId, sessionId: null, provider: null, status: 'not_found' },
+        {
+          code: 'APPROVAL_NOT_FOUND',
+          error: 'No active approval request was found for this requestId.',
+        },
+      );
+    },
+
     getPendingApprovalsForSession(sessionId: string): unknown[] {
       return dependencies.listProviders().flatMap(
         (provider) => provider.runtime.permissions?.listPending(sessionId) ?? [],
@@ -341,6 +384,12 @@ export function createProviderRuntimeService(
       for (const provider of dependencies.listProviders()) {
         provider.runtime.permissions?.reconcilePending?.(sessionId);
       }
+    },
+
+    getApprovalNoteStatusesForSession(sessionId: string): ApprovalNoteStatus[] {
+      return dependencies.listProviders().flatMap(
+        (provider) => provider.runtime.permissions?.listApprovalNoteStatuses?.(sessionId) ?? [],
+      );
     },
 
     backgroundWorkQueuesInput(providerName: LLMProvider, sessionId: string): boolean {

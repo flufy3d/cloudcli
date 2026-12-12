@@ -12,6 +12,7 @@
  */
 
 import type {
+  ApprovalNoteStatus,
   NormalizedMessage,
   ScheduledJobsChangedEvent,
   SessionRemovedEvent,
@@ -36,6 +37,19 @@ export type ChatSubscribedEvent = {
   replayFromSeq?: number;
   /** Fresh-page baseline: completed turns are loaded through REST, not replayed. */
   replayAfterSeq?: number;
+  /** Identifier of the currently running turn when `isProcessing` is true. */
+  activeRunId?: string;
+  /**
+   * Last persisted row id before the active run started (`null` for the first
+   * turn of an empty session; omitted when the run began without a client anchor).
+   */
+  activeRunBaseRowId?: string | null;
+  /**
+   * True when the server's replay buffer still retains every frame emitted since
+   * the active run started (`lastDroppedSeq <= replayAfterSeq`), allowing a
+   * fresh tab to claim full-turn ownership without falling back to tail-append.
+   */
+  replayCompleteForCurrentRun?: boolean;
   /**
    * Whether the client's `lastSeq` already fell out of the replay buffer, in
    * which case catching up needs a REST refresh rather than a replay.
@@ -48,6 +62,8 @@ export type ChatSubscribedEvent = {
    * dismiss.
    */
   pendingPermissions: unknown[];
+  /** Recent approval-note delivery statuses for the session, restored on subscribe. */
+  approvalNoteStatuses?: ApprovalNoteStatus[];
   backgroundTasks?: import('./chatEvents.js').ActiveBackgroundTask[];
   /** Includes a follow-up reply whose task card has already disappeared. */
   backgroundWorkPending?: boolean;

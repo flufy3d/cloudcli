@@ -19,7 +19,7 @@ import { useVoiceAvailable } from '@/modules/chat/hooks/useVoiceAvailable';
 import type { QueuedDraft } from '@/modules/chat/hooks/useChatComposerState';
 import type { LLMProvider, SessionActivity, ScheduledJob, ScheduledMessage } from '@/shared/types';
 import { MCP_ELICITATION_TOOL_NAME } from '@/shared/constants';
-import type { BackgroundSendChoice, BackgroundSendPrompt, PendingPermissionRequest, PendingSteer, PermissionMode } from '@/shared/types';
+import type { AsyncQuestion, BackgroundSendChoice, BackgroundSendPrompt, PendingPermissionRequest, PendingSteer, PermissionMode } from '@/shared/types';
 import type { ComposerAttachmentBlock, ComposerAttachmentItem, ComposerAttachmentQueue } from '@/shared/types';
 import type { ProviderModelOption } from '@/shared/types';
 import {
@@ -39,10 +39,13 @@ import ComposerAttachment from '@/modules/chat/composer/ComposerAttachment';
 import AttachmentRejectionNotice from '@/modules/chat/composer/AttachmentRejectionNotice';
 import VoiceInputButton from '@/modules/chat/composer/VoiceInputButton';
 import PermissionRequestsBanner from '@/modules/chat/composer/PermissionRequestsBanner';
+import { useApprovalNoteStatuses } from '@/modules/chat/utils/approvalNoteStatusStore';
 import TokenUsageSummary from '@/modules/chat/composer/TokenUsageSummary';
 import { ContextUsageBar } from '@/modules/chat/composer/ContextUsageBar';
 import QueuedMessageCard from '@/modules/chat/composer/QueuedMessageCard';
 import SteeredMessageCard from '@/modules/chat/composer/SteeredMessageCard';
+import { AsyncQuestionBar } from '@/modules/chat/composer/AsyncQuestionBar';
+import type { OpenAsyncQuestion } from '@/modules/chat/utils/asyncQuestions';
 import { ScheduleMessagePopover } from '@/modules/chat/composer/ScheduleMessagePopover';
 import { ScheduledMessageList } from '@/modules/chat/composer/ScheduledMessageList';
 import BackgroundTaskIndicator from '@/modules/chat/composer/BackgroundTaskIndicator';
@@ -74,6 +77,9 @@ type ChatComposerProps = {
     decision: { allow?: boolean; message?: string; rememberEntry?: string | null; updatedInput?: unknown },
   ) => void;
   handleGrantToolPermission: (suggestion: { entry: string; toolName: string }) => { success: boolean };
+  sessionId?: string | null;
+  onDismissPermissionRequest?: (requestId: string) => void;
+  onInsertIntoComposer?: (text: string) => void;
   activity: SessionActivity | null;
   isLoading: boolean;
   onAbortSession: () => void;
@@ -196,11 +202,19 @@ type ChatComposerProps = {
   sideQuestionSessionId?: string | null;
   /** Messages sent into the running turn that the agent has not read yet, each shown as a card above the composer until its echo lands in the transcript. */
   pendingSteers?: PendingSteer[];
+  /** Mid-turn questions nobody has answered yet, oldest first; shown as a bar above the composer while the stream scrolls their cards away. */
+  openAsyncQuestions?: OpenAsyncQuestion[];
+  /** Question ids whose answer is still on its way; their choices are disabled. */
+  answeringAsyncQuestionIds?: ReadonlySet<string>;
+  /** Sends one answer to a mid-turn question into the conversation. */
+  onAnswerAsyncQuestion?: (question: AsyncQuestion, answer: string) => void;
 }
 
 // A stable empty default, so a composer with no steered messages (every
 // caller but the chat tab) does not get a new array each render.
 const NO_PENDING_STEERS: PendingSteer[] = [];
+// Same, for the composer's pending-question bar.
+const NO_OPEN_ASYNC_QUESTIONS: OpenAsyncQuestion[] = [];
 
 /** The schedule trigger keeps its desktop slot; phones reach the same form from the ＋ panel. */
 const SHOW_SCHEDULE_TRIGGER = true;
@@ -209,6 +223,9 @@ function ChatComposer({
   pendingPermissionRequests,
   handlePermissionDecision,
   handleGrantToolPermission,
+  sessionId = null,
+  onDismissPermissionRequest,
+  onInsertIntoComposer,
   activity,
   isLoading,
   onAbortSession,
@@ -294,6 +311,9 @@ function ChatComposer({
   onResolveBackgroundSendPrompt,
   supportsSteering = false,
   pendingSteers = NO_PENDING_STEERS,
+  openAsyncQuestions = NO_OPEN_ASYNC_QUESTIONS,
+  answeringAsyncQuestionIds,
+  onAnswerAsyncQuestion,
   onSteerFromComposer,
   supportsSideQuestions = false,
   onAskSideQuestion,
@@ -362,6 +382,8 @@ function ChatComposer({
 
   // Hide the thinking/status bar while any permission request is pending
   const hasPendingPermissions = pendingPermissionRequests.length > 0;
+  const approvalNoteStatuses = useApprovalNoteStatuses(sessionId);
+  const showPermissionBanner = hasPendingPermissions || approvalNoteStatuses.length > 0;
   const hasActivityIndicator = Boolean(activity && !hasPendingPermissions);
 
   const hasQueuedDraft = Boolean(queuedDraft);
@@ -423,14 +445,17 @@ function ChatComposer({
         </div>
       )}
 
-      {pendingPermissionRequests.length > 0 && (
+      {showPermissionBanner && (
         <div className="mx-auto mb-3 chat-content-width">
           <PermissionRequestsBanner
             provider={provider}
             providerLabel={providerLabel}
+            sessionId={sessionId}
             pendingPermissionRequests={pendingPermissionRequests}
             handlePermissionDecision={handlePermissionDecision}
             handleGrantToolPermission={handleGrantToolPermission}
+            onDismissPermissionRequest={onDismissPermissionRequest}
+            onInsertIntoComposer={onInsertIntoComposer}
           />
         </div>
       )}
@@ -475,6 +500,14 @@ function ChatComposer({
       {pendingSteers.map((steer) => (
         <SteeredMessageCard key={steer.messageId} steer={steer} providerLabel={providerLabel} />
       ))}
+
+      {openAsyncQuestions.length > 0 && (
+        <AsyncQuestionBar
+          questions={openAsyncQuestions}
+          answeringIds={answeringAsyncQuestionIds}
+          onAnswer={onAnswerAsyncQuestion}
+        />
+      )}
 
       {queuedDraft && (
         <QueuedMessageCard

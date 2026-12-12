@@ -19,6 +19,8 @@ import type {
 } from '@shared/protocol/chatEvents';
 
 import type {
+  AnsweredQuestion,
+  AsyncQuestion,
   BackgroundTaskStatus,
   CompactionInfo,
   LiveTaskStatus,
@@ -72,6 +74,9 @@ export type {
 
 export type {
   ActiveBackgroundTask,
+  AnsweredQuestion,
+  ApprovalNoteStatus,
+  AsyncQuestion,
   BackgroundTaskStatus,
   CompactionInfo,
   GatewayEventKind,
@@ -79,6 +84,9 @@ export type {
   LLMProvider,
   MemoryCitation,
   MessageKind,
+  PermissionDecisionReceipt,
+  PermissionNoteDeliveryStage,
+  PermissionNoteTiming,
   ServerEventKind,
   ScheduledJobsChangedEvent,
   SessionRemovedEvent,
@@ -622,6 +630,15 @@ export type ChatMessage = {
    * session's own rows. Absent on every row the session itself owns.
    */
   sideQuestion?: { sideQuestionId: string; sessionId: string; status: string };
+  /**
+   * Assistant rows: questions the engine asked mid-turn and kept working
+   * through (Codex's `request_user_input_async`). Rendered as an answerable
+   * card under the reply; each answer goes back as a user turn carrying
+   * `answeredQuestions`.
+   */
+  asyncQuestions?: AsyncQuestion[];
+  /** User rows: the questions this turn answers, as the provider read them off the reply. */
+  answeredQuestions?: AnsweredQuestion[];
 }
 
 /** The user's locally persisted Claude preferences (default permission mode and allowed/disallowed tool lists, plus project sort order) read from and written back to browser storage. */
@@ -1371,12 +1388,14 @@ export type Plugin = {
   author: string;
   icon: string;
   type: 'react' | 'module';
-  slot: 'tab';
+  slot: 'tab' | 'permission-card';
   entry: string;
   server: string | null;
   permissions: string[];
   /** Tool names, or prefixes ending in `*`, whose chat rows this plugin renders via its module's `renderTool`. */
   toolRenderers?: string[];
+  /** Provider ids (or `*`) whose pending tool-approval cards mount this plugin when `slot` is `permission-card`. */
+  permissionCardProviders?: string[];
   enabled: boolean;
   serverRunning: boolean;
   dirName: string;
@@ -1945,86 +1964,37 @@ export type SubagentChildTool = {
   timestamp: Date;
 }
 
-// ─── Per-session slot ────────────────────────────────────────────────────────
-
-export type SessionStatus = 'idle' | 'loading' | 'streaming' | 'error';
-
-export type SessionSlot = {
-  serverMessages: NormalizedMessage[];
-  realtimeMessages: NormalizedMessage[];
-  merged: NormalizedMessage[];
-  /** @internal Cache-invalidation refs for computeMerged */
-  _lastServerRef: NormalizedMessage[];
-  _lastRealtimeRef: NormalizedMessage[];
-  /**
-   * @internal Serializes history reads for this session so an older-page
-   * request calculates its offset after any latest-page refresh completes.
-   */
-  _historyMutationQueue: Promise<void>;
-  status: SessionStatus;
-  fetchedAt: number;
-  total: number;
-  hasMore: boolean;
-  offset: number;
-  tokenUsage: unknown;
-}
-
-const EMPTY: NormalizedMessage[] = [];
-const SESSION_HISTORY_REQUEST_TIMEOUT_MS = 30_000;
-
-function createEmptySlot(): SessionSlot {
-  return {
-    serverMessages: EMPTY,
-    realtimeMessages: EMPTY,
-    merged: EMPTY,
-    _lastServerRef: EMPTY,
-    _lastRealtimeRef: EMPTY,
-    status: 'idle',
-    fetchedAt: 0,
-    total: 0,
-    hasMore: false,
-    offset: 0,
-    tokenUsage: null,
-    _historyMutationQueue: Promise.resolve(),
-  };
-}
-
-type SessionHistoryPage = {
-  messages: NormalizedMessage[];
-  total: number;
-  hasMore: boolean;
-  tokenUsage?: unknown;
-};
-
 // ---------------------------
 //----------------- DIAGNOSTICS ------------
+
+/**
+ * Snapshot of the session's active live turn overlay, when one exists.
+ * Used by `useSessionStore` and `diagnosticsReport` to report timeline ownership.
+ */
+export type TimelineLiveOverlaySnapshot = {
+  ownership: 'full_turn' | 'tail_append';
+  phase: 'running' | 'settling';
+  baseServerRowId: string | null | undefined;
+  settleAttempts: number;
+  isBackgroundReport: boolean;
+  rows: NormalizedMessage[];
+};
 
 /**
  * What the chat timeline was holding for one session when a diagnostics report
  * was taken.
  *
- * The timeline merges two sources (persisted history and the live stream), and
- * the failures worth reporting are disagreements between them — a row rendered
- * twice, or a prompt that never retired. Reported together with the frames
- * that produced them, so the report shows both the input and the result.
+ * The timeline separates persisted history (`serverMessages`), the single
+ * active or settling live turn (`liveOverlay`), and never-persisted local
+ * notices (`ephemeralNotices`).
  *
  * Produced by the chat module's session store, consumed by the diagnostics
  * report builder.
  */
 export type TimelineSnapshot = {
   serverMessages: NormalizedMessage[];
-  realtimeMessages: NormalizedMessage[];
-  retiredOptimisticUserAnchors: Array<[string, string]>;
-  /**
-   * Optimistic prompts whose pairing counts as proven. A live row can only
-   * reconcile against its own turn's persisted rows through one of these, so
-   * a duplicate reply is read here first: a prompt missing from this list
-   * while `retiredOptimisticUserAnchors` holds it is a pairing that never
-   * became a fact.
-   */
-  provenOptimisticUserAnchors: string[];
-  pendingPrompts: Array<[string, unknown]>;
-  runEnded: boolean;
+  liveOverlay: TimelineLiveOverlaySnapshot | null;
+  ephemeralNotices: NormalizedMessage[];
 };
 
 /**

@@ -20,7 +20,8 @@ import { useProviderCapabilitiesMap } from '@/shared/hooks/useProviderCapabiliti
 import { useQueuedMessageSync } from '@/modules/chat/hooks/useQueuedMessageSync';
 import ChatMessagesPane from '@/modules/chat/transcript/ChatMessagesPane';
 import ProviderSelectionEmptyState from '@/modules/chat/transcript/ProviderSelectionEmptyState';
-import type { ChatMessage, ActiveBackgroundTask, ScheduledMessage } from '@/shared/types';
+import { collectAsyncQuestions } from '@/modules/chat/utils/asyncQuestions';
+import type { ActiveBackgroundTask, AsyncQuestion, ChatMessage, ScheduledMessage } from '@/shared/types';
 import { api } from '@/shared/api';
 import { useSessionFork } from '@/shared/hooks/useSessionFork';
 import ChatComposer from '@/modules/chat/composer/ChatComposer';
@@ -105,6 +106,7 @@ function ChatInterface({
   const {
     chatMessages,
     addMessage,
+    getTurnBaseRowId,
     sessionActivity,
     isProcessing,
     canAbortSession,
@@ -174,11 +176,13 @@ function ChatInterface({
   // the session gateway before the first send. Record it locally and put it
   // in the URL — this id never changes again, so there is no later handoff.
   const handleSessionEstablished = useCallback<NonNullable<ChatInterfaceProps['onSessionEstablished']>>((sessionId, context) => {
+    sessionStore.markEmptySession(sessionId);
     persistPermissionModeForSession(sessionId);
     setCurrentSessionId(sessionId);
     onSessionEstablished?.(sessionId, context);
     onNavigateToSession?.(sessionId);
   }, [
+    sessionStore,
     persistPermissionModeForSession,
     setCurrentSessionId,
     onSessionEstablished,
@@ -284,6 +288,8 @@ function ChatInterface({
     pendingSteers,
     handleSteerOutcome,
     steerFromComposer,
+    answerAsyncQuestions,
+    pendingAnswers,
     recallContentToComposer,
     askSideQuestionFromComposer,
 } = useChatComposerState({
@@ -312,12 +318,35 @@ function ChatInterface({
     onShowSettings,
     stickToBottomAfterSend: stickToBottom,
     addMessage,
+    getTurnBaseRowId,
     setPendingPermissionRequests,
     resolvePermissionModeForProvider,
     backgroundTasks,
     hasActiveBackgroundTasks,
     isConnected,
   });
+
+  // Mid-turn questions and their answers, derived from the rows themselves so
+  // the cards, the pending bar and the user bubbles always agree with what the
+  // conversation said. In-flight answers come from the composer, keyed by the
+  // steer that carries them.
+  const asyncQuestionState = useMemo(() => collectAsyncQuestions(chatMessages), [chatMessages]);
+  const asyncQuestionAnswers = useMemo(
+    () => new Map([...asyncQuestionState.answers].map(([id, answer]) => [id, answer.answer])),
+    [asyncQuestionState],
+  );
+  const answeringAsyncQuestionIds = useMemo(
+    () => new Set(pendingAnswers.flatMap((entry) => entry.answers.map((answer) => answer.id))),
+    [pendingAnswers],
+  );
+  const openAsyncQuestions = useMemo(() => (
+    asyncQuestionState.asked.filter((question) => !asyncQuestionAnswers.has(question.id))
+  ), [asyncQuestionState, asyncQuestionAnswers]);
+
+  /** Answers one question from its card; the hook batches whichever answers it is given. */
+  const answerOneAsyncQuestion = useCallback((question: AsyncQuestion, answer: string) => {
+    answerAsyncQuestions([{ id: question.id, question: question.title, answer }]);
+  }, [answerAsyncQuestions]);
 
   useQueuedMessageSync({
     activeSessionId: selectedSession?.id || currentSessionId || null,
@@ -601,6 +630,9 @@ function ChatInterface({
             : undefined}
           onForkFromMessage={supportsSessionForking ? handleForkFromMessage : undefined}
           isForking={Boolean(selectedSession?.id && forkingSessionIds.has(selectedSession.id))}
+          asyncQuestionAnswers={asyncQuestionAnswers}
+          answeringAsyncQuestionIds={answeringAsyncQuestionIds}
+          onAnswerAsyncQuestion={answerOneAsyncQuestion}
           isLoadingMoreMessages={isLoadingMoreMessages}
           createDiff={createDiff}
           onFileOpen={onFileOpen}
@@ -629,6 +661,16 @@ function ChatInterface({
           pendingPermissionRequests={pendingPermissionRequests}
           handlePermissionDecision={handlePermissionDecision}
           handleGrantToolPermission={handleGrantToolPermission}
+          sessionId={currentSessionId}
+          onDismissPermissionRequest={(requestId) => {
+            setPendingPermissionRequests((previous) =>
+              previous.filter((request) => request.requestId !== requestId),
+            );
+          }}
+          onInsertIntoComposer={(text) => recallContentToComposer(text, currentSessionId || selectedSession?.id || '')}
+          openAsyncQuestions={openAsyncQuestions}
+          answeringAsyncQuestionIds={answeringAsyncQuestionIds}
+          onAnswerAsyncQuestion={answerOneAsyncQuestion}
           activity={sessionActivity}
           isLoading={isProcessing}
           onAbortSession={handleAbortSession}

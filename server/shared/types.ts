@@ -75,6 +75,9 @@ import type {
 } from '../../shared/protocol/quota.js';
 import type {
   ActiveBackgroundTask,
+  AnsweredQuestion,
+  ApprovalNoteStatus,
+  AsyncQuestion,
   BackgroundTaskStatus,
   BackgroundTaskSummary,
   CompactionInfo,
@@ -83,6 +86,9 @@ import type {
   MemoryCitation,
   MessageKind,
   NormalizedMessage,
+  PermissionDecisionReceipt,
+  PermissionNoteDeliveryStage,
+  PermissionNoteTiming,
   ServerEventKind,
   SessionForkAncestor,
   ScheduledJobsChangedEvent,
@@ -102,6 +108,9 @@ import type {
 
 export type {
   ActiveBackgroundTask,
+  AnsweredQuestion,
+  ApprovalNoteStatus,
+  AsyncQuestion,
   BackgroundTaskStatus,
   BackgroundTaskSummary,
   CompactionInfo,
@@ -110,6 +119,9 @@ export type {
   MemoryCitation,
   MessageKind,
   NormalizedMessage,
+  PermissionDecisionReceipt,
+  PermissionNoteDeliveryStage,
+  PermissionNoteTiming,
   ServerEventKind,
   SessionForkAncestor,
   ScheduledJobsChangedEvent,
@@ -542,6 +554,10 @@ export type ProviderPermissionDecision = {
   updatedInput?: unknown;
   message?: string;
   rememberEntry?: unknown;
+  /** Optional follow-up user note attached to an approval decision. */
+  note?: string;
+  /** When true, refuse committing the decision if note delivery cannot be staged. */
+  requireNote?: boolean;
 };
 
 //----------------- ANTIGRAVITY ACP ------------
@@ -551,16 +567,25 @@ export type AcpNotification = { method: string; params: unknown };
 
 /**
  * Decision delivered by the ACP card bridge to a suspended Antigravity turn.
- * Expiry denies the pending action. Abort settles the cancelled turn without a follow-up prompt.
+ * Expiry denies the pending action. Abort settles the cancelled turn without a
+ * follow-up prompt. Closure (the ACP connection or the turn ended under the
+ * card) retracts the cards so waiters settle without an answer.
  */
 export type AcpCardOutcome = ProviderPermissionDecision & {
   aborted?: boolean;
   expired?: boolean;
+  /** Set by the retraction sites when the connection or the turn closed. */
+  closed?: boolean;
 };
 
 // ---------------------------
 export type ProviderRuntimePermissionGateway = {
   resolve(requestId: string, decision: ProviderPermissionDecision): void;
+  /** Resolves one card and returns a structured receipt (optional; falls back to resolve). */
+  resolveWithReceipt?(
+    requestId: string,
+    decision: ProviderPermissionDecision,
+  ): Promise<PermissionDecisionReceipt | null>;
   listPending(sessionId: string): unknown[];
   /**
    * Re-reads the interactions the engine still holds for a session and
@@ -570,6 +595,8 @@ export type ProviderRuntimePermissionGateway = {
    * undefined, and callers must treat that as "nothing to reconcile".
    */
   reconcilePending?(sessionId: string): void;
+  /** Recent approval-note delivery statuses for a session, restored on subscribe/reconnect. */
+  listApprovalNoteStatuses?(sessionId: string): ApprovalNoteStatus[];
 };
 
 //----------------- CODEX AUTOMATIC SESSION TITLES ------------

@@ -4,7 +4,7 @@ import type { RefObject } from 'react';
 import { Virtualizer } from 'virtua';
 import type { VirtualizerHandle } from 'virtua';
 
-import type { ChatMessage, Project, ProjectSession, LLMProvider } from '@/shared/types';
+import type { AsyncQuestion, ChatMessage, Project, ProjectSession, LLMProvider } from '@/shared/types';
 import { getIntrinsicMessageKey } from '@/modules/chat/utils/messageKeys';
 import { isToolGroupItem } from '@/modules/chat/utils/toolGrouping';
 import type { MessageListItem } from '@/modules/chat/utils/toolGrouping';
@@ -66,6 +66,12 @@ type ChatMessagesPaneProps = {
   onForkFromMessage?: (message: ChatMessage) => void;
   /** True while a fork requested from this pane's session is in flight. */
   isForking?: boolean;
+  /** The answers the transcript records for mid-turn questions, keyed by question id. */
+  asyncQuestionAnswers?: Map<string, string>;
+  /** Question ids whose answer is still on its way; their choices are disabled. */
+  answeringAsyncQuestionIds?: ReadonlySet<string>;
+  /** Sends one answer to a mid-turn question into the conversation. */
+  onAnswerAsyncQuestion?: (question: AsyncQuestion, answer: string) => void;
   isLoadingMoreMessages: boolean;
   /** Row a search jump landed on, flashed to orient the reader. */
   highlightedItemIndex: number | null;
@@ -132,6 +138,9 @@ function ChatMessagesPane({
   editDisabledReason,
   onForkFromMessage,
   isForking = false,
+  asyncQuestionAnswers,
+  answeringAsyncQuestionIds,
+  onAnswerAsyncQuestion,
   isLoadingMoreMessages,
   highlightedItemIndex,
   createDiff,
@@ -321,6 +330,9 @@ function ChatMessagesPane({
             editDisabledReason={editDisabledReason}
             onForkFromMessage={onForkFromMessage}
             isForking={isForking}
+            asyncQuestionAnswers={asyncQuestionAnswers}
+            answeringAsyncQuestionIds={answeringAsyncQuestionIds}
+            onAnswerAsyncQuestion={onAnswerAsyncQuestion}
           />
         )}
       </div>
@@ -342,6 +354,9 @@ function ChatMessagesPane({
     showRawParameters,
     showThinking,
     transcriptItems,
+    asyncQuestionAnswers,
+    answeringAsyncQuestionIds,
+    onAnswerAsyncQuestion,
   ]);
 
   return (

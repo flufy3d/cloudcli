@@ -26,11 +26,17 @@ React 18 + TypeScript + Vite 7（`vite.config.js`，别名 `@` → `src/`，`@sh
 
 composer 的定时卡片同样不走 Context，也不是实时状态：`useScheduledJobs` / `useScheduledMessages` 都是普通拉取，只在创建、删除、切换会话，以及**所在会话的 run 结束时**（`isProcessing` 落沿）重新拉取——仅一次任务跑完已自停用、定时消息已发出，都要靠这次刷新才会从输入框上方消失。
 
+审批附言状态既不走 Context 也不进时间线：`src/modules/chat/utils/approvalNoteStatusStore.ts` 是按会话分桶的内存 store（`useSyncExternalStore` 订阅，每会话留 10 条）。`approval_note_status` 帧由 `useChatRealtimeHandlers` 写入（时间线路由动作是 `none`，不建消息行），`chat_subscribed.approvalNoteStatuses` 在订阅时水合；阶段只升不降，`failed` / `cancelled` 是终态、不被重放的旧帧覆盖；用户关掉的状态条只记在本页，其后的非终态更新不再出现。输入框上方横幅在有挂起审批卡或本会话有附言状态时挂载。
+
+插件槽位有三种：`tab`（工作区标签页）、`toolRenderers`（聊天工具行）、`permission-card`（审批卡内；宿主不自带界面，文案与交互由插件提供）。只有 `tab` 进 `WorkspaceTabs`；`permission-card` 按 `permissionCardProviders`（引擎 id 或 `*`，不声明即对所有引擎生效）匹配当前会话引擎后挂进 `PermissionRequestsBanner`，原生同意/拒绝按钮仍由宿主渲染，插件提交期间置灰。插件拿到的宿主接口只有 `submitDecision`（走审批回执端点）和指向自己插件服务端的 `rpc`（状态条另有 `dismissNoteStatus` / `insertIntoComposer`），碰不到登录令牌与 WebSocket。`permission-card` 模块与工具行渲染器同一套加载方式（带鉴权取资产 → Blob URL import，按「插件:入口」缓存，更新/卸载时失效）；加载或渲染失败只打 console.error，回退为纯原生审批卡。
+
 `SessionProtectionContext` 的活动表用 `background` 标记区分"主轮"与"只剩后台任务"两种条目；只剩后台任务时消息是否排队由能力矩阵 `inputWhileBusy` 决定（见 [chat.md](./chat.md)），活动表本身不作排队判断。
 
 `SessionProtectionContext` 的活动表区分主轮和后台等待两个阶段。后台等待包括任务执行和后续汇报，卡片消失不等于活动结束；后台结束事件只清后台阶段，新主轮会建立自己的活动。阶段交接不依赖毫秒时间比较。消息排队、中止资格和提示音按后台等待状态判断，具体链路见 [chat.md](./chat.md)。
 
 活动项还带一个"在等引擎"的标志：常驻引擎把已提交的回合握在原生线程空闲之前，这段时间活动药丸显示"排队中——等引擎空闲"，按钮说明它取消的是排队中的消息，而不是停止正在跑的回合。这个标志既来自 `running-sessions` 的轮询，也来自引擎自己发的活动状态帧；两者都走同一份活动项，轮询不报它的时候保留上一次的值。"在汇报"（`reporting`，挂在后台条目上）走同一条路：后台工作结束后引擎自己起一轮汇报，药丸显示"正在汇报后台结果"，仍有后台工作时在旁边列出，没有时不显示任务数；运行时在会话还有工作时总是明确报出这个标志，汇报结束就报 false，否则保留上次值的规则会让它停在 true。
+
+主轮进行中时，`running-sessions` 轮询把该会话仍在运行的任务（`tasks`）挂在活动项上，药丸在动作词后面列出任务名（"处理中… 子代理 xxx"），圆点仍是主轮颜色、停止按钮保留。任务名跟着活动项走：这一轮在排队等引擎时同样列出，按钮仍是取消排队；任务名不再只在后台阶段显示。
 
 前后端共用的 `NormalizedMessage` 是聊天时间线的 wire contract；provider 给出的跨路行身份和历史正文完整度必须由 WebSocket 与历史接口原样传入 `SessionTimelineStore`，不能在视图模型层重新生成。身份的分段与对账规则见 [chat.md](./chat.md)。本地 Markdown 图片经授权端点转换为 Blob URL 后，组件换图或卸载必须中止请求并恰好释放一次 URL。
 
@@ -57,11 +63,15 @@ composer 的定时卡片同样不走 Context，也不是实时状态：`useSched
 前端在协议之上的本地扩展写在 `src/shared/types.ts`，必须显式列出：
 
 - `TimelineMessageKind` = 协议的 `MessageKind` + `interactive_prompt`。后者由 composer 本地合成，引擎永不产出；把它挡在 `MessageKind` 之外，就不会有人误以为某家引擎该发这个 kind。
-- `NormalizedMessage` = 协议消息换上 `TimelineMessageKind`，再加乐观回显的簿记字段 `replacesAnchorId`。它从不上线，只活在「发出去」与「持久化回合顶替掉它」之间；发送时刻的转录位置记在 store slot 的 `pendingPrompts` 里，不挂在消息上。
+- `NormalizedMessage` = 协议消息换上 `TimelineMessageKind`，再加乐观回显的簿记字段 `replacesAnchorId`。它从不上线，只活在「发出去」与「持久化回合顶替掉它」之间；发送时刻的转录位置不挂在消息上——composer 取 store 的末行持久化 id 作 `turnBaseRowId` 随 `chat.send` 上报（协议协同见 [chat.md](./chat.md)），store 据此把该回合实时层的所有权锚定在 `baseServerRowId`。
 
 新增一个跨端字段时改协议文件，**不要**在前端这边补声明——那正是漂移的来路。
 账号配额的形状（`ProviderQuotaData` 等）同样出自协议（`shared/protocol/quota.ts`），
 此前它在前后端共有三份、命名还不一致。
+
+### 回合中途提问的已答状态只从行推导
+
+引擎中途提问（`text` 行的 `asyncQuestions`）与其回答（用户 `text` 行的 `answeredQuestions`）都随协议行走，已答状态由 `collectAsyncQuestions`（`src/modules/chat/utils/asyncQuestions.ts`）从消息列表推导，时间线卡片、composer 待回答条与回答气泡三处共用，不建平行 store 状态；回答在途的禁用态是 composer 本地的 `pendingAnswers`，生命周期跟随插话卡片（见 [chat.md](./chat.md)）。
 
 ### 帧是联合类型，不是字典
 
@@ -104,7 +114,7 @@ MCP 服务器表单按 `useProviderMcpCapabilities()` 渲染。首屏与请求�
   面板几何与计算后的 `overflow-y`/`touch-action`/`contain`/`transform`、面板中心点的
   `elementFromPoint` 命中者、以及触摸事件从产生到被处理的最大延迟。
   平时零开销：passive 监听，只在触摸时比两个数，判定成立才读一次样。
-- **时间线**：导出时刻 `serverMessages` / `realtimeMessages` 的行 id 列表、乐观行退休映射、已证明配对的 id 集合、`runEnded`。重复回复先看这里：配对在退休映射里却不在已证明集合里，说明这个回合从未被命名，占位行因此无法与它的持久化副本对账。
+- **时间线**（`schemaVersion: 4`）：导出时刻的三区状态——`server`（持久化行 id 列表）、`liveOverlay`（`ownership`、`phase`、`baseServerRowId`、`settleAttempts`、`isBackgroundReport`、`rowIds`，空闲时为 `null`）与 `ephemeralNotices`（本地临时提示/错误行 id 列表）。排查重复回复或滞留行先看 `liveOverlay` 的所有权与结算阶段。
 - **服务端运行结束记录**：`GET /api/diagnostics/runs`，即后端对每次 run 为什么结束的判定
   （见 [chat.md](./chat.md)）。拉取失败写 `{ error }`，不让一段失败毁掉整份报告。
 
