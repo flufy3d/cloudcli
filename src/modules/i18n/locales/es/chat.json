@@ -198,14 +198,6 @@
       "cancel": "Cancelar"
     }
   },
-  "misc": {
-    "needsInput": "{{provider}} necesita tu respuesta",
-    "selectAllThatApply": "Selecciona todo lo que corresponda",
-    "other": "Otro...",
-    "back": "Atrás",
-    "next": "Siguiente",
-    "submit": "Enviar"
-  },
   "providerSelection": {
     "title": "Elige tu asistente de IA",
     "description": "Selecciona un proveedor para iniciar una conversación nueva",
@@ -380,6 +372,12 @@
     "recallFailed": "No se pudo recuperar el mensaje programado. Inténtalo de nuevo."
   },
   "misc": {
+    "needsInput": "{{provider}} necesita tu respuesta",
+    "selectAllThatApply": "Selecciona todo lo que corresponda",
+    "other": "Otro...",
+    "back": "Atrás",
+    "next": "Siguiente",
+    "submit": "Enviar",
     "copyToClipboard": "Copiar al portapapeles",
     "copyCommand": "Copiar comando",
     "runningTask": "Tarea en curso",
