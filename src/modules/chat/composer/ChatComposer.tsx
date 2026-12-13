@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next';
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   ChangeEvent,
   ClipboardEvent,
@@ -10,7 +10,7 @@ import type {
   RefObject,
   TouchEvent,
 } from 'react';
-import { PaperclipIcon, SquareSlashIcon, MessageSquarePlusIcon, MessagesSquareIcon, XIcon, Loader2, ArrowUpIcon, PencilIcon, CircleHelpIcon, EraserIcon } from 'lucide-react';
+import { PaperclipIcon, SquareSlashIcon, MessageSquarePlusIcon, MessagesSquareIcon, XIcon, Loader2, ArrowUpIcon, PencilIcon, CircleHelpIcon, EraserIcon, Maximize2Icon, Minimize2Icon } from 'lucide-react';
 
 import { Tooltip } from '@/shared/ui/Tooltip';
 
@@ -19,6 +19,7 @@ import { useVoiceAvailable } from '@/modules/chat/hooks/useVoiceAvailable';
 import type { QueuedDraft } from '@/modules/chat/hooks/useChatComposerState';
 import type { LLMProvider, SessionActivity, ScheduledJob, ScheduledMessage } from '@/shared/types';
 import { MCP_ELICITATION_TOOL_NAME } from '@/shared/constants';
+import { recordViewportSample } from '@/shared/diagnostics/viewportDiagnostics';
 import type { AsyncQuestion, BackgroundSendChoice, BackgroundSendPrompt, PendingPermissionRequest, PendingSteer, PermissionMode } from '@/shared/types';
 import type { ComposerAttachmentBlock, ComposerAttachmentItem, ComposerAttachmentQueue } from '@/shared/types';
 import type { ProviderModelOption } from '@/shared/types';
@@ -322,17 +323,32 @@ function ChatComposer({
   const { t } = useTranslation('chat');
   const fileDropdownRef = useRef<HTMLDivElement | null>(null);
   const selectedFileRef = useRef<HTMLDivElement | null>(null);
+  // Expands the composer in-place into a full-viewport editing layer for long drafts
+  // without remounting the textarea or losing caret/selection/IME state.
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const wasFullscreenRef = useRef(false);
+  const prevInputRef = useRef(input);
+  const userClearedToEmptyRef = useRef(false);
+  const prevSessionIdRef = useRef(sessionId);
+
   const commandMenuPosition = useMemo(() => {
     if (!isCommandMenuOpen) {
       return { top: 0, left: 16, bottom: 90 };
     }
     const textareaRect = textareaRef.current?.getBoundingClientRect();
+    if (isFullscreen) {
+      return {
+        top: textareaRect ? Math.max(56, textareaRect.top + 8) : 56,
+        left: textareaRect ? textareaRect.left + 12 : 16,
+        bottom: 72,
+      };
+    }
     return {
       top: textareaRect ? Math.max(16, textareaRect.top - 316) : 0,
       left: textareaRect ? textareaRect.left : 16,
       bottom: textareaRect ? window.innerHeight - textareaRect.top + 8 : 90,
     };
-  }, [isCommandMenuOpen, textareaRef]);
+  }, [isCommandMenuOpen, isFullscreen, textareaRef]);
 
   useEffect(() => {
     const dropdown = fileDropdownRef.current;
@@ -380,6 +396,115 @@ function ChatComposer({
     (r) => r.toolName === 'AskUserQuestion' || r.toolName === MCP_ELICITATION_TOOL_NAME
   );
 
+  // Exit fullscreen automatically on session switches, blocking question panels,
+  // or when a send begins / clears the draft programmatically.
+  useEffect(() => {
+    if (prevSessionIdRef.current !== sessionId) {
+      prevSessionIdRef.current = sessionId;
+      setIsFullscreen(false);
+    }
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (hasQuestionPanel || isSubmitting) {
+      setIsFullscreen(false);
+    }
+  }, [hasQuestionPanel, isSubmitting]);
+
+  useEffect(() => {
+    const hadContent = prevInputRef.current.trim().length > 0;
+    const isNowEmpty = input.length === 0;
+    if (isFullscreen && hadContent && isNowEmpty && !userClearedToEmptyRef.current) {
+      setIsFullscreen(false);
+    }
+    prevInputRef.current = input;
+    userClearedToEmptyRef.current = false;
+  }, [input, isFullscreen]);
+
+  // Keep textarea sizing cleanly handed off between fullscreen flex layout and compact auto-resize.
+  useLayoutEffect(() => {
+    const textarea = textareaRef.current;
+    if (!textarea) {
+      wasFullscreenRef.current = isFullscreen;
+      return;
+    }
+
+    if (isFullscreen) {
+      textarea.style.height = '';
+      onTextareaScrollSync(textarea);
+      recordViewportSample('fullscreen-enter');
+      requestAnimationFrame(() => recordViewportSample('fullscreen-enter-raf'));
+    } else if (wasFullscreenRef.current) {
+      if (textarea.value.trim()) {
+        // Re-run the composer input handler so both compact height and
+        // `isTextareaExpanded` reflect any edits made while in fullscreen.
+        onTextareaInput({
+          currentTarget: textarea,
+          target: textarea,
+        } as unknown as FormEvent<HTMLTextAreaElement>);
+      } else {
+        textarea.style.height = 'auto';
+        onTextareaScrollSync(textarea);
+      }
+      recordViewportSample('fullscreen-exit');
+      requestAnimationFrame(() => recordViewportSample('fullscreen-exit-raf'));
+    }
+
+    wasFullscreenRef.current = isFullscreen;
+  }, [isFullscreen, onTextareaInput, onTextareaScrollSync, textareaRef]);
+
+  useEffect(() => {
+    if (!isFullscreen) {
+      return;
+    }
+    const handleEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.repeat || event.defaultPrevented) {
+        return;
+      }
+      if (
+        isCommandMenuOpen
+        || showFileDropdown
+        || document.querySelector('[role="menu"], [aria-modal="true"]') !== null
+      ) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      setIsFullscreen(false);
+    };
+    window.addEventListener('keydown', handleEscape, { capture: true });
+    return () => window.removeEventListener('keydown', handleEscape, { capture: true });
+  }, [isFullscreen, isCommandMenuOpen, showFileDropdown]);
+
+  const handleEnterFullscreen = useCallback(() => {
+    setIsFullscreen(true);
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+    });
+  }, [textareaRef]);
+
+  const handleExitFullscreen = useCallback(() => {
+    setIsFullscreen(false);
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+    });
+  }, [textareaRef]);
+
+  const handleComposerInputChange = useCallback(
+    (event: ChangeEvent<HTMLTextAreaElement>) => {
+      if (event.target.value.length === 0) {
+        userClearedToEmptyRef.current = true;
+      }
+      onInputChange(event);
+    },
+    [onInputChange],
+  );
+
+  const handleClearComposerInput = useCallback(() => {
+    userClearedToEmptyRef.current = true;
+    onClearInput();
+  }, [onClearInput]);
+
   // Hide the thinking/status bar while any permission request is pending
   const hasPendingPermissions = pendingPermissionRequests.length > 0;
   const approvalNoteStatuses = useApprovalNoteStatuses(sessionId);
@@ -392,6 +517,9 @@ function ChatComposer({
   // The engine takes a message mid-turn: typed content is sent now, and the
   // button only turns back into stop once the input is empty.
   const canSendDuringTurn = isLoading && !queuesInput && hasDraftContent;
+  // The send button is Stop only while a turn runs and nothing typed is being
+  // queued or sent into it (the submit button below follows the same rule).
+  const offersStop = isLoading && !canQueueDraft && !canSendDuringTurn;
   // A reply is still streaming (not just background work): the run holds the
   // composer's input in the queue. Only then can a message be steered in.
   const isReplyInFlight = isLoading && queuesInput;
@@ -432,9 +560,29 @@ function ChatComposer({
       ? t('input.stop')
       : sendButtonLabel;
 
+  const showExpandTrigger = !isFullscreen && isTextareaExpanded;
+
+  const handleComposerSubmit = useCallback(
+    (event: FormEvent<HTMLFormElement> | MouseEvent<HTMLButtonElement> | TouchEvent<HTMLButtonElement>) => {
+      onSubmit(event);
+      if (isFullscreen && !offersStop && !attachmentBlock && hasDraftContent) {
+        setIsFullscreen(false);
+      }
+    },
+    [attachmentBlock, hasDraftContent, isFullscreen, offersStop, onSubmit],
+  );
+
   return (
-    <div className="chat-composer-shell relative flex-shrink-0 px-2 pb-2 pt-0 sm:px-4 sm:pb-4 md:px-4 md:pb-6">
-      {!hasPendingPermissions && (
+    <div
+      data-composer-fullscreen={isFullscreen ? 'true' : undefined}
+      data-escape-layer={isFullscreen ? '' : undefined}
+      className={
+        isFullscreen
+          ? 'workspace-viewport-fixed fixed inset-0 z-[60] flex flex-col bg-background transition-none'
+          : 'chat-composer-shell relative flex-shrink-0 px-2 pb-2 pt-0 sm:px-4 sm:pb-4 md:px-4 md:pb-6'
+      }
+    >
+      {!isFullscreen && !hasPendingPermissions && (
         // The outer box is inset by the shell's horizontal padding so it matches the
         // shell's content box. The input below takes its percentage width from that
         // content box, so the tabs line up with the input's edges at every pane width.
@@ -445,7 +593,7 @@ function ChatComposer({
         </div>
       )}
 
-      {showPermissionBanner && (
+      {!isFullscreen && showPermissionBanner && (
         <div className="mx-auto mb-3 chat-content-width">
           <PermissionRequestsBanner
             provider={provider}
@@ -460,15 +608,17 @@ function ChatComposer({
         </div>
       )}
 
-      <ScheduledMessageList
-        scheduledMessages={scheduledMessages}
-        scheduledJobs={scheduledJobs}
-        onRecall={onRecallScheduledMessage}
-        onCancel={onCancelScheduledMessage}
-        onDeleteJob={onDeleteScheduledJob}
-      />
+      {!isFullscreen && (
+        <ScheduledMessageList
+          scheduledMessages={scheduledMessages}
+          scheduledJobs={scheduledJobs}
+          onRecall={onRecallScheduledMessage}
+          onCancel={onCancelScheduledMessage}
+          onDeleteJob={onDeleteScheduledJob}
+        />
+      )}
 
-      {isEditingSentMessage && (
+      {!isFullscreen && isEditingSentMessage && (
         <div className="mx-auto mb-2 flex chat-content-width items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-foreground">
           <PencilIcon className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
           <span className="min-w-0 flex-1">
@@ -488,7 +638,7 @@ function ChatComposer({
         </div>
       )}
 
-      {hasActiveBackgroundTasks && backgroundTasks.length > 0 && (
+      {!isFullscreen && hasActiveBackgroundTasks && backgroundTasks.length > 0 && (
         <BackgroundTaskIndicator
           tasks={backgroundTasks}
           onAbort={backgroundTasks.every((task) => task.taskId) ? onAbortBackgroundTasks : undefined}
@@ -497,11 +647,11 @@ function ChatComposer({
         />
       )}
 
-      {pendingSteers.map((steer) => (
+      {!isFullscreen && pendingSteers.map((steer) => (
         <SteeredMessageCard key={steer.messageId} steer={steer} providerLabel={providerLabel} />
       ))}
 
-      {openAsyncQuestions.length > 0 && (
+      {!isFullscreen && openAsyncQuestions.length > 0 && (
         <AsyncQuestionBar
           questions={openAsyncQuestions}
           answeringIds={answeringAsyncQuestionIds}
@@ -509,7 +659,7 @@ function ChatComposer({
         />
       )}
 
-      {queuedDraft && (
+      {!isFullscreen && queuedDraft && (
         <QueuedMessageCard
           content={queuedDraft.content}
           permissionMode={typeof queuedDraft.options?.permissionMode === 'string' ? queuedDraft.options.permissionMode : undefined}
@@ -531,11 +681,53 @@ function ChatComposer({
         </div>
       )}
 
-      {!hasQuestionPanel && <div className="relative mx-auto chat-content-width">
+      {!hasQuestionPanel && <div
+        className={
+          isFullscreen
+            ? 'relative mx-auto flex min-h-0 w-full max-w-4xl flex-1 flex-col'
+            : 'relative mx-auto chat-content-width'
+        }
+      >
+        {isFullscreen && (
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/50 px-3 py-2 sm:px-4">
+            {isEditingSentMessage ? (
+              <div className="flex min-w-0 flex-1 items-center gap-2 text-xs text-foreground">
+                <PencilIcon className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                <span className="truncate font-medium">{t('composer.editing.title')}</span>
+                <button
+                  type="button"
+                  onClick={onCancelEditMessage}
+                  className="shrink-0 rounded-md px-2 py-0.5 font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                >
+                  {t('composer.editing.cancel')}
+                </button>
+              </div>
+            ) : (
+              <span className="text-xs font-medium text-muted-foreground">
+                {t('input.fullscreenTitle', { defaultValue: 'Fullscreen editor' })}
+              </span>
+            )}
+
+            <PromptInputButton
+              tooltip={{ content: t('input.collapseEditor', { defaultValue: 'Exit fullscreen' }), shortcut: 'Esc', side: 'bottom' }}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={handleExitFullscreen}
+              aria-label={t('input.collapseEditor', { defaultValue: 'Exit fullscreen' })}
+              className="h-8 w-8 rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
+            >
+              <Minimize2Icon />
+            </PromptInputButton>
+          </div>
+        )}
+
         {showFileDropdown && filteredFiles.length > 0 && (
           <div
             ref={fileDropdownRef}
-            className="absolute bottom-full left-0 right-0 z-50 mb-2 max-h-48 overflow-y-auto rounded-xl border border-border/50 bg-card/95 shadow-lg backdrop-blur-md"
+            className={
+              isFullscreen
+                ? 'absolute bottom-16 left-3 right-3 z-50 max-h-48 overflow-y-auto rounded-xl border border-border/50 bg-card/95 shadow-lg backdrop-blur-md'
+                : 'absolute bottom-full left-0 right-0 z-50 mb-2 max-h-48 overflow-y-auto rounded-xl border border-border/50 bg-card/95 shadow-lg backdrop-blur-md'
+            }
           >
             {filteredFiles.map((file, index) => (
               <div
@@ -574,11 +766,12 @@ function ChatComposer({
         />
 
         <PromptInput
-          onSubmit={onSubmit as (event: FormEvent<HTMLFormElement>) => void}
+          onSubmit={handleComposerSubmit as (event: FormEvent<HTMLFormElement>) => void}
           status={isLoading ? 'streaming' : 'ready'}
+          fullscreen={isFullscreen}
           className={[
-            isTextareaExpanded ? 'chat-input-expanded' : '',
-            hasActivityIndicator ? 'rounded-t-none' : '',
+            !isFullscreen && isTextareaExpanded ? 'chat-input-expanded' : '',
+            !isFullscreen && hasActivityIndicator ? 'rounded-t-none' : '',
           ].filter(Boolean).join(' ')}
           {...getRootProps()}
         >
@@ -601,7 +794,7 @@ function ChatComposer({
           )}
 
           {attachments.length > 0 && (
-            <PromptInputHeader>
+            <PromptInputHeader className={isFullscreen ? 'max-h-28 shrink-0 overflow-y-auto' : undefined}>
               <div className="rounded-xl bg-muted/40 p-2">
                 <div className="flex flex-wrap gap-2">
                   {attachments.map((item) => (
@@ -614,18 +807,48 @@ function ChatComposer({
 
           <input {...getInputProps()} />
 
-          <PromptInputBody>
-            <div ref={inputHighlightRef} aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden rounded-xl">
-              <div className="chat-input-placeholder block w-full whitespace-pre-wrap break-words px-4 py-2 text-sm leading-6 text-transparent">
+          <PromptInputBody className={isFullscreen ? 'flex min-h-0 flex-1 flex-col' : undefined}>
+            {showExpandTrigger && (
+              <div className="absolute right-2 top-2 z-10">
+                <PromptInputButton
+                  tooltip={{ content: t('input.expandEditor', { defaultValue: 'Fullscreen editor' }) }}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={handleEnterFullscreen}
+                  aria-label={t('input.expandEditor', { defaultValue: 'Fullscreen editor' })}
+                  className="h-7 w-7 rounded-lg bg-card/90 text-muted-foreground shadow-sm ring-1 ring-border/40 backdrop-blur-sm hover:bg-accent hover:text-foreground [&_svg]:size-3.5"
+                >
+                  <Maximize2Icon />
+                </PromptInputButton>
+              </div>
+            )}
+
+            <div
+              ref={inputHighlightRef}
+              aria-hidden="true"
+              className={
+                isFullscreen
+                  ? 'pointer-events-none absolute inset-0 overflow-hidden'
+                  : 'pointer-events-none absolute inset-0 overflow-hidden rounded-xl'
+              }
+            >
+              <div
+                className={[
+                  'chat-input-placeholder block w-full whitespace-pre-wrap break-words text-sm leading-6 text-transparent',
+                  isFullscreen ? 'px-4 py-3' : showExpandTrigger ? 'py-2 pl-4 pr-10' : 'px-4 py-2',
+                ].join(' ')}
+              >
                 {renderInputWithMentions(input)}
               </div>
             </div>
 
             <PromptInputTextarea
               ref={textareaRef}
+              fullscreen={isFullscreen}
+              reserveTopRightAction={showExpandTrigger}
+              data-fullscreen-editor={isFullscreen ? 'true' : undefined}
               dir="auto"
               value={input}
-              onChange={onInputChange}
+              onChange={handleComposerInputChange}
               onClick={onTextareaClick}
               onKeyDown={onTextareaKeyDown}
               onPaste={onTextareaPaste}
@@ -637,7 +860,7 @@ function ChatComposer({
             />
         </PromptInputBody>
 
-        <PromptInputFooter>
+        <PromptInputFooter className={isFullscreen ? 'composer-fullscreen-footer shrink-0 border-t border-border/50 bg-background' : undefined}>
           <PromptInputTools className="min-w-0">
             {/* Mobile-only ＋ panel: the low-frequency tools (usage, commands,
                 schedule) collect behind it so the main row stays lean. */}
@@ -703,7 +926,8 @@ function ChatComposer({
             {hasInput && (
               <PromptInputButton
                 tooltip={{ content: t('input.clearInput', { defaultValue: 'Clear input' }) }}
-                onClick={onClearInput}
+                aria-label={t('input.clearInput', { defaultValue: 'Clear input' })}
+                onClick={handleClearComposerInput}
               >
                 <XIcon />
               </PromptInputButton>
@@ -768,6 +992,9 @@ function ChatComposer({
                 onClick={(e: MouseEvent<HTMLButtonElement>) => {
                   e.preventDefault();
                   onSteerFromComposer();
+                  if (isFullscreen) {
+                    setIsFullscreen(false);
+                  }
                 }}
                 disabled={isSubmitting || Boolean(attachmentBlock)}
                 aria-label={t('input.steer.button', { provider: providerLabel, defaultValue: 'Send into the running {{provider}} turn' })}
@@ -784,6 +1011,9 @@ function ChatComposer({
                 onClick={(e: MouseEvent<HTMLButtonElement>) => {
                   e.preventDefault();
                   onAskSideQuestion?.(sideQuestionSessionId, input);
+                  if (isFullscreen) {
+                    setIsFullscreen(false);
+                  }
                 }}
                 disabled={isSubmitting || Boolean(attachmentBlock)}
                 aria-label={t('sideQuestion.label', { defaultValue: 'Side question · not part of the session' })}
@@ -799,7 +1029,7 @@ function ChatComposer({
                 canQueueDraft || canSendDuringTurn
                   ? (e: MouseEvent<HTMLButtonElement>) => {
                       e.preventDefault();
-                      onSubmit(e);
+                      handleComposerSubmit(e);
                     }
                   : isLoading
                     ? onAbortSession
@@ -807,6 +1037,9 @@ function ChatComposer({
                       ? (e: MouseEvent<HTMLButtonElement>) => {
                           e.preventDefault();
                           voiceStop({ send: true });
+                          if (isFullscreen) {
+                            setIsFullscreen(false);
+                          }
                         }
                       : undefined
               }

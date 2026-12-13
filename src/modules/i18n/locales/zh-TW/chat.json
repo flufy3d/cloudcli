@@ -176,6 +176,9 @@
     "moreTools": "更多功能",
     "contextUsage": "上下文用量",
     "clearInput": "清空輸入",
+    "expandEditor": "全螢幕編輯",
+    "collapseEditor": "退出全螢幕",
+    "fullscreenTitle": "全螢幕編輯",
     "scrollToBottom": "捲動到底部",
     "queue": {
       "sendNext": "排隊傳送下一則訊息",
@@ -187,6 +190,8 @@
       "willSendAfterBackground": "背景任務完成後將自動傳送",
       "forceSend": "立即傳送，背景任務繼續執行",
       "forceSendButton": "立即傳送",
+      "expand": "展開全部",
+      "collapse": "收合",
       "append": "加入排隊訊息",
       "notCombinable": "無法將訊息加入排隊：斜線指令會單獨執行，因此無法與排隊訊息合併。請在排隊訊息送出後再傳送。"
     }

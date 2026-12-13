@@ -1,5 +1,5 @@
 import { memo, useCallback, useMemo, useRef } from 'react';
-import { Bot, ChevronDownIcon, GitBranchIcon, LoaderCircleIcon, PencilIcon, XIcon } from 'lucide-react';
+import { Bot, ChevronDownIcon, CornerUpLeftIcon, GitBranchIcon, LoaderCircleIcon, PencilIcon, XIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import LLMProviderLogo from '@/shared/ui/LLMProviderLogo';
@@ -15,6 +15,7 @@ import type {
 } from '@/shared/types';
 import { formatUsageLimitText } from '@/modules/chat/utils/chatFormatting';
 import { parseErrorCardContent } from '@/modules/chat/utils/errorCardContent';
+import { isQuestionOnlyRow } from '@/modules/chat/utils/asyncQuestions';
 import { canonicalToolName, getToolConfig, isCommandTool, SubagentPanel, ToolRenderer, ToolErrorDisplay, WorkflowPanel, shouldHideToolResult } from '@/modules/chat/tools';
 import { useIsExportingTranscript } from '@/modules/chat/context/TranscriptRenderContext';
 import { useDismissSideQuestion } from '@/modules/chat/hooks/useSideQuestions';
@@ -209,22 +210,30 @@ const MessageComponent = memo(({ message, prevMessage, turnAnchorMessage, isTurn
               <ChatMessageFiles files={message.files} />
             )}
             <OutputAssets content={String(message.content || '')} />
-            {/* What this reply answered, quoted above the answer itself: the
-                envelope the engine reads is never shown, only what was asked
-                and what was picked. */}
-            {message.answeredQuestions && message.answeredQuestions.length > 0 && (
-              <div className="mb-1.5 space-y-1">
-                {message.answeredQuestions.map((answered) => (
-                  <div
-                    key={answered.id}
-                    className="line-clamp-2 border-l-2 border-blue-400/60 pl-2 text-xs text-muted-foreground"
-                    title={answered.question}
-                  >
-                    {answered.question}
-                  </div>
-                ))}
-              </div>
-            )}
+            {/* What this reply answered, quoted over the bubble — but only when
+                the folded question card is not the row directly above: adjacency
+                is the pairing, and only distance needs the label back. */}
+            {message.answeredQuestions && message.answeredQuestions.length > 0 && (() => {
+              const askRow = prevMessage?.type === 'assistant' && Array.isArray(prevMessage.asyncQuestions) ? prevMessage : null;
+              const distant = message.answeredQuestions.filter((answered) => !askRow?.asyncQuestions?.some((question) => question.id === answered.id));
+              if (distant.length === 0) {
+                return null;
+              }
+              return (
+                <div className="mb-1.5 flex flex-col items-end gap-1">
+                  {distant.map((answered) => (
+                    <div
+                      key={answered.id}
+                      className="flex max-w-full items-center gap-1 text-xs text-muted-foreground"
+                      title={answered.question}
+                    >
+                      <CornerUpLeftIcon aria-hidden className="h-3 w-3 flex-shrink-0" />
+                      <span className="truncate">{answered.question}</span>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
             {userCopyContent.trim().length > 0 || (!message.images?.length && !message.files?.length) ? (
               <div className="group max-w-full rounded-2xl rounded-br-md border border-border/60 bg-muted/60 px-3 py-2 text-foreground shadow-sm dark:bg-gray-800/60 sm:px-4">
                 <div dir="auto" className="break-words font-serif text-sm">
@@ -590,6 +599,12 @@ const MessageComponent = memo(({ message, prevMessage, turnAnchorMessage, isTurn
                 {(() => {
                   const content = formattedMessageContent;
 
+                  // A question-only row lets the card below carry the question;
+                  // rendering the body too would print the same text twice.
+                  if (isQuestionOnlyRow(message)) {
+                    return null;
+                  }
+
                   // Serialized error objects (zcode history persists the
                   // engine's adapter error as pretty JSON) lead with their
                   // message; the full JSON folds away into a detail block.
@@ -684,8 +699,9 @@ const MessageComponent = memo(({ message, prevMessage, turnAnchorMessage, isTurn
             )}
 
             {/* Questions this reply asked mid-turn and kept working through.
-                A question the transcript records an answer for shows the pick;
-                an open one offers its suggestions and a free-text answer. */}
+                An open one offers its suggestions and a free-text answer; an
+                answered one collapses to one line and expands on tap. The
+                static export renders it expanded: the fold needs JS. */}
             {message.type === 'assistant' && message.asyncQuestions && message.asyncQuestions.length > 0 && (
               <div className="mt-2 w-full max-w-xl space-y-2">
                 {message.asyncQuestions.map((question) => (
@@ -695,6 +711,7 @@ const MessageComponent = memo(({ message, prevMessage, turnAnchorMessage, isTurn
                     answer={asyncQuestionAnswers?.get(question.id)}
                     answering={answeringAsyncQuestionIds?.has(question.id) ?? false}
                     onAnswer={onAnswerAsyncQuestion ?? (() => {})}
+                    defaultExpanded={isExporting}
                   />
                 ))}
               </div>
