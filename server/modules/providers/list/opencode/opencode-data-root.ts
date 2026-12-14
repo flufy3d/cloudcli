@@ -12,6 +12,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { gunzipSync } from 'node:zlib';
 
 import Database, { type Database as SqliteDatabase } from 'better-sqlite3';
 
@@ -366,10 +367,11 @@ export function readOpenCodeSessionModelKey(
   return resolvedProvider ? `${resolvedProvider}/${bare}` : bare;
 }
 
-const OPENCODE_MODEL_CATALOG_KV_KEYS = ['models-dev:v2:catalog', 'models-dev:catalog'] as const;
+/** `models-dev:v7:catalog` (v7), `models-dev:v2:catalog` (v2.2+), or `models-dev:catalog` (legacy). */
+const OPENCODE_MODEL_CATALOG_KEY_PATTERN = /^models-dev:(?:v(\d+):)?catalog$/;
 
 type OpenCodeModelCatalogCache = {
-  /** Database, key, row version and byte size the parsed map came from. */
+  /** Database mtime, key, row version and byte size the parsed map came from. */
   identity: string;
   entries: Map<string, AnyRecord>;
 };
@@ -377,23 +379,92 @@ type OpenCodeModelCatalogCache = {
 let openCodeModelCatalogCache: OpenCodeModelCatalogCache | null = null;
 
 /**
- * Parses one cached models.dev catalog payload into `<provider>/<model>`
- * records.
- *
- * OpenCode stores the catalog under a `kv` value whose `body` is either the
- * catalog object itself or a JSON string containing it (both layouts shipped).
- * A malformed body contributes nothing rather than failing the reader.
+ * Picks the newest cached catalog key. OpenCode bumps the `vN` segment whenever
+ * it changes the payload encoding (v2.2 used v2, v2.5.1 uses v7), so matching
+ * the version instead of a fixed key keeps the reader working across upgrades.
  */
-function parseOpenCodeModelCatalog(value: unknown): Map<string, AnyRecord> {
-  const entries = new Map<string, AnyRecord>();
-  const parsed = readJsonRecord(value);
+const readOpenCodeModelCatalogKey = (rows: Array<{ key: string }>): string | null => {
+  const candidates = rows
+    .map((row) => {
+      const match = OPENCODE_MODEL_CATALOG_KEY_PATTERN.exec(row.key);
+      return match ? { key: row.key, version: Number(match[1] ?? 1) } : null;
+    })
+    .filter((entry): entry is { key: string; version: number } => Boolean(entry))
+    .sort((left, right) => right.version - left.version);
+  return candidates[0]?.key ?? null;
+};
+
+/**
+ * Decodes one cached catalog payload into its provider list/map.
+ *
+ * Pre-v7 stores the catalog under `body` (an object or a JSON string); v7
+ * stores a gzip-compressed, base64-encoded JSON array under `base`.
+ */
+const decodeOpenCodeModelCatalogBody = (parsed: AnyRecord | null): unknown => {
   let body: unknown = parsed?.body;
   if (typeof body === 'string') {
     try {
       body = JSON.parse(body);
     } catch {
-      return entries;
+      return null;
     }
+  }
+  if (body !== undefined) {
+    return body;
+  }
+
+  const encodedBase = readOptionalString(parsed?.base);
+  if (!encodedBase) {
+    return null;
+  }
+  try {
+    const bytes = Buffer.from(encodedBase, 'base64');
+    const text = bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b
+      ? gunzipSync(bytes).toString('utf8')
+      : bytes.toString('utf8');
+    return JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Parses one cached models.dev catalog payload into `<provider>/<model>`
+ * records, supporting both the legacy provider map and the v7 array layout
+ * (`[{ info: { id }, models: [{ id, ... }] }]`).
+ *
+ * Consumers: opencode models (display names and effort tiers), opencode context
+ * usage (a model's context window), and model context window lookup.
+ */
+export function parseOpenCodeModelCatalog(value: unknown): Map<string, AnyRecord> {
+  const entries = new Map<string, AnyRecord>();
+  const parsed = readJsonRecord(value);
+  const body = decodeOpenCodeModelCatalogBody(parsed);
+  if (body === undefined || body === null) {
+    return entries;
+  }
+
+  if (Array.isArray(body)) {
+    for (const providerEntry of body) {
+      const providerRecord = readObjectRecord(providerEntry);
+      if (!providerRecord) {
+        continue;
+      }
+      const providerInfo = readObjectRecord(providerRecord.info);
+      const providerId = readOptionalString(providerInfo?.id) ?? readOptionalString(providerRecord.id);
+      for (const modelEntry of Array.isArray(providerRecord.models) ? providerRecord.models : []) {
+        const record = readObjectRecord(modelEntry);
+        if (!record) {
+          continue;
+        }
+        const modelId = readOptionalString(record.modelID) ?? readOptionalString(record.id);
+        const resolvedProviderId = providerId ?? readOptionalString(record.providerID);
+        if (modelId && resolvedProviderId) {
+          entries.set(`${resolvedProviderId}/${modelId}`, record);
+        }
+      }
+    }
+    return entries;
   }
 
   const families = readObjectRecord(body) ?? {};
@@ -410,16 +481,16 @@ function parseOpenCodeModelCatalog(value: unknown): Map<string, AnyRecord> {
 }
 
 /**
- * Reads the models.dev catalog OpenCode caches in its own database (`kv` key
- * `models-dev:v2:catalog`, or `models-dev:catalog` before v2.2), flattened to
- * `<providerID>/<modelID>` records.
+ * Reads the models.dev catalog OpenCode caches in its own database (`kv` keys
+ * `models-dev:vN:catalog` newest-first, including legacy `models-dev:catalog`),
+ * flattened to `<providerID>/<modelID>` records.
  *
  * This is the catalog the running engine actually refreshes, so it is the
  * authoritative source for data the legacy `~/.cache/opencode/models.json`
  * file may be missing entirely — notably free account models such as
  * `opencode-go/beam-free`. The parsed map is memoized by the row's identity
- * (database path, key, `time_updated` when the schema has it, byte size) and
- * re-parsed only when the CLI rewrites the catalog.
+ * (database path + mtime, key, `time_updated` when the schema has it, byte
+ * size) and re-parsed only when the CLI rewrites the catalog.
  *
  * Consumers: opencode models (display names and effort tiers) and opencode
  * context usage (a model's context window).
@@ -443,25 +514,29 @@ export function readOpenCodeModelCatalogEntries(): Map<string, AnyRecord> {
 
     const columns = db.prepare('PRAGMA table_info(kv)').all() as Array<{ name?: string }>;
     const hasUpdatedAt = columns.some((column) => column.name === 'time_updated');
-    const placeholders = OPENCODE_MODEL_CATALOG_KV_KEYS.map(() => '?').join(', ');
-    const identityRows = db.prepare(
+    const rows = db.prepare(
       hasUpdatedAt
-        ? `SELECT key, time_updated AS version, length(value) AS size FROM kv WHERE key IN (${placeholders})`
-        : `SELECT key, length(value) AS size FROM kv WHERE key IN (${placeholders})`,
-    ).all(...OPENCODE_MODEL_CATALOG_KV_KEYS) as Array<{ key: string; version?: number; size: number }>;
-    const identityRow = OPENCODE_MODEL_CATALOG_KV_KEYS
-      .map((key) => identityRows.find((candidate) => candidate.key === key))
-      .find((row): row is { key: string; version?: number; size: number } => Boolean(row));
-    if (!identityRow) {
+        ? "SELECT key, time_updated AS version, length(value) AS size FROM kv WHERE key LIKE 'models-dev:%'"
+        : "SELECT key, length(value) AS size FROM kv WHERE key LIKE 'models-dev:%'",
+    ).all() as Array<{ key: string; version?: number; size: number }>;
+    const catalogKey = readOpenCodeModelCatalogKey(rows);
+    const identityRow = rows.find((candidate) => candidate.key === catalogKey);
+    if (!catalogKey || !identityRow) {
       return new Map();
     }
 
-    const identity = `${databasePath}|${identityRow.key}|${identityRow.version ?? ''}|${identityRow.size}`;
+    let databaseMtime = '';
+    try {
+      databaseMtime = String(fs.statSync(databasePath).mtimeMs);
+    } catch {
+      // The row identity still covers refreshes that bump time_updated/size.
+    }
+    const identity = `${databasePath}|${databaseMtime}|${identityRow.key}|${identityRow.version ?? ''}|${identityRow.size}`;
     if (openCodeModelCatalogCache?.identity === identity) {
       return openCodeModelCatalogCache.entries;
     }
 
-    const valueRow = db.prepare('SELECT value FROM kv WHERE key = ?').get(identityRow.key) as { value?: unknown } | undefined;
+    const valueRow = db.prepare('SELECT value FROM kv WHERE key = ?').get(catalogKey) as { value?: unknown } | undefined;
     const entries = parseOpenCodeModelCatalog(valueRow?.value);
     openCodeModelCatalogCache = { identity, entries };
     return entries;

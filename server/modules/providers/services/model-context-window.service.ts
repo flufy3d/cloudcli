@@ -8,7 +8,7 @@
  * falling back to one server-wide default.
  *
  * The data source is the models.dev catalog the OpenCode CLI caches in its own
- * database (`kv` -> `models-dev:v2:catalog` / `models-dev:catalog`). It is a
+ * database (`kv` -> `models-dev:vN:catalog`, legacy `models-dev:catalog`). It is a
  * local read-only file, refreshed by the CLI itself, and carries `limit.context`
  * per `<family>/<modelId>`.
  *
@@ -18,84 +18,23 @@
  * @module model-context-window
  */
 
-import fs from 'node:fs';
-
-import Database from 'better-sqlite3';
-
-import { readJsonRecord, readObjectRecord } from '@/shared/utils.js';
-import { getOpenCodeDatabasePath } from '@/modules/providers/list/opencode/opencode-data-root.js';
+import { readObjectRecord } from '@/shared/utils.js';
+import { readOpenCodeModelCatalogEntries } from '@/modules/providers/list/opencode/opencode-data-root.js';
 
 /** One catalog record; only `limit.context` is read here. */
 export type LocalModelCatalogEntry = Record<string, unknown>;
 
-/** `kv` keys of the cached models.dev catalog, newest layout first (v2.2 renamed it). */
-const CATALOG_KV_KEYS = ['models-dev:v2:catalog', 'models-dev:catalog'];
-
-type CatalogCache = {
-  path: string;
-  mtimeMs: number;
-  entries: Map<string, LocalModelCatalogEntry>;
-};
-
-/** Parsed catalog, invalidated when the OpenCode database file changes. */
-let catalogCache: CatalogCache | null = null;
-
-function readCatalogFromDatabase(dbPath: string): Map<string, LocalModelCatalogEntry> {
-  const entries = new Map<string, LocalModelCatalogEntry>();
-  try {
-    const db = new Database(dbPath, { readonly: true, fileMustExist: true });
-    try {
-      const readKey = db.prepare('SELECT value FROM kv WHERE key = ?');
-      const row = CATALOG_KV_KEYS
-        .map((key) => readKey.get(key) as { value?: string } | undefined)
-        .find((candidate) => candidate?.value);
-      const parsed = readJsonRecord(row?.value);
-      let body: unknown = parsed?.body;
-      if (typeof body === 'string') {
-        body = JSON.parse(body);
-      }
-      const families = readObjectRecord(body) ?? {};
-      for (const [familyId, family] of Object.entries(families)) {
-        const models = readObjectRecord(readObjectRecord(family)?.models) ?? {};
-        for (const [modelId, model] of Object.entries(models)) {
-          const record = readObjectRecord(model);
-          if (record) {
-            entries.set(`${familyId}/${modelId}`, record);
-          }
-        }
-      }
-    } finally {
-      db.close();
-    }
-  } catch {
-    // No database or no cached catalog: callers fall back to their defaults.
-  }
-  return entries;
-}
-
 /**
  * Reads every `<family>/<modelId>` entry of the locally cached models.dev
- * catalog. Consumer: the OpenCode models provider (display names, effort
+ * catalog. Consumers: the OpenCode models provider (display names, effort
  * tiers) and `resolveModelContextWindow` below.
  *
- * Parsing is cached by the database file's mtime, so a CLI refresh is picked up
- * on the next call without re-parsing the multi-megabyte JSON per request.
+ * Parsing is memoized by the shared OpenCode catalog reader, so a CLI refresh
+ * is picked up on the next call without re-parsing the multi-megabyte payload
+ * per request.
  */
 export function readLocalModelCatalog(): Map<string, LocalModelCatalogEntry> {
-  const dbPath = getOpenCodeDatabasePath();
-  let mtimeMs: number;
-  try {
-    mtimeMs = fs.statSync(dbPath).mtimeMs;
-  } catch {
-    catalogCache = null;
-    return new Map();
-  }
-  if (catalogCache && catalogCache.path === dbPath && catalogCache.mtimeMs === mtimeMs) {
-    return catalogCache.entries;
-  }
-  const entries = readCatalogFromDatabase(dbPath);
-  catalogCache = { path: dbPath, mtimeMs, entries };
-  return entries;
+  return readOpenCodeModelCatalogEntries();
 }
 
 /** `model=window,model2=window2`; explicit entries win over the catalog. */
