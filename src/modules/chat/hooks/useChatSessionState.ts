@@ -44,6 +44,8 @@ type UseChatSessionStateArgs = {
   sessionStore: SessionStore;
   /** Grouping folds hidden reasoning rows away, so it decides the row count. */
   showThinking: boolean;
+  /** Mirrors the composer: approval UI hides its floating activity/stop tab. */
+  hasPendingPermissions?: boolean;
 }
 
 /** One context-window reading together with the session it belongs to. */
@@ -135,6 +137,7 @@ export function useChatSessionState({
   statusCheckSentAtRef,
   sessionStore,
   showThinking,
+  hasPendingPermissions = false,
 }: UseChatSessionStateArgs) {
   const { t } = useTranslation('chat');
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(selectedSession?.id || null);
@@ -233,6 +236,9 @@ export function useChatSessionState({
   // open. Session ids are concrete before any send, so no pending
   // placeholder entry exists anymore.
   const sessionActivity = (activeSessionId && processingSessions?.get(activeSessionId)) || null;
+  // Mirrors ChatComposer's visibility check so the transcript reserves the same
+  // bottom clearance for the floating activity/stop tab.
+  const hasActivityIndicator = Boolean(sessionActivity && !hasPendingPermissions);
   // Background-only work is not a response in flight: whether it holds new
   // input back is the provider's call (`backgroundWorkQueuesInput`).
   const isProcessing = sessionActivity !== null && !sessionActivity.background;
@@ -560,6 +566,7 @@ export function useChatSessionState({
   const {
     scrollRef,
     virtualizerRef,
+    bottomClearance,
     isUserScrolledUp,
     shiftOnPrepend,
     handleScroll,
@@ -573,6 +580,7 @@ export function useChatSessionState({
     rowCount: transcriptItems.length,
     onLoadOlder: loadOlderMessages,
     resetSignal: viewportResetSignal,
+    hasActivityIndicator,
   });
 
   // Reset scroll state on session change. A search jump owns the viewport, so
@@ -1037,6 +1045,7 @@ export function useChatSessionState({
     createDiff,
     scrollRef,
     virtualizerRef,
+    bottomClearance,
     shiftOnPrepend,
     handleScroll,
     stickToBottom,
