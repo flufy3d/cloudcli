@@ -268,16 +268,57 @@ function buildOpenCodeTurnAnchors(rows: Iterable<OpenCodeHistoryRow>): Map<strin
   return anchors;
 }
 
+type OpenCodeV2PartRow = {
+  message_id: string;
+  ordinal: number | null;
+  type: string | null;
+  time_created: number | null;
+  time_updated: number | null;
+  data: string | null;
+};
+
+/**
+ * Maps one persisted content block into the `part_data` shape the history
+ * normalizer consumes.
+ *
+ * Inline blocks on a v2 `session_message` row and rows of the v2.3+
+ * `session_part` table carry the same shape (`type`, and for tools
+ * `id`/`name`/`state`); the normalizer reads `tool`/`callID`. Block kinds the
+ * transcript does not render return null.
+ */
+const toOpenCodeV2PartData = (record: AnyRecord, blockType: string): Record<string, unknown> | null => {
+  if (blockType === 'text' || blockType === 'reasoning') {
+    return { ...record, type: blockType, text: readOptionalString(record.text) ?? '' };
+  }
+  if (blockType === 'tool') {
+    return {
+      ...record,
+      type: 'tool',
+      tool: readOptionalString(record.name) ?? readOptionalString(record.tool),
+      callID: readOptionalString(record.id) ?? readOptionalString(record.callID),
+      state: readObjectRecord(record.state) ?? {},
+    };
+  }
+  if (blockType === 'step-finish' || blockType === 'patch' || blockType === 'agent') {
+    return { ...record, type: blockType };
+  }
+  return null;
+};
+
 /**
  * Flattens v2 `session_message` rows into the (message, part) row shape the
  * history normalizer consumes.
  *
- * v2 event-sources one row per message and carries its content blocks inline
- * (`user` rows hold the prompt text; `assistant` rows hold a `content` array
- * of text/reasoning/tool blocks), so each row expands into one virtual
- * message plus one virtual part per block. Compaction rows are rendered (see
- * `buildOpenCodeV2CompactionRows`); idle and system rows carry no
- * user-visible transcript content and are skipped.
+ * v2 event-sources one row per message; older v2 builds carry its content
+ * blocks inline (`user` rows hold the prompt text; `assistant` rows hold a
+ * `content` array of text/reasoning/tool blocks), while v2.3+ moved them into
+ * `session_part` rows and left `content: []` behind. A single database can
+ * hold both shapes across upgrades, so `session_part` rows are looked up per
+ * message and the inline blocks remain the fallback for messages without any.
+ * Each message expands into one virtual message plus one virtual part per
+ * block. Compaction rows are rendered (see `buildOpenCodeV2CompactionRows`);
+ * idle and system rows carry no user-visible transcript content and are
+ * skipped.
  */
 const flattenOpenCodeV2HistoryRows = (
   db: Database.Database,
@@ -295,6 +336,27 @@ const flattenOpenCodeV2HistoryRows = (
     time_updated: number | null;
     data: string;
   }>;
+
+  const partsByMessageId = new Map<string, OpenCodeV2PartRow[]>();
+  const hasSessionPartTable = Boolean(db.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_part'",
+  ).get());
+  if (hasSessionPartTable) {
+    const partRows = db.prepare(`
+      SELECT message_id, ordinal, type, time_created, time_updated, data
+      FROM session_part
+      WHERE session_id = ?
+      ORDER BY message_id, ordinal
+    `).all(sessionId) as OpenCodeV2PartRow[];
+    for (const partRow of partRows) {
+      const existing = partsByMessageId.get(partRow.message_id);
+      if (existing) {
+        existing.push(partRow);
+      } else {
+        partsByMessageId.set(partRow.message_id, [partRow]);
+      }
+    }
+  }
 
   const rows: OpenCodeHistoryRow[] = [];
   for (const messageRow of messageRows) {
@@ -319,6 +381,33 @@ const flattenOpenCodeV2HistoryRows = (
       part_data: null,
     });
 
+    const sessionParts = partsByMessageId.get(messageRow.id) ?? [];
+    if (sessionParts.length > 0) {
+      sessionParts.forEach((partRow, index) => {
+        const partRecord = readJsonRecord(partRow.data) ?? {};
+        const blockType = readOptionalString(partRecord.type) ?? readOptionalString(partRow.type);
+        if (!blockType) {
+          return;
+        }
+        const partData = toOpenCodeV2PartData(partRecord, blockType);
+        if (!partData) {
+          return;
+        }
+        rows.push({
+          message_id: messageRow.id,
+          message_time_created: messageRow.time_created,
+          message_data: messageData,
+          part_id: `${messageRow.id}_${partRow.ordinal ?? index}`,
+          part_time_created: partRow.time_created
+            ?? partRow.time_updated
+            ?? messageRow.time_updated
+            ?? messageRow.time_created,
+          part_data: JSON.stringify(partData),
+        });
+      });
+      continue;
+    }
+
     if (messageRow.type === 'user') {
       rows.push({
         message_id: messageRow.id,
@@ -339,17 +428,10 @@ const flattenOpenCodeV2HistoryRows = (
       }
 
       const blockType = readOptionalString(blockRecord.type);
-      let partData: Record<string, unknown> | null = null;
-      if (blockType === 'text' || blockType === 'reasoning') {
-        partData = { type: blockType, text: readOptionalString(blockRecord.text) ?? '' };
-      } else if (blockType === 'tool') {
-        partData = {
-          type: 'tool',
-          tool: readOptionalString(blockRecord.name) ?? readOptionalString(blockRecord.tool),
-          callID: readOptionalString(blockRecord.id),
-          state: blockRecord.state ?? {},
-        };
+      if (!blockType) {
+        return;
       }
+      const partData = toOpenCodeV2PartData(blockRecord, blockType);
       if (!partData) {
         return;
       }

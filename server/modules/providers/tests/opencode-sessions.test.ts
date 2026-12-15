@@ -770,6 +770,135 @@ test('OpenCode sessions provider reads v2 session_message history and token colu
   }
 });
 
+test('OpenCode sessions provider reads v2.3+ session_part history beside inline content', { concurrency: false }, async () => {
+  // v2.3 moved an assistant message's content blocks out of
+  // `session_message.data.content` (now `[]`) into `session_part` rows.
+  // Reading only the inline array drops every reply from a reloaded session,
+  // while user prompts keep showing from the inline `text` field. Older rows
+  // in the same database still carry blocks inline, so both shapes must
+  // coexist.
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'opencode-v2-session-part-'));
+  const restoreHomeDir = patchHomeDir(tempRoot);
+
+  try {
+    const dataDir = path.join(tempRoot, '.local', 'share', 'opencode');
+    await mkdir(dataDir, { recursive: true });
+    const db = new Database(path.join(dataDir, 'opencode.db'));
+    try {
+      db.exec(`
+        CREATE TABLE session_v2 (
+          id text PRIMARY KEY,
+          project_id text NOT NULL,
+          slug text NOT NULL,
+          directory text NOT NULL,
+          title text,
+          version text NOT NULL,
+          tokens_input integer DEFAULT 0 NOT NULL,
+          tokens_output integer DEFAULT 0 NOT NULL,
+          tokens_reasoning integer DEFAULT 0 NOT NULL,
+          tokens_cache_read integer DEFAULT 0 NOT NULL,
+          tokens_cache_write integer DEFAULT 0 NOT NULL,
+          time_created integer NOT NULL,
+          time_updated integer NOT NULL
+        );
+        CREATE TABLE session_message (
+          id text PRIMARY KEY,
+          session_id text NOT NULL,
+          type text NOT NULL,
+          seq integer NOT NULL,
+          time_created integer NOT NULL,
+          time_updated integer NOT NULL,
+          data text NOT NULL
+        );
+        CREATE TABLE session_part (
+          message_id text NOT NULL,
+          session_id text NOT NULL,
+          ordinal integer NOT NULL,
+          type text NOT NULL,
+          call_id text,
+          time_created integer NOT NULL,
+          time_updated integer NOT NULL,
+          data text NOT NULL,
+          PRIMARY KEY (message_id, ordinal)
+        );
+        INSERT INTO session_v2 (
+          id, project_id, slug, directory, title, version, time_created, time_updated
+        ) VALUES (
+          'ses_parts', 'proj_1', 'parts-session', '/tmp/proj', 'Parts session', '2.5.1', 1000, 4000
+        );
+        INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES
+          ('msg_u1', 'ses_parts', 'user', 1, 1000, 1000, '{"time":{"created":1000},"text":"你好"}'),
+          ('msg_a1', 'ses_parts', 'assistant', 2, 1100, 1200, '{"time":{"created":1100},"content":[{"type":"text","text":"old inline answer"}]}'),
+          ('msg_u2', 'ses_parts', 'user', 3, 2000, 2000, '{"time":{"created":2000},"text":"again"}'),
+          ('msg_a2', 'ses_parts', 'assistant', 4, 2100, 3000, '{"time":{"created":2100},"content":[]}');
+      `);
+      const insertPart = db.prepare(`
+        INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      insertPart.run(
+        'msg_a2', 'ses_parts', 0, 'reasoning', null, 2110, 2120,
+        JSON.stringify({ type: 'reasoning', text: 'thinking' }),
+      );
+      insertPart.run(
+        'msg_a2', 'ses_parts', 1, 'text', null, 2130, 2140,
+        JSON.stringify({ type: 'text', text: 'new part answer' }),
+      );
+      insertPart.run(
+        'msg_a2', 'ses_parts', 2, 'tool', 'call_1', 2150, 2200,
+        JSON.stringify({
+          type: 'tool',
+          id: 'call_1',
+          name: 'write',
+          executed: false,
+          state: { status: 'completed', input: { path: '/tmp/x' }, output: 'ok' },
+        }),
+      );
+      insertPart.run(
+        'msg_a2', 'ses_parts', 3, 'text', null, 2210, 2220,
+        JSON.stringify({ type: 'text', text: 'follow-up' }),
+      );
+    } finally {
+      db.close();
+    }
+
+    const history = await new OpenCodeSessionsProvider().fetchHistory('ses_parts');
+
+    assert.deepEqual(
+      history.messages.map((message) => [
+        message.kind,
+        message.kind === 'text' ? message.role : undefined,
+        message.content ?? message.toolName,
+      ]),
+      [
+        ['text', 'user', '你好'],
+        ['text', 'assistant', 'old inline answer'],
+        ['text', 'user', 'again'],
+        ['thinking', undefined, 'thinking'],
+        ['text', 'assistant', 'new part answer'],
+        ['tool_use', undefined, 'write'],
+        ['text', 'assistant', 'follow-up'],
+      ],
+    );
+    const tool = history.messages.find((message) => message.kind === 'tool_use');
+    assert.deepEqual(tool?.toolInput, { path: '/tmp/x' });
+    assert.deepEqual(tool?.toolResult, { content: 'ok', isError: false });
+    assert.deepEqual(
+      history.messages
+        .filter((message) => message.kind === 'text' && message.role === 'assistant')
+        .map((message) => [message.content, message.providerRowKey]),
+      [
+        ['old inline answer', buildOpenCodeTextRowKey('msg_a1', 0)],
+        ['new part answer', buildOpenCodeTextRowKey('msg_a2', 0)],
+        ['follow-up', buildOpenCodeTextRowKey('msg_a2', 1)],
+      ],
+    );
+  } finally {
+    restoreHomeDir();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
 test('OpenCode context windows prefer the database catalog over the legacy model file', { concurrency: false }, async () => {
   // The CLI refreshes models.dev data inside its own `kv` table, while
   // `~/.cache/opencode/models.json` is a legacy file that can miss newer
