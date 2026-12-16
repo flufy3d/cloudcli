@@ -32,6 +32,10 @@ type WorkspaceMainProps = {
   onMenuClick: () => void;
   isLoading: boolean;
   onNavigateToSession: (targetSessionId: string, options?: SessionNavigationOptions) => void;
+  /** Opens a blank new session in a project — used by the chat to take a quote into one. */
+  onNewSession: (project: Project) => void;
+  /** The session id the route names, so the composer never mistakes "not resolved yet" for "brand-new chat". */
+  routeSessionId?: string | null;
   onSessionEstablished: (sessionId: string, context: SessionEstablishedContext) => void;
   onShowSettings: (tab?: SettingsMainTab) => void;
   externalMessageUpdate: number;
@@ -56,6 +60,8 @@ function WorkspaceMain({
   onMenuClick,
   isLoading,
   onNavigateToSession,
+  onNewSession,
+  routeSessionId = null,
   onSessionEstablished,
   onShowSettings,
   externalMessageUpdate,
@@ -186,6 +192,8 @@ function WorkspaceMain({
                 sendMessage={sendMessage}
                 onFileOpen={openWithGuard}
                 onNavigateToSession={onNavigateToSession}
+                onStartNewSession={onNewSession}
+                routeSessionId={routeSessionId}
                 onSessionEstablished={onSessionEstablished}
                 onSessionProcessing={markSessionProcessing}
                 onSessionIdle={markSessionIdle}

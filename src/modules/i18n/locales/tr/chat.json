@@ -163,6 +163,7 @@
     "loading": "Yükleniyor…"
   },
   "input": {
+    "routeSessionUnresolved": "Bu konuşma hâlâ yükleniyor. Kısa bir süre bekleyin veya kenar çubuğundan yeniden açıp tekrar gönderin.",
     "placeholder": "Komutlar için /, dosyalar için @ yaz ya da {{provider}}'a her şeyi sor...",
     "placeholderDefault": "Mesajını yaz...",
     "disabled": "Girdi devre dışı",
@@ -178,8 +179,6 @@
     },
     "clickToChangeMode": "İzin modunu değiştirmek için tıkla (veya girdide Tab tuşuna bas)",
     "showAllCommands": "Tüm komutları göster",
-    "moreTools": "Daha fazla seçenek",
-    "contextUsage": "Bağlam kullanımı",
     "clearInput": "Girdiyi temizle",
     "scrollToBottom": "En alta git",
     "queue": {
@@ -198,7 +197,8 @@
       "sending": "Gönderiliyor…",
       "willRead": "{{provider}} bunu bir sonraki araç çağrısında okuyacak",
       "attachments_one": "{{count}} dosya eklendi",
-      "attachments_other": "{{count}} dosya eklendi"
+      "attachments_other": "{{count}} dosya eklendi",
+      "button": "Devam eden {{provider}} turuna gönder"
     }
   },
   "composer": {
@@ -287,6 +287,10 @@
     "sideQuestion": {
       "label": "Ara soru",
       "description": "Şimdi ayrıca sor; oturum bunu görmez"
+    },
+    "schedule": {
+      "label": "Daha sonra gönder",
+      "description": "Bu mesajı daha sonra yeni mesaj olarak gönder"
     },
     "stop": {
       "label": "Durdur",
@@ -381,6 +385,14 @@
     "editAndResend": "Düzenle ve yeniden gönder",
     "forkFromHere": "Buradan çatalla",
     "answeredBy": "{{model}} tarafından yanıtlandı"
+  },
+  "quote": {
+    "reply": "Yanıtta alıntıla",
+    "replyInNewSession": "Yeni oturumda alıntıla",
+    "copy": "Kopyala",
+    "menuLabel": "Seçili metin eylemleri",
+    "goToSource": "Alıntılanan mesaja git",
+    "untitledSource": "önceki oturum"
   },
   "misc": {
     "needsInput": "Asistan yanıtınızı bekliyor",

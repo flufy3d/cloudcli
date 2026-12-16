@@ -28,7 +28,11 @@ composer 的定时卡片同样不走 Context，也不是实时状态：`useSched
 
 审批附言状态既不走 Context 也不进时间线：`src/modules/chat/utils/approvalNoteStatusStore.ts` 是按会话分桶的内存 store（`useSyncExternalStore` 订阅，每会话留 10 条）。`approval_note_status` 帧由 `useChatRealtimeHandlers` 写入（时间线路由动作是 `none`，不建消息行），`chat_subscribed.approvalNoteStatuses` 在订阅时水合；阶段只升不降，`failed` / `cancelled` 是终态、不被重放的旧帧覆盖；用户关掉的状态条只记在本页，其后的非终态更新不再出现。输入框上方横幅在有挂起审批卡或本会话有附言状态时挂载。
 
-插件槽位有三种：`tab`（工作区标签页）、`toolRenderers`（聊天工具行）、`permission-card`（审批卡内；宿主不自带界面，文案与交互由插件提供）。只有 `tab` 进 `WorkspaceTabs`；`permission-card` 按 `permissionCardProviders`（引擎 id 或 `*`，不声明即对所有引擎生效）匹配当前会话引擎后挂进 `PermissionRequestsBanner`，原生同意/拒绝按钮仍由宿主渲染，插件提交期间置灰。插件拿到的宿主接口只有 `submitDecision`（走审批回执端点）和指向自己插件服务端的 `rpc`（状态条另有 `dismissNoteStatus` / `insertIntoComposer`），碰不到登录令牌与 WebSocket。`permission-card` 模块与工具行渲染器同一套加载方式（带鉴权取资产 → Blob URL import，按「插件:入口」缓存，更新/卸载时失效）；加载或渲染失败只打 console.error，回退为纯原生审批卡。
+插件槽位有三种：`tab`（工作区标签页）、`toolRenderers`（聊天工具行）、`permission-card`（审批卡内；宿主不自带界面，文案与交互由插件提供）。只有 `tab` 进 `WorkspaceTabs`；`permission-card` 按 `permissionCardProviders`（引擎 id 或 `*`，不声明即对所有引擎生效）匹配当前会话引擎后挂进 `PermissionRequestsBanner`，原生同意/拒绝按钮仍由宿主渲染，插件提交期间置灰。插件拿到的宿主接口只有 `submitDecision`（走审批回执端点）和指向自己插件服务端的 `rpc`；`tab` 与工具行渲染器宿主另有 `archiveProject`/`deleteProject`（按路径解析项目）与 `archiveSession`/`deleteSession`，走侧栏同款端点并做同款本地清理与静默刷新（`usePluginProjectActions`），结果一律是值不是 rejection；状态条另有 `dismissNoteStatus` / `insertIntoComposer`。插件碰不到登录令牌与 WebSocket。`permission-card` 模块与工具行渲染器同一套加载方式（带鉴权取资产 → Blob URL import，按「插件:入口」缓存，更新/卸载时失效）；加载或渲染失败只打 console.error，回退为纯原生审批卡。
+
+输入框草稿和排队消息也不走 Context：`src/shared/chatDrafts.ts` 按作用域（会话 id，或新会话的 `project:<id>`）存，服务端 `auth.db` 为准，localStorage 只做首屏镜像，订阅用 `subscribeToChatDrafts`。文本保存和队列追加、清空使用独立接口；重载逐字段保留尚未确认的本地文本和请求期间变化的队列。排队消息只由服务端发出，页面只回显与派发指纹匹配的本地消息，其他内容由历史补齐，见 [chat.md](./chat.md) 的「排队消息与草稿协议」。退出登录使未完成请求的结果失效，不能重新填回上一用户的数据。「引用到新会话」的引用块同样写进 `project:<id>` 草稿作用域，引用来源只记录在消息文本内的 `/session/<id>` 归属链接里，不设独立状态（机制见 [chat.md](./chat.md) 引用回复一节）。工作区经 `ChatInterfaceProps.onStartNewSession` 把 `handleNewSession` 交给聊天，是聊天开新会话的唯一入口。
+
+项目展开偏好由 `UiPreferencesContext` 管理，默认关闭；开启后允许多个普通项目分组展开。展开集合使用数据库 projectId，保存在当前浏览器中；运行中分组使用独立的折叠集合。权限模式名称按输入栏实际剩余宽度显示，布局测量跟随输入栏、工具和发送控件的尺寸变化，不用屏幕断点推断输入区宽度。
 
 `SessionProtectionContext` 的活动表用 `background` 标记区分"主轮"与"只剩后台任务"两种条目；只剩后台任务时消息是否排队由能力矩阵 `inputWhileBusy` 决定（见 [chat.md](./chat.md)），活动表本身不作排队判断。
 
@@ -144,7 +148,7 @@ MCP 服务器表单按 `useProviderMcpCapabilities()` 渲染。首屏与请求�
 ## 性能守则（硬约束，都是踩过坑的）
 
 1. **行身份稳定**：时间线 store 的两条不变量（字节等价行复用实例；更新只有原地 upsert / 保身份全量替换两种）。`React.memo`、WeakMap 转换缓存（`useChatMessages.ts`）、DOM 锚定全部依赖它。
-2. **滚动与虚拟化**：转录由 virtua 的 `Virtualizer` 虚拟化，视口逻辑归 `useTranscriptViewport`（贴底、距顶两屏预取旧页、按下标跳转）。**滚动位置的正确性来自布局，不来自补偿**：virtua 测量每一行并据此改写滚动偏移，所以业务代码不得自行做高度差补偿、rAF 稳定循环或 `setTimeout` 贴底，也不要直接摸 `scrollTop`——要移动视口就用 `scrollToIndex`。消息区底部留白必须由 `useTranscriptViewport` 同时喂给包装 padding 和贴底 `scrollToIndex` 的 `offset`：virtua 看不到外层包装的 padding，只靠 CSS 留白会让末行被输入框上方的浮动活动条遮住。前插旧页的那一次提交必须带 `shift`，否则会被当成追加。**禁止给消息行加 `content-visibility: auto`**：行自己改高度会把虚拟化没造成的高度变化喂给浏览器的启发式，与测量打架（已实锤移除，`transcriptRowCss.test.ts` 守着）。
+2. **滚动与虚拟化**：转录由 virtua 的 `Virtualizer` 虚拟化，视口逻辑归 `useTranscriptViewport`（贴底、距顶两屏预取旧页、按下标跳转）。**滚动位置的正确性来自布局，不来自补偿**：virtua 测量每一行并据此改写滚动偏移，所以业务代码不得自行做高度差补偿、rAF 稳定循环或 `setTimeout` 贴底，也不要直接摸 `scrollTop`——要移动视口就用 `scrollToIndex`。消息区底部留白必须由 `useTranscriptViewport` 同时喂给包装 padding 和贴底 `scrollToIndex` 的 `offset`：virtua 看不到外层包装的 padding，只靠 CSS 留白会让末行被输入框上方的浮动活动条遮住。前插旧页的那一次提交必须带 `shift`，否则会被当成追加。**禁止给消息行加 `content-visibility: auto`**：行自己改高度会把虚拟化没造成的高度变化喂给浏览器的启发式，与测量打架（已实锤移除，`transcriptRowCss.test.ts` 守着）。 唯一的例外是 `ChatMessagesPane` 清理 virtua iOS 补偿残留的内联 `overflow-y: hidden`（见 [chat.md](./chat.md#渲染性能优化)）：那是对依赖缺陷的兜底，不改滚动位置，不要按本条当违规删掉。
 3. **行下标是唯一寻址方式**：虚拟列表按下标定位，所以「哪些行会被渲染」只能有一个来源。分组（`groupConsecutiveTools`）在状态层完成，行数、搜索命中下标、贴底目标全部取自同一个 `transcriptItems`；不要再引入第二层可见窗口切片。
 4. **高亮**：`src/shared/syntaxHighlighter.ts` 用 PrismLight + 显式语言注册表（`codeHighlightLanguages.ts`），不要换回全量 Prism。
 5. **流式**：流式行必须经 `StreamingMarkdown`（前缀/尾块两段 `MarkdownBody`，前缀 memo 命中）+ store 的 100ms tick，别在每 delta 上重解析全文。
@@ -192,13 +196,13 @@ HTML、PDF 导出通过 assets API 顺序读取引用的资源并内嵌 data URL
 
 ## 图片直连与缓存
 
-`useSignedMedia` 供聊天、Markdown 预览、文件树和编辑器媒体预览（图片与音频）共用。Hook 只保留签名 URL、有效期与错误，不保存图片字节；浏览器通过 `<img>` 加载和解码。视口附近的组件才申请，查看器立即申请；缺少 IntersectionObserver 时立即申请保证可用。相邻申请按接口上限分批，同一账号和引用共享进行中的申请与有效结果，已完成条目受容量限制。组件挂载时如果同一引用已有有效票据，首帧直接使用，不等视口判断，也不显示占位。
+`useSignedMedia` 供聊天、Markdown 预览、文件树和编辑器媒体预览（图片、音频与视频）共用。Hook 只保留签名 URL、有效期与错误，不保存媒体字节；浏览器通过 `<img>`/`<video>` 加载，音视频边下边播，视频走 Range 单区间（语义见 [overview.md](./overview.md)「签名媒体直连」）。视口附近的组件才申请，查看器立即申请；缺少 IntersectionObserver 时立即申请保证可用。相邻申请按接口上限分批，同一账号和引用共享进行中的申请与有效结果，已完成条目受容量限制。组件挂载时如果同一引用已有有效票据，首帧直接使用，不等视口判断，也不显示占位。
 
 转录图片的行会被虚拟列表卸载，重新挂载时高度必须和卸载前一致，否则 virtua 会把高度差写进滚动偏移。用户附件和助手生成图都是固定大小的缩略图，高度与图片无关。Markdown 图片高度不定，由 `useRememberedImageSize` 按图片引用在内存里记住解码后的原始尺寸，容量有上限，刷新页面后清空。尺寸已知时，占位和图片用同一个盒子；尺寸未知时才用固定占位，所以每张图在一次页面生命周期内最多换一次高度。
 
 签名元数据不缓存，图片响应允许浏览器保存：max-age 窗口内直接复用缓存，过期后以 ETag 再验证；普通鉴权 API 继续使用 `no-store`，图片响应不带令牌刷新头。签名即将过期时，新的读取和保存操作按需续签；已显示图片不定时更换地址。图片加载失败最多自动续签一次，错误不无限重试。换引用或卸载后的异步结果不能更新旧组件；账号切换、退出登录和会话失效会使缓存及旧请求结果失效。
 
-统一查看器保留浏览器加载方式，下载或分享时才按需读取 Blob。上传前本地预览、导出嵌入图片以及 PDF、音视频预览保留各自的 Blob 生命周期。图片 URL 不持久化；注销不能清除已下载的图片字节。
+统一查看器保留浏览器加载方式，下载或分享时才按需读取 Blob。上传前本地预览、导出嵌入图片以及 PDF 预览保留各自的 Blob 生命周期；编辑器里的音视频预览不走 Blob，由签名 URL 直读。媒体 URL 不持久化；注销不能清除已下载的媒体字节。
 
 全屏查看器与编辑器图片预览共用 `ImageViewerSurface` 的底部信息栏。分辨率来自浏览器解码后的 `naturalWidth`、`naturalHeight`，按图片源隔离，缩放不改变它。入口单独传入原始路径，信息栏不把临时签名地址当文件路径；复制复用公共剪贴板工具，路径保留手动选择能力。
 

@@ -125,6 +125,7 @@
     "technicalDetails": "Détails techniques"
   },
   "input": {
+    "routeSessionUnresolved": "Cette conversation est encore en cours de chargement. Patientez un instant ou rouvrez-la depuis la barre latérale, puis renvoyez.",
     "placeholder": "Tapez / pour les commandes, @ pour les fichiers, ou posez une question à {{provider}}...",
     "placeholderDefault": "Tapez votre message...",
     "disabled": "Saisie désactivée",
@@ -140,8 +141,6 @@
     },
     "clickToChangeMode": "Cliquez pour changer le mode de permission (ou appuyez sur Tab dans la saisie)",
     "showAllCommands": "Afficher toutes les commandes",
-    "moreTools": "Plus d'options",
-    "contextUsage": "Utilisation du contexte",
     "clearInput": "Effacer la saisie",
     "scrollToBottom": "Défiler vers le bas",
     "queue": {
@@ -261,6 +260,14 @@
     "permissionHeading": "Comment approuver les actions de {{provider}} ?",
     "permissionCycleHint": "Appuyez sur Tab dans la zone de saisie pour changer de mode",
     "permissionTriggerLabel": "{{mode}} : {{heading}}"
+  },
+  "quote": {
+    "reply": "Citer dans la réponse",
+    "replyInNewSession": "Citer dans une nouvelle session",
+    "copy": "Copier",
+    "menuLabel": "Actions sur le texte sélectionné",
+    "goToSource": "Aller au message cité",
+    "untitledSource": "session précédente"
   },
   "misc": {
     "needsInput": "{{provider}} attend votre réponse",

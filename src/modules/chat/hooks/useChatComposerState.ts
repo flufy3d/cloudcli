@@ -111,6 +111,17 @@ type UseChatComposerStateArgs = {
    * /session/:id and records it as the current session.
    */
   onSessionEstablished?: (sessionId: string, context: SessionEstablishedContext) => void;
+  /**
+   * The session id the route names, when there is one.
+   *
+   * A `/session/<id>` URL is the user saying which conversation this is. Until
+   * that id is resolved into `selectedSession`, the composer has no session to
+   * send to, and treating that gap as "brand-new chat" allocated a second
+   * session and sent the same message into it, leaving the conversation the
+   * user was looking at untouched (two sessions, one task). Sending is refused
+   * while the route names a session this view has not bound yet.
+   */
+  routeSessionId?: string | null;
   onInputFocusChange?: (focused: boolean) => void;
   onFileOpen?: (filePath: string, diffInfo?: unknown) => void;
   onShowSettings?: () => void;
@@ -318,7 +329,12 @@ type SubmitOptions = {
   skipCommandInterception?: boolean;
 };
 
-const createFakeSubmitEvent = () => {
+/**
+ * A submit event stand-in for callers without a DOM event. Used inside this
+ * hook (steer, voice send, scheduled sends) and by chat's ChatComposer, whose
+ * send-options menu rows reach the same submit path from a plain menu row.
+ */
+export const createFakeSubmitEvent = () => {
   return { preventDefault: () => undefined } as unknown as FormEvent<HTMLFormElement>;
 };
 
@@ -442,6 +458,7 @@ export function useChatComposerState({
   addMessage,
   getTurnBaseRowId,
   setPendingPermissionRequests,
+  routeSessionId = null,
 }: UseChatComposerStateArgs) {
   const { t } = useTranslation('chat');
   const draftGenerationRef = useRef(getChatDraftSessionGeneration());
@@ -456,7 +473,7 @@ export function useChatComposerState({
   const queuesInput = turnQueuesInput || backgroundWorkQueuesInput;
   const [input, setInput] = useState(() => {
     if (typeof window !== 'undefined' && selectedProject) {
-      const scope = selectedSession?.id || currentSessionId || `project:${selectedProject.projectId}`;
+      const scope = routeSessionId || selectedSession?.id || currentSessionId || `project:${selectedProject.projectId}`;
       return readDraftText(scope) || safeLocalStorage.getItem(`draft_input_${selectedProject.projectId}`) || '';
     }
     return '';
@@ -492,7 +509,28 @@ export function useChatComposerState({
   const sessionKey = selectedSession?.id || currentSessionId || null;
   const sessionKeyRef = useRef(sessionKey);
   sessionKeyRef.current = sessionKey;
-  const draftScope = sessionKey ?? (selectedProjectId ? `project:${selectedProjectId}` : null);
+  // The route names a conversation this view has not bound yet, or names one
+  // while the view still holds another. Shared by normal submits, `/btw`,
+  // slash commands and the side-question paths so no entry can deliver into
+  // the wrong conversation.
+  const commandTargetRef = useRef({ routeSessionId, boundSessionId: sessionKey });
+  commandTargetRef.current = { routeSessionId, boundSessionId: sessionKey };
+  const refuseUnresolvedRouteSession = useCallback(
+    (): boolean => {
+      const { routeSessionId: routed, boundSessionId } = commandTargetRef.current;
+      if (!routed || boundSessionId === routed) {
+        return false;
+      }
+      addMessage({
+        type: 'error',
+        content: t('input.routeSessionUnresolved'),
+        timestamp: Date.now(),
+      });
+      return true;
+    },
+    [addMessage, t],
+  );
+  const draftScope = routeSessionId ?? sessionKey ?? (selectedProjectId ? `project:${selectedProjectId}` : null);
   const draftScopeRef = useRef(draftScope);
   draftScopeRef.current = draftScope;
   const inputOwnerRef = useRef(draftScope);
@@ -620,7 +658,10 @@ export function useChatComposerState({
     setCommandModalPayload(null);
   }, []);
 
-  const handleCustomCommand = useCallback(async (result: CommandExecutionResult) => {
+  const handleCustomCommand = useCallback(async (
+    result: CommandExecutionResult,
+    isCurrentTarget: () => boolean,
+  ) => {
     const { content, hasBashCommands } = result;
 
     if (hasBashCommands) {
@@ -642,8 +683,10 @@ export function useChatComposerState({
 
     // Defer submit to next tick so the command text is reflected in UI before dispatching.
     // The expanded body is the message itself: it skips slash-command interception.
+    // The submit also waits for the target check: a command whose answer lands
+    // after the user moved on must not fire its body into the new chat.
     setTimeout(() => {
-      if (handleSubmitRef.current) {
+      if (isCurrentTarget() && inputValueRef.current === commandContent && handleSubmitRef.current) {
         handleSubmitRef.current(createFakeSubmitEvent(), undefined, undefined, { skipCommandInterception: true });
       }
     }, 0);
@@ -651,9 +694,17 @@ export function useChatComposerState({
 
   const executeCommand = useCallback(
     async (command: SlashCommand, rawInput?: string, options?: { preserveInput?: boolean }) => {
-      if (!command || !selectedProject) {
+      if (!command || !selectedProject || refuseUnresolvedRouteSession()) {
         return;
       }
+      // The answer to a command may land after the user moved on: capture the
+      // target now and judge at arrival, so neither the clear, the composer
+      // refill nor the auto-submit can act on a chat that is no longer this
+      // one.
+      const scope = draftScopeRef.current;
+      const route = commandTargetRef.current.routeSessionId;
+      const isCurrentTarget = () => draftScopeRef.current === scope
+        && commandTargetRef.current.routeSessionId === route;
 
       // A built-in modal command opens its modal now, not after the round trip:
       // on a slow link that wait was seconds with nothing on screen.
@@ -670,6 +721,11 @@ export function useChatComposerState({
 
       try {
         const effectiveInput = rawInput ?? input;
+        // The text the command was asked with. `clearComposerForSubmit` has
+        // already emptied the composer by the time this runs, so the render
+        // closure is what still knows it; the arrival check below compares
+        // the old scope's draft against it.
+        const originalInput = effectiveInput;
         // Everything typed after the command name is its argument text, line
         // breaks included (`[\s\S]`, unlike `.`), trimmed as the Claude Code CLI
         // does. `$ARGUMENTS` gets it verbatim; `$1`, `$2`, … get its tokens.
@@ -721,6 +777,16 @@ export function useChatComposerState({
         }
 
         const result = (await response.json()) as CommandExecutionResult;
+        if (!isCurrentTarget()) {
+          // The composer moved on while the server ran the command. A custom
+          // body still belongs to the chat it was asked in: leave it on that
+          // scope's draft, but only while nothing else has been typed there.
+          if (scope && result.type === 'custom') {
+            const saved = readDraftText(scope);
+            if (!saved || saved === originalInput) writeDraftText(scope, result.content || '');
+          }
+          return;
+        }
         if (result.type === 'builtin') {
           if (!modalKind || ownsModal()) {
             handleBuiltInCommand(result);
@@ -729,7 +795,7 @@ export function useChatComposerState({
             updateInput('');
           }
         } else if (result.type === 'custom') {
-          await handleCustomCommand(result);
+          await handleCustomCommand(result, isCurrentTarget);
         }
       } catch (error) {
         if (modalKind) {
@@ -1284,8 +1350,24 @@ export function useChatComposerState({
         return false;
       }
 
+      // Check route binding before the in-flight queue, `/btw`, steering and
+      // normal send - and before the upload gate, so a refusal always explains
+      // itself instead of falling through to a silent upload-wait return.
+      // None of these paths may land in the previous conversation or allocate
+      // a duplicate session while the routed session resolves.
+      if (!queuedSubmission && refuseUnresolvedRouteSession()) {
+        return false;
+      }
+
       // The one gate every send path passes: button, Enter, voice and expanded commands.
       if (!queuedSubmission && !attachmentQueue.isReady(submitScope)) {
+        return false;
+      }
+
+      // Check route binding before the in-flight queue, `/btw`, steering and
+      // normal send: none of them may land in the previous conversation or
+      // allocate a duplicate session while the routed session resolves.
+      if (!queuedSubmission && refuseUnresolvedRouteSession()) {
         return false;
       }
 
@@ -1651,6 +1733,8 @@ export function useChatComposerState({
       currentSessionId,
       executeCommand,
       queuesInput,
+      refuseUnresolvedRouteSession,
+      isLoading,
       isConnected,
       hasActiveBackgroundTasks,
       backgroundTasks,
@@ -1920,6 +2004,9 @@ export function useChatComposerState({
    */
   const askSideQuestionFromComposer = useCallback(
     (sessionId: string | null, text: string) => {
+      if (refuseUnresolvedRouteSession()) {
+        return;
+      }
       if (!supportsSideQuestions) {
         addMessage({
           type: 'error',
@@ -1940,7 +2027,7 @@ export function useChatComposerState({
         clearComposerAfterSideQuestion();
       }
     },
-    [addMessage, askSideQuestion, clearComposerAfterSideQuestion, currentProviderModel, isConnected, supportsSideQuestions, t],
+    [addMessage, askSideQuestion, clearComposerAfterSideQuestion, currentProviderModel, isConnected, refuseUnresolvedRouteSession, supportsSideQuestions, t],
   );
 
   const handleKeyDown = useCallback(

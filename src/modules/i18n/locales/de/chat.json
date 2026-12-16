@@ -124,6 +124,7 @@
     "technicalDetails": "Technische Details"
   },
   "input": {
+    "routeSessionUnresolved": "Diese Unterhaltung wird noch geladen. Bitte kurz warten oder sie in der Seitenleiste erneut öffnen und dann senden.",
     "placeholder": "/ für Befehle, @ für Dateien eingeben oder {{provider}} etwas fragen...",
     "placeholderDefault": "Nachricht eingeben...",
     "disabled": "Eingabe deaktiviert",
@@ -138,8 +139,6 @@
     },
     "clickToChangeMode": "Klicken, um den Berechtigungsmodus zu ändern (oder Tab in der Eingabe drücken)",
     "showAllCommands": "Alle Befehle anzeigen",
-    "moreTools": "Mehr Optionen",
-    "contextUsage": "Kontextauslastung",
     "clearInput": "Eingabe leeren",
     "scrollToBottom": "Nach unten scrollen",
     "queue": {
@@ -151,7 +150,8 @@
       "sending": "Wird gesendet…",
       "willRead": "{{provider}} liest es beim nächsten Tool-Aufruf",
       "attachments_one": "{{count}} Datei angehängt",
-      "attachments_other": "{{count}} Dateien angehängt"
+      "attachments_other": "{{count}} Dateien angehängt",
+      "button": "In den laufenden {{provider}}-Durchlauf senden"
     }
   },
   "providerSelection": {
@@ -283,6 +283,14 @@
       "cancel": "Abbrechen"
     }
   },
+  "quote": {
+    "reply": "In Antwort zitieren",
+    "replyInNewSession": "In neuer Sitzung zitieren",
+    "copy": "Kopieren",
+    "menuLabel": "Aktionen für markierten Text",
+    "goToSource": "Zur zitierten Nachricht",
+    "untitledSource": "frühere Sitzung"
+  },
   "misc": {
     "needsInput": "{{provider}} benötigt deine Eingabe",
     "selectAllThatApply": "Mehrere auswählbar",
@@ -349,6 +357,10 @@
     "sideQuestion": {
       "label": "Nebenfrage",
       "description": "Jetzt nebenbei fragen; die Sitzung sieht es nicht"
+    },
+    "schedule": {
+      "label": "Später senden",
+      "description": "Diese Nachricht später als neue Nachricht senden"
     },
     "stop": {
       "label": "Stoppen",

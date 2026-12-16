@@ -127,6 +127,7 @@
     "loading": "로딩 중…"
   },
   "input": {
+    "routeSessionUnresolved": "이 대화는 아직 불러오는 중입니다. 잠시 기다리거나 사이드바에서 다시 연 뒤 전송하세요.",
     "placeholder": "/를 입력하여 명령어, @를 입력하여 파일, 또는 {{provider}}에게 무엇이든 물어보세요...",
     "placeholderDefault": "메시지를 입력하세요...",
     "disabled": "입력 비활성화",
@@ -142,8 +143,6 @@
     },
     "clickToChangeMode": "클릭하여 권한 모드 변경 (또는 입력창에서 Tab)",
     "showAllCommands": "모든 명령어 보기",
-    "moreTools": "더보기",
-    "contextUsage": "컨텍스트 사용량",
     "clearInput": "입력 지우기",
     "scrollToBottom": "맨 아래로 스크롤",
     "queue": {
@@ -278,6 +277,14 @@
       "filesReverted": "이미 변경된 파일도 함께 되돌립니다",
       "cancel": "취소"
     }
+  },
+  "quote": {
+    "reply": "답장에 인용",
+    "replyInNewSession": "새 세션에서 인용",
+    "copy": "복사",
+    "menuLabel": "선택한 텍스트 작업",
+    "goToSource": "인용된 메시지로 이동",
+    "untitledSource": "이전 세션"
   },
   "misc": {
     "needsInput": "{{provider}}가 입력을 기다리고 있습니다",

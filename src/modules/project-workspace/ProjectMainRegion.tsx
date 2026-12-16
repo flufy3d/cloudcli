@@ -23,8 +23,10 @@ function ProjectMainRegion({
     newSessionTrigger,
     registerOptimisticSession,
     handleProjectSelect,
+    handleNewSession,
     refreshProjectsSilently,
     renameSession,
+    routeSessionId,
   } = useProjectMainState();
 
   const handleOpenSidebar = useCallback(() => {
@@ -61,6 +63,8 @@ function ProjectMainRegion({
       onMenuClick={handleOpenSidebar}
       isLoading={isLoadingProjects}
       onNavigateToSession={handleNavigateToSession}
+      onNewSession={handleNewSession}
+      routeSessionId={routeSessionId}
       onSessionEstablished={handleSessionEstablished}
       onShowSettings={openSettings}
       externalMessageUpdate={externalMessageUpdate}

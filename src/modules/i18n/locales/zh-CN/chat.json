@@ -226,6 +226,7 @@
     "loading": "加载中…"
   },
   "input": {
+    "routeSessionUnresolved": "这个对话还在加载中。请稍等一下，或从侧边栏重新打开它，然后再发送。",
     "placeholder": "输入 / 调用命令，@ 选择文件，或向 {{provider}} 提问...",
     "placeholderDefault": "输入您的消息...",
     "disabled": "输入已禁用",
@@ -250,8 +251,6 @@
     },
     "clickToChangeMode": "点击更改权限模式（或在输入框中按 Tab）",
     "showAllCommands": "显示所有命令",
-    "moreTools": "更多功能",
-    "contextUsage": "上下文用量",
     "clearInput": "清空输入",
     "expandEditor": "全屏编辑",
     "collapseEditor": "退出全屏",
@@ -288,7 +287,8 @@
       "sending": "发送中…",
       "willRead": "{{provider}} 将在下次调用工具时读取",
       "attachments_one": "已附加 {{count}} 个文件",
-      "attachments_other": "已附加 {{count}} 个文件"
+      "attachments_other": "已附加 {{count}} 个文件",
+      "button": "插入正在运行的 {{provider}} 回合"
     }
   },
   "providerSelection": {
@@ -472,6 +472,14 @@
     "dismiss": "移除",
     "unsupported": "该引擎不支持旁路提问。",
     "noSession": "旁路提问需要一个已有的会话；这个会话还没有开始。"
+  },
+  "quote": {
+    "reply": "在回复中引用",
+    "replyInNewSession": "在新会话中引用",
+    "copy": "复制",
+    "menuLabel": "所选文本操作",
+    "goToSource": "跳转到被引用的消息",
+    "untitledSource": "之前的会话"
   },
   "export": {
     "trigger": "导出对话",
@@ -674,6 +682,10 @@
     "sideQuestion": {
       "label": "临时提问",
       "description": "立即单独提问，内容不会传入会话"
+    },
+    "schedule": {
+      "label": "定时发送",
+      "description": "到点后作为新消息自动发出"
     },
     "stop": {
       "label": "停止",

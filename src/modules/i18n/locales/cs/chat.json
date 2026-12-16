@@ -160,6 +160,7 @@
     "loading": "Načítání…"
   },
   "input": {
+    "routeSessionUnresolved": "Tato konverzace se ještě načítá. Chvíli počkejte, nebo ji znovu otevřete v postranním panelu a odešlete znovu.",
     "placeholder": "Napište / pro příkazy, @ pro soubory nebo dotaz, na který odpoví {{provider}}...",
     "placeholderDefault": "Napište zprávu...",
     "disabled": "Vstup je vypnutý",
@@ -175,8 +176,6 @@
     },
     "clickToChangeMode": "Kliknutím změníte režim oprávnění (nebo stiskněte Tab ve vstupním poli)",
     "showAllCommands": "Zobrazit všechny příkazy",
-    "moreTools": "Více možností",
-    "contextUsage": "Využití kontextu",
     "clearInput": "Vymazat vstup",
     "scrollToBottom": "Posunout na konec",
     "queue": {
@@ -337,6 +336,14 @@
     "editBlockedByBackgroundWork": "Během pozadí úlohy nelze upravit odeslanou zprávu. Počkejte, až skončí, nebo ji zastavte, a pak to zkuste znovu.",
     "editAndResend": "Upravit a znovu odeslat",
     "forkFromHere": "Rozvětvit odsud"
+  },
+  "quote": {
+    "reply": "Citovat v odpovědi",
+    "replyInNewSession": "Citovat v nové relaci",
+    "copy": "Kopírovat",
+    "menuLabel": "Akce pro vybraný text",
+    "goToSource": "Přejít na citovanou zprávu",
+    "untitledSource": "dřívější relace"
   },
   "export": {
     "trigger": "Exportovat konverzaci",

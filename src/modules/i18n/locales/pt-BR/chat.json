@@ -146,6 +146,7 @@
     "loading": "Carregando…"
   },
   "input": {
+    "routeSessionUnresolved": "Esta conversa ainda está carregando. Aguarde um momento ou reabra-a na barra lateral e envie novamente.",
     "placeholder": "Digite / para comandos, @ para arquivos, ou pergunte ao {{provider}} qualquer coisa...",
     "placeholderDefault": "Digite sua mensagem...",
     "disabled": "Entrada desabilitada",
@@ -161,8 +162,6 @@
     },
     "clickToChangeMode": "Clique para alterar modo de permissão (ou pressione Tab na entrada)",
     "showAllCommands": "Mostrar todos os comandos",
-    "moreTools": "Mais opções",
-    "contextUsage": "Uso do contexto",
     "clearInput": "Limpar entrada",
     "scrollToBottom": "Rolar para o final",
     "queue": {
@@ -316,6 +315,14 @@
     "editAndResend": "Editar e reenviar",
     "forkFromHere": "Bifurcar a partir daqui",
     "answeredBy": "Respondido por {{model}}"
+  },
+  "quote": {
+    "reply": "Citar na resposta",
+    "replyInNewSession": "Citar em nova sessão",
+    "copy": "Copiar",
+    "menuLabel": "Ações do texto selecionado",
+    "goToSource": "Ir para a mensagem citada",
+    "untitledSource": "sessão anterior"
   },
   "export": {
     "trigger": "Exportar conversa",

@@ -4,13 +4,14 @@ import type { RefObject } from 'react';
 import { Virtualizer } from 'virtua';
 import type { VirtualizerHandle } from 'virtua';
 
-import type { AsyncQuestion, ChatMessage, Project, ProjectSession, LLMProvider } from '@/shared/types';
+import type { AsyncQuestion, ChatMessage, Project, ProjectSession, LLMProvider, QuoteReference } from '@/shared/types';
 import { getIntrinsicMessageKey } from '@/modules/chat/utils/messageKeys';
 import { isToolGroupItem } from '@/modules/chat/utils/toolGrouping';
 import type { MessageListItem } from '@/modules/chat/utils/toolGrouping';
 import MessageComponent from '@/modules/chat/transcript/MessageComponent';
 import ToolGroupContainer from '@/modules/chat/transcript/ToolGroupContainer';
 import ChatExportMenu from '@/modules/chat/transcript/ChatExportMenu';
+import QuoteSelectionMenu from '@/modules/chat/transcript/QuoteSelectionMenu';
 import { observeScrollStuck } from '@/shared/diagnostics/scrollScreening';
 import { MarkdownWorkspaceContext } from '@/modules/chat/context/MarkdownWorkspaceContext';
 
@@ -66,6 +67,12 @@ type ChatMessagesPaneProps = {
   onForkFromMessage?: (message: ChatMessage) => void;
   /** True while a fork requested from this pane's session is in flight. */
   isForking?: boolean;
+  /** Puts text selected in a reply into the composer as a quote. */
+  onQuoteInReply: (selectedText: string) => void;
+  /** Starts a new session with the selected text quoted in its composer; absent when one cannot be started from here. */
+  onQuoteInNewSession?: (selectedText: string) => void;
+  /** Goes to the reply a quote in a sent message was taken from. */
+  onOpenQuoteSource: (reference: QuoteReference, message: ChatMessage) => void;
   /** The answers the transcript records for mid-turn questions, keyed by question id. */
   asyncQuestionAnswers?: Map<string, string>;
   /** Question ids whose answer is still on its way; their choices are disabled. */
@@ -138,6 +145,9 @@ function ChatMessagesPane({
   editDisabledReason,
   onForkFromMessage,
   isForking = false,
+  onQuoteInReply,
+  onQuoteInNewSession,
+  onOpenQuoteSource,
   asyncQuestionAnswers,
   answeringAsyncQuestionIds,
   onAnswerAsyncQuestion,
@@ -224,6 +234,33 @@ function ChatMessagesPane({
   useEffect(() => {
     const pane = scrollRef.current;
     return pane ? observeScrollStuck(pane) : undefined;
+  }, [scrollRef]);
+
+  // virtua's iOS momentum workaround writes `overflow-y: hidden` onto the scroll
+  // container inline and restores it on the next macrotask. That write is not
+  // idempotent: if a second row-height correction fires before the first restore
+  // timer runs, the second one captures "hidden" as the value to restore, and
+  // the container is left with `overflow-y: hidden` for good — the browser then
+  // refuses every touch scroll (programmatic scrolling still works) until the
+  // page reloads. Recheck one macrotask after the value becomes "hidden": by
+  // then a legitimate write has already been restored, so whatever is still
+  // there is a leftover and gets cleared.
+  useEffect(() => {
+    const pane = scrollRef.current;
+    if (!pane) return undefined;
+    let recheck: ReturnType<typeof setTimeout> | undefined;
+    const observer = new MutationObserver(() => {
+      if (pane.style.overflowY !== 'hidden') return;
+      clearTimeout(recheck);
+      recheck = setTimeout(() => {
+        if (pane.style.overflowY === 'hidden') pane.style.overflowY = '';
+      }, 0);
+    });
+    observer.observe(pane, { attributes: true, attributeFilter: ['style'] });
+    return () => {
+      observer.disconnect();
+      clearTimeout(recheck);
+    };
   }, [scrollRef]);
 
   // Stable, deterministic keys for the rows rendered this pass.
@@ -330,6 +367,7 @@ function ChatMessagesPane({
             editDisabledReason={editDisabledReason}
             onForkFromMessage={onForkFromMessage}
             isForking={isForking}
+            onOpenQuoteSource={onOpenQuoteSource}
             asyncQuestionAnswers={asyncQuestionAnswers}
             answeringAsyncQuestionIds={answeringAsyncQuestionIds}
             onAnswerAsyncQuestion={onAnswerAsyncQuestion}
@@ -348,6 +386,7 @@ function ChatMessagesPane({
     editDisabledReason,
     onFileOpen,
     onForkFromMessage,
+    onOpenQuoteSource,
     provider,
     rowContext,
     selectedProject,
@@ -411,6 +450,12 @@ function ChatMessagesPane({
           </Virtualizer>
         </MarkdownWorkspaceContext.Provider>
       </div>
+
+      <QuoteSelectionMenu
+        containerRef={scrollRef}
+        onQuoteInReply={onQuoteInReply}
+        onQuoteInNewSession={onQuoteInNewSession}
+      />
     </div>
   );
 }

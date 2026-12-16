@@ -1,6 +1,8 @@
 import { useTranslation } from 'react-i18next';
+import { Check, Copy, Download, Loader2 } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 
+import { copyTextToClipboard, saveOrShareBlob } from '@/shared/utils';
 import { useSignedMedia } from '@/shared/hooks/useSignedMedia';
 import { authenticatedFetch } from '@/shared/api';
 import type { CodeEditorFile, PreviewKind } from '@/shared/types';
@@ -33,6 +35,11 @@ type CodeEditorMediaPreviewProps = {
     fullscreen: string;
     exitFullscreen: string;
     close: string;
+    copyPath: string;
+    pathCopied: string;
+    download: string;
+    downloadFailed: string;
+    downloading: string;
     zoomIn?: string;
     zoomOut?: string;
     resetZoom?: string;
@@ -51,7 +58,7 @@ const looksLikePdf = async (blob: Blob): Promise<boolean> => {
   return new TextDecoder('latin1').decode(header).includes('%PDF-');
 };
 
-/** Rendered by CodeEditor inside the code-editor module to preview image and PDF files instead of opening them as text. */
+/** Rendered by CodeEditor inside the code-editor module to preview image, audio, video and PDF files instead of opening them as text. */
 export default function CodeEditorMediaPreview({
   file,
   kind,
@@ -63,11 +70,11 @@ export default function CodeEditorMediaPreview({
   labels,
 }: CodeEditorMediaPreviewProps) {
   const { t } = useTranslation();
-  // 其他媒体仍使用校验后的 Blob URL，支持原生播放与 PDF 查看。
+  // PDF 仍使用校验后的 Blob URL（magic-byte 校验需要整文件）。
   const [url, setUrl] = useState<string | null>(null);
-  // 保留其他媒体的传输和格式校验错误。
+  // 保留 PDF 的传输和格式校验错误。
   const [error, setError] = useState<string | null>(null);
-  // 其他媒体的加载生命周期独立于签名图片请求。
+  // PDF 的加载生命周期独立于签名媒体请求。
   const [loading, setLoading] = useState(true);
   // Identifies which file the current `url` was loaded for. Rendering is gated on
   // this so a blob from a previously-opened file can never show under the new
@@ -92,9 +99,27 @@ export default function CodeEditorMediaPreview({
   // 回调身份保持稳定，避免 viewer 因 props 变化重新加载文档。
   const handlePdfPageInfo = useCallback((info: PdfPageInfo | null) => setPdfPage(info), []);
 
-  // 图片与音频都走签名 URL 由浏览器直接加载字节（音频因此能边下边播）；其余
-  // 媒体仍 fetch 整文件 blob，以支持进度条 seek 与 PDF magic-byte 校验。
-  const usesSignedUrl = kind === 'image' || kind === 'audio';
+  // 音视频路径行的复制反馈按文件路径区分，切换文件后自动失效；2 秒后恢复图标。
+  const [copiedPath, setCopiedPath] = useState<string | null>(null);
+  const copyResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (copyResetTimerRef.current) clearTimeout(copyResetTimerRef.current);
+  }, []);
+  const handleCopyPath = async () => {
+    if (!(await copyTextToClipboard(file.path))) return;
+    setCopiedPath(file.path);
+    if (copyResetTimerRef.current) clearTimeout(copyResetTimerRef.current);
+    copyResetTimerRef.current = setTimeout(() => setCopiedPath(null), 2000);
+  };
+
+  // 音视频下载在途标记：防止重复点击，按钮置灰。
+  const [isDownloadingMedia, setIsDownloadingMedia] = useState(false);
+  // 音视频下载失败提示（预览体顶部一行）；再次点击下载时清除。
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+
+  // 图片、音频、视频都走签名 URL 由浏览器直接加载字节（音视频因此能边下边播，
+  // 进度条 seek 由服务端 Range/206 支撑）；PDF 仍 fetch 整文件 blob 做 magic-byte 校验。
+  const usesSignedUrl = kind === 'image' || kind === 'audio' || kind === 'video';
   const signed = useSignedMedia(usesSignedUrl ? isExternal
     ? { kind: 'external', path: file.path, ...(projectId ? { projectId } : {}) }
     : projectId ? { kind: 'project', projectId, path: file.path } : null : null, { eager: true });
@@ -119,8 +144,7 @@ export default function CodeEditorMediaPreview({
         setUrl(null);
 
         // The content endpoint requires the auth header, so we fetch the bytes
-        // ourselves and hand the media element a blob URL instead of a bare src.
-        // Fetching a blob (rather than streaming) also lets <video>/<audio> seek.
+        // ourselves and hand the PDF element chain a blob URL instead of a bare src.
         const contentUrl = isExternal
           ? `/api/file-tree/external-file/content?path=${encodeURIComponent(file.path)}${projectId ? `&projectId=${encodeURIComponent(projectId)}` : ''}`
           : `/api/file-tree/projects/${projectId}/files/content?path=${encodeURIComponent(file.path)}`;
@@ -135,11 +159,11 @@ export default function CodeEditorMediaPreview({
         // Pick the MIME type to expose to the browser. Preserve a valid
         // Content-Type from the server, but supply an extension-specific
         // default when it is missing or generic (application/octet-stream),
-        // otherwise formats like webm/ogg/flac/svg won't render.
+        // otherwise formats like svg won't render. Videos and audio load via
+        // signed URLs, so only PDF bytes ever reach this blob path.
         const fallbackMime = getPreviewMimeType(file.name);
         const isGenericType = !blob.type || blob.type === 'application/octet-stream';
-        const isMislabeledVideo = kind === 'video' && Boolean(fallbackMime) && !blob.type.startsWith('video/');
-        let outType = isGenericType || isMislabeledVideo ? (fallbackMime ?? blob.type) : blob.type;
+        let outType = isGenericType ? (fallbackMime ?? blob.type) : blob.type;
 
         if (kind === 'pdf') {
           // The PDF renders in a same-origin <iframe>, so verify the bytes are
@@ -193,6 +217,30 @@ export default function CodeEditorMediaPreview({
   const currentError = usesSignedUrl ? (signed.error || (!isExternal && !projectId) ? labels.error : null) : error;
   const currentLoading = usesSignedUrl ? !currentUrl && !currentError : loading;
 
+  // 下载音视频：按需续签票据后 fetch 整文件，交给 saveOrShareBlob——触屏（iOS PWA）
+  // 弹系统分享面板点"存储图像/存储视频"进相册，桌面走经典下载链接；与
+  // UnifiedImageViewer 的图片下载同构。票据 10 分钟短时效，预览放久了必须续签。
+  const handleDownloadMedia = async () => {
+    if (!currentUrl || isDownloadingMedia) return;
+    setIsDownloadingMedia(true);
+    setDownloadError(null);
+    try {
+      const freshUrl = await signed.ensureFresh();
+      if (!freshUrl) throw new Error('Signed media URL unavailable');
+      // Plain fetch: the ticket itself is the credential, don't attach the app auth header.
+      const response = await fetch(freshUrl, { referrerPolicy: 'no-referrer' });
+      if (!response.ok) throw new Error(`Request failed with status ${response.status}`);
+      await saveOrShareBlob(await response.blob(), file.name);
+    } catch (downloadFailure: unknown) {
+      // Dismissing the share sheet is a normal outcome, not a failure.
+      if (downloadFailure instanceof DOMException && downloadFailure.name === 'AbortError') return;
+      console.error('[Media] Download failed:', downloadFailure);
+      setDownloadError(labels.downloadFailed);
+    } finally {
+      setIsDownloadingMedia(false);
+    }
+  };
+
   // SVGs render safely inline via <img> (scripts don't execute there), but the
   // open-in-new-tab link is a top-level navigation. A blob URL inherits the
   // app's origin, so a user-controlled SVG with an embedded <script> would run
@@ -200,15 +248,19 @@ export default function CodeEditorMediaPreview({
   const isSvg = getPreviewMimeType(file.name) === 'image/svg+xml';
   const canOpenInNewTab = Boolean(currentUrl) && !isSvg;
 
+  // 路径与复制按钮放头部（与代码编辑器一致），反馈按文件路径区分，2 秒后恢复。
+  const pathCopied = copiedPath === file.path;
+
   const renderMedia = () => {
     if (!currentUrl) return null;
     switch (kind) {
       case 'image':
+        // 路径与复制已在头部：隐藏查看器 footer 的路径行，仅保留尺寸显示。
         return (
           <CodeEditorImageViewer
             src={currentUrl}
-            filePath={file.path}
             alt={file.name}
+            hideFooterPath
             viewerRef={imageViewerRef}
             onScaleChange={setImageScale}
             onError={signed.onError} onLoad={signed.onLoad}
@@ -239,12 +291,9 @@ export default function CodeEditorMediaPreview({
         );
       case 'audio':
         return (
-          <div className="flex w-full max-w-xl flex-col items-center gap-4 px-6">
-            <p className="max-w-full truncate text-sm text-muted-foreground">{file.name}</p>
-            <audio src={currentUrl} controls className="w-full">
-              {labels.error}
-            </audio>
-          </div>
+          <audio src={currentUrl} controls className="w-full max-w-xl">
+            {labels.error}
+          </audio>
         );
       default:
         return null;
@@ -253,6 +302,11 @@ export default function CodeEditorMediaPreview({
 
   const previewBody = (
     <div className={`relative flex min-h-0 w-full flex-1 flex-col items-center justify-center bg-muted/30 ${kind === 'image' ? 'overflow-hidden p-0' : 'p-2'}`}>
+      {downloadError && (
+        <p role="alert" className="absolute inset-x-0 top-2 z-10 px-4 text-center text-sm text-red-500 dark:text-red-400">
+          {downloadError}
+        </p>
+      )}
       {currentLoading && (
         <div className="text-sm text-muted-foreground">{labels.loading}</div>
       )}
@@ -362,6 +416,19 @@ export default function CodeEditorMediaPreview({
           <div className="mx-1 h-3.5 w-px bg-border/60" />
         </>
       )}
+      {(kind === 'video' || kind === 'audio') && currentUrl && (
+        <button
+          type="button"
+          onClick={() => void handleDownloadMedia()}
+          disabled={isDownloadingMedia}
+          className="flex items-center justify-center rounded-md p-1.5 text-gray-600 hover:bg-gray-100 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-white disabled:cursor-wait disabled:opacity-40"
+          aria-label={isDownloadingMedia ? labels.downloading : labels.download}
+          title={isDownloadingMedia ? labels.downloading : labels.download}
+        >
+          {/* 拉取整文件期间可能持续数秒：旋转图标给出"点了"的即时反馈，分享面板随后弹出。 */}
+          {isDownloadingMedia ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Download className="h-4 w-4" aria-hidden="true" />}
+        </button>
+      )}
       {canOpenInNewTab && currentUrl && (
         <a
           href={currentUrl}
@@ -426,10 +493,29 @@ export default function CodeEditorMediaPreview({
     </div>
   );
 
+  // 头部与代码编辑器同构：文件名一行、truncate 路径 + 复制按钮一行。
   const header = (
     <div className="flex flex-shrink-0 items-center justify-between border-b border-border px-3 py-1.5">
-      <div className="flex min-w-0 flex-1 items-center gap-2">
-        <h3 className="truncate text-sm font-medium text-gray-900 dark:text-white">{file.name}</h3>
+      <div className="flex min-w-0 flex-1 shrink items-center gap-2">
+        <div className="min-w-0 shrink">
+          <h3 className="truncate text-sm font-medium text-gray-900 dark:text-white">{file.name}</h3>
+          <div className="flex min-w-0 items-center gap-1">
+            <p className="truncate text-xs text-gray-500 dark:text-gray-400" title={file.path}>{file.path}</p>
+            <button
+              type="button"
+              onClick={() => void handleCopyPath()}
+              className={`flex shrink-0 items-center justify-center rounded p-0.5 transition-colors ${
+                pathCopied
+                  ? 'text-green-600 dark:text-green-400'
+                  : 'text-gray-400 hover:bg-gray-100 hover:text-gray-700 dark:text-gray-500 dark:hover:bg-gray-800 dark:hover:text-gray-200'
+              }`}
+              aria-label={pathCopied ? labels.pathCopied : labels.copyPath}
+              title={pathCopied ? labels.pathCopied : labels.copyPath}
+            >
+              {pathCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+            </button>
+          </div>
+        </div>
       </div>
       {headerActions}
     </div>

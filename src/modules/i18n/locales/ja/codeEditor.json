@@ -36,7 +36,10 @@
   },
   "filePreview": {
     "prevPage": "前のページ",
-    "nextPage": "次のページ"
+    "nextPage": "次のページ",
+    "download": "ダウンロード",
+    "downloadFailed": "ダウンロードに失敗しました",
+    "downloading": "ダウンロード中…"
   },
   "unsavedChanges": {
     "confirmClose": "保存されていない変更があります。このファイルを閉じて変更を破棄しますか？",

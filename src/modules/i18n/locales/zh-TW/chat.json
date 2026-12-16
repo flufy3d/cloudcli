@@ -151,6 +151,7 @@
     "technicalDetails": "技術細節"
   },
   "input": {
+    "routeSessionUnresolved": "這個對話還在載入中。請稍等一下，或從側邊欄重新開啟它，然後再傳送。",
     "placeholder": "輸入 / 叫用指令，@ 選取檔案，或向 {{provider}} 提問...",
     "placeholderDefault": "輸入您的訊息...",
     "disabled": "輸入已停用",
@@ -173,8 +174,6 @@
     },
     "clickToChangeMode": "點擊變更權限模式（或在輸入框中按 Tab）",
     "showAllCommands": "顯示所有指令",
-    "moreTools": "更多功能",
-    "contextUsage": "上下文用量",
     "clearInput": "清空輸入",
     "expandEditor": "全螢幕編輯",
     "collapseEditor": "退出全螢幕",
@@ -194,6 +193,9 @@
       "collapse": "收合",
       "append": "加入排隊訊息",
       "notCombinable": "無法將訊息加入排隊：斜線指令會單獨執行，因此無法與排隊訊息合併。請在排隊訊息送出後再傳送。"
+    },
+    "steer": {
+      "button": "插入正在執行的 {{provider}} 回合"
     }
   },
   "thinkingMode": {
@@ -388,6 +390,14 @@
     "dismiss": "移除",
     "unsupported": "此引擎不支援旁路提問。",
     "noSession": "旁路提問需要一個已有對話；這個對話還沒開始。"
+  },
+  "quote": {
+    "reply": "在回覆中引用",
+    "replyInNewSession": "在新工作階段中引用",
+    "copy": "複製",
+    "menuLabel": "所選文字的動作",
+    "goToSource": "前往被引用的訊息",
+    "untitledSource": "先前的工作階段"
   },
   "export": {
     "trigger": "匯出對話",
