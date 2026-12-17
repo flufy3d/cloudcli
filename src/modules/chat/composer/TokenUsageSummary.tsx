@@ -15,7 +15,8 @@ type TokenUsageSummaryProps = {
  * and open the detailed token breakdown on click. On phones it collapses to the
  * bare token count (no icon/percentage) so it never overflows the tool row;
  * from `sm` up it also carries the window percentage. The window *fill* itself
- * is drawn by ContextUsageBar on the composer's top edge.
+ * is drawn by ContextUsageBar on the composer's top edge (by
+ * ComposerUsageStatusLine on phones).
  *
  * Right after a compaction the token count does not exist yet, so the badge
  * shows the size of the summary that replaced the conversation instead of

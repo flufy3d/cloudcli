@@ -21,10 +21,12 @@ const fillColorForPercent = (percent: number): string => {
 
 /**
  * Rendered by chat's ChatComposer as a slim progress line on the composer's top
- * edge, showing how full the context window is at every viewport. Tapping it
- * opens the token usage breakdown (`/cost`); it is deliberately text-free so it
- * adds no width to the tool row. `TokenUsageSummary` carries the token count
- * and, from `sm` up, the same percentage as text.
+ * edge, showing how full the context window is from `sm` up. Tapping it opens
+ * the token usage breakdown (`/cost`); it is deliberately text-free so it adds
+ * no width to the tool row, where `TokenUsageSummary` carries the token count
+ * and the same percentage as text. Phones never draw it: ComposerUsageStatusLine
+ * already shows the occupancy above their footer, and a second fill on the same
+ * composer repeated that reading on different color thresholds.
  */
 export function ContextUsageBar({ usage, onClick }: ContextUsageBarProps) {
   const { t } = useTranslation();
@@ -44,7 +46,7 @@ export function ContextUsageBar({ usage, onClick }: ContextUsageBarProps) {
       onClick={handleClick}
       aria-label={t('chat:misc.showTokenUsage')}
       title={t('chat:misc.contextUsedPercent', { percent })}
-      className="absolute inset-x-0 top-0 z-20 h-1 cursor-pointer border-0 bg-transparent p-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      className="absolute inset-x-0 top-0 z-20 hidden h-1 cursor-pointer border-0 bg-transparent p-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:block"
     >
       <span
         className={`block h-full rounded-r-full transition-[width] duration-500 ${fillColorForPercent(percent)}`}

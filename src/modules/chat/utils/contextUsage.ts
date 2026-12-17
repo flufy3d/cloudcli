@@ -45,8 +45,8 @@ export function toTokenBudget(usage: unknown): Record<string, unknown> | null {
  * otherwise the ratio is `used / total`. `percent` is null when the provider
  * reports no context window, because a ratio without a window is meaningless.
  *
- * Shared by `TokenUsageSummary` (desktop badge) and `ContextUsageBar` (mobile
- * progress line) so the two can never disagree about occupancy.
+ * Shared by `TokenUsageSummary` (token chip) and `ContextUsageBar` (top-edge
+ * progress line, `sm` up) so the two can never disagree about occupancy.
  */
 export function readContextUsage(usage: Record<string, unknown> | null): ContextUsageReading {
   if (!usage) {

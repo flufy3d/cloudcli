@@ -36,6 +36,20 @@ test('renders nothing when the provider reports no context window', () => {
   assert.equal(container.querySelector('button'), null);
 });
 
+test('stays off phones, where the composer status line already draws the fill', () => {
+  // jsdom applies no media queries, so the contract is the Tailwind pair:
+  // hidden below `sm`, block from `sm` up — the mirror of the `sm:hidden`
+  // wrapper ChatComposer puts around ComposerUsageStatusLine.
+  const { container } = render(React.createElement(ContextUsageBar, {
+    usage: { used: 50, total: 100 },
+  }));
+  const button = container.querySelector('button');
+
+  assert.ok(button);
+  assert.ok(button.classList.contains('hidden'));
+  assert.ok(button.classList.contains('sm:block'));
+});
+
 test('opens the token-usage breakdown when tapped', () => {
   let clicks = 0;
   const { container } = render(React.createElement(ContextUsageBar, {
