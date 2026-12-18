@@ -191,7 +191,8 @@ export type SessionSlot = {
 const EMPTY: NormalizedMessage[] = [];
 const SESSION_HISTORY_REQUEST_TIMEOUT_MS = 30_000;
 const STALE_THRESHOLD_MS = 30_000;
-const MAX_LIVE_OVERLAY_ROWS = 500;
+/** Nested rows a live overlay keeps (see `shedNestedOverlayRows`); the turn's own rows do not count. */
+const MAX_LIVE_NESTED_ROWS = 500;
 const MAX_EPHEMERAL_NOTICES = 50;
 const MAX_SETTLE_ATTEMPTS = 3;
 const REPLAY_BACKLOG_TIMEOUT_MS = 3_000;
@@ -1060,6 +1061,60 @@ function mergeTailAppend(
   return [...prunedServer, ...extra];
 }
 
+/**
+ * Whether a live row hangs off one of the turn's calls rather than being a row
+ * of the turn itself: a subagent's step names the call that spawned it, a
+ * background task's event the call that launched the task.
+ */
+function isNestedOverlayRow(row: NormalizedMessage): boolean {
+  return isSubagentStep(row) || row.kind === 'task_status';
+}
+
+/** A task's events fold in order, so a newer event of the same kind supersedes an older one. */
+function taskEventKey(row: NormalizedMessage): string {
+  return `${row.taskId ?? row.toolUseId ?? row.id}\u0000${row.event ?? ''}`;
+}
+
+/**
+ * Bounds a live overlay by shedding its oldest nested rows past
+ * `MAX_LIVE_NESTED_ROWS`.
+ *
+ * The turn's own rows are never shed. In `full_turn` the overlay is the only
+ * source that draws them — persisted rows after the anchor stay hidden until
+ * the turn settles — so a dropped row vanished from the transcript, and a long
+ * turn running workflows, whose agents stream thousands of steps and progress
+ * events, lost its whole beginning. A task's newest event of each kind is kept
+ * as well: its card reads the task's state from it.
+ */
+function shedNestedOverlayRows(rows: NormalizedMessage[]): NormalizedMessage[] {
+  let excess = -MAX_LIVE_NESTED_ROWS;
+  for (const row of rows) {
+    if (isNestedOverlayRow(row)) {
+      excess += 1;
+    }
+  }
+  if (excess <= 0) {
+    return rows;
+  }
+
+  const newestTaskEvents = new Map<string, NormalizedMessage>();
+  for (const row of rows) {
+    if (row.kind === 'task_status') {
+      newestTaskEvents.set(taskEventKey(row), row);
+    }
+  }
+  return rows.filter((row) => {
+    if (excess <= 0 || !isNestedOverlayRow(row)) {
+      return true;
+    }
+    if (row.kind === 'task_status' && newestTaskEvents.get(taskEventKey(row)) === row) {
+      return true;
+    }
+    excess -= 1;
+    return false;
+  });
+}
+
 function computeMerged(slot: SessionSlot): NormalizedMessage[] {
   const { serverMessages, liveOverlay, ephemeralNotices, hasMore } = slot;
   let core: NormalizedMessage[];
@@ -1506,10 +1561,9 @@ export class SessionTimelineStore {
   }
 
   private commitOverlayRows(slot: SessionSlot, overlay: LiveTurnOverlay, rows: NormalizedMessage[]): void {
-    const bounded = rows.length > MAX_LIVE_OVERLAY_ROWS ? rows.slice(-MAX_LIVE_OVERLAY_ROWS) : rows;
     slot.liveOverlay = {
       ...overlay,
-      rows: bounded,
+      rows: shedNestedOverlayRows(rows),
     };
   }
 
