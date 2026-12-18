@@ -1076,7 +1076,7 @@ function taskEventKey(row: NormalizedMessage): string {
 }
 
 /**
- * Bounds a live overlay by shedding its oldest nested rows past
+ * Bounds a live overlay by shedding its oldest droppable nested rows past
  * `MAX_LIVE_NESTED_ROWS`.
  *
  * The turn's own rows are never shed. In `full_turn` the overlay is the only
@@ -1084,12 +1084,24 @@ function taskEventKey(row: NormalizedMessage): string {
  * the turn settles — so a dropped row vanished from the transcript, and a long
  * turn running workflows, whose agents stream thousands of steps and progress
  * events, lost its whole beginning. A task's newest event of each kind is kept
- * as well: its card reads the task's state from it.
+ * as well and does not count toward the cap: its card reads the task's state
+ * from it, and many protected events can push the kept nested total past the
+ * cap. Only droppable nested rows count, so the newest 500 of them survive and
+ * every shed row has at least 500 newer nested rows after it.
  */
 function shedNestedOverlayRows(rows: NormalizedMessage[]): NormalizedMessage[] {
+  const newestTaskEvents = new Map<string, NormalizedMessage>();
+  for (const row of rows) {
+    if (row.kind === 'task_status') {
+      newestTaskEvents.set(taskEventKey(row), row);
+    }
+  }
+  const isProtectedTaskEvent = (row: NormalizedMessage) =>
+    row.kind === 'task_status' && newestTaskEvents.get(taskEventKey(row)) === row;
+
   let excess = -MAX_LIVE_NESTED_ROWS;
   for (const row of rows) {
-    if (isNestedOverlayRow(row)) {
+    if (isNestedOverlayRow(row) && !isProtectedTaskEvent(row)) {
       excess += 1;
     }
   }
@@ -1097,17 +1109,11 @@ function shedNestedOverlayRows(rows: NormalizedMessage[]): NormalizedMessage[] {
     return rows;
   }
 
-  const newestTaskEvents = new Map<string, NormalizedMessage>();
-  for (const row of rows) {
-    if (row.kind === 'task_status') {
-      newestTaskEvents.set(taskEventKey(row), row);
-    }
-  }
   return rows.filter((row) => {
-    if (excess <= 0 || !isNestedOverlayRow(row)) {
+    if (!isNestedOverlayRow(row) || isProtectedTaskEvent(row)) {
       return true;
     }
-    if (row.kind === 'task_status' && newestTaskEvents.get(taskEventKey(row)) === row) {
+    if (excess <= 0) {
       return true;
     }
     excess -= 1;

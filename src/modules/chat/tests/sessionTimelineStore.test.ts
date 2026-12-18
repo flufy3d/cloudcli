@@ -3511,7 +3511,11 @@ test('a long turn keeps its own rows when subagent steps and task events overflo
       },
     ]),
   });
-  const frame = (body: Record<string, unknown>) => emit(store, { sessionId: SESSION_ID, ...body });
+  const streamedIds: string[] = [];
+  const frame = (body: Record<string, unknown>) => {
+    streamedIds.push(String(body.id));
+    emit(store, { sessionId: SESSION_ID, ...body });
+  };
 
   store.markEmptySession(SESSION_ID);
   store.beginOptimisticTurn(SESSION_ID, msg(1, { id: 'local_prompt', role: 'user', content: 'port the engine to C++' }));
@@ -3539,4 +3543,8 @@ test('a long turn keeps its own rows when subagent steps and task events overflo
   for (const id of ['bg_started', 'wf_started']) {
     assert.ok(ids.includes(id), `${id} is its task's only event of its kind, which its card reads`);
   }
+  for (const id of streamedIds.slice(-500)) {
+    assert.ok(ids.includes(id), `${id} is among the newest 500 streamed rows and must survive`);
+  }
+  assert.ok(ids.includes('agent_result_833'), 'row 500 from the end of the streamed turn must stay; only 499 follow it');
 });
