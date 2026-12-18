@@ -1,11 +1,11 @@
-import { useCallback, useRef, useState } from 'react';
+import { useContext, useCallback, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import JSZip from 'jszip';
 
+import { DownloadContext } from '@/shared/context/DownloadContext';
 import { api } from '@/shared/api';
 import type { FileTreeNode,Project } from '@/shared/types';
-import { copyTextToClipboard } from '@/shared/utils';
-import { saveOrShareBlob } from '@/shared/utils';
+import { copyTextToClipboard, saveOrShareBlob } from '@/shared/utils';
 
 // Invalid filename characters
 const INVALID_FILENAME_CHARS = /[<>:"/\\|?*\x00-\x1f]/;
@@ -67,6 +67,7 @@ export function useFileTreeOperations({
   onRefresh,
   showToast,
 }: UseFileTreeOperationsOptions): UseFileTreeOperationsResult {
+  const download = useContext(DownloadContext);
   const { t } = useTranslation();
 
   // State
@@ -274,6 +275,7 @@ export function useFileTreeOperations({
   const downloadSingleFile = useCallback(async (item: FileTreeNode) => {
     if (!selectedProject) return;
 
+    if (download) return download({ kind: 'project', projectId: selectedProject.projectId, path: item.path }, item.name);
     // Use the binary streaming endpoint so downloads preserve raw bytes.
     const response = await api.readFileBlob(selectedProject.projectId, item.path);
 
@@ -284,7 +286,7 @@ export function useFileTreeOperations({
     const blob = await response.blob();
     // The share hand-off keeps iOS PWAs from navigating to the blob URL.
     await saveOrShareBlob(blob, item.name);
-  }, [selectedProject]);
+  }, [download, selectedProject]);
 
   // Download folder as ZIP
   const downloadFolderAsZip = useCallback(async (folder: FileTreeNode) => {

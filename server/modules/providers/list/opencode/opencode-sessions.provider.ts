@@ -268,13 +268,108 @@ function buildOpenCodeTurnAnchors(rows: Iterable<OpenCodeHistoryRow>): Map<strin
   return anchors;
 }
 
+type OpenCodeV2ContentBlock = {
+  ordinal: number;
+  type: string;
+  timeCreated: number | null;
+  timeUpdated: number | null;
+  data: AnyRecord;
+};
+
 type OpenCodeV2PartRow = {
-  message_id: string;
   ordinal: number | null;
   type: string | null;
   time_created: number | null;
   time_updated: number | null;
   data: string | null;
+};
+
+type OpenCodeV2PartReader = {
+  hasSessionPartTable: boolean;
+  read: (messageId: string, inlineContent: unknown) => OpenCodeV2ContentBlock[];
+};
+
+/**
+ * Builds the content-block reader for v2 messages.
+ *
+ * v2.0–v2.2 stored blocks inline in `session_message.data.content`; v2.3 moved
+ * them into `session_part` rows and left `content: []` behind. A database can
+ * hold both shapes across an upgrade, so each message uses its `session_part`
+ * rows when it has any and falls back to the inline array otherwise. The
+ * engine reads a row that has both as the parts followed by the inline array
+ * (an older build appended those blocks inline after the split), and so does
+ * this reader — the appended blocks continue after the parts, which is where
+ * they sat in the message before the split and what the part ids encode.
+ */
+const createOpenCodeV2PartReader = (db: Database.Database): OpenCodeV2PartReader => {
+  const hasSessionPartTable = Boolean(db.prepare(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_part'",
+  ).get());
+  const sessionPartStatement = hasSessionPartTable
+    ? db.prepare(`
+        SELECT ordinal, type, time_created, time_updated, data
+        FROM session_part
+        WHERE message_id = ?
+        ORDER BY ordinal
+      `)
+    : null;
+
+  const read = (messageId: string, inlineContent: unknown): OpenCodeV2ContentBlock[] => {
+    if (sessionPartStatement) {
+      const partRows = sessionPartStatement.all(messageId) as OpenCodeV2PartRow[];
+      if (partRows.length > 0) {
+        const blocks: OpenCodeV2ContentBlock[] = [];
+        partRows.forEach((partRow, index) => {
+          const data = readJsonRecord(partRow.data);
+          const type = readOptionalString(data?.type) ?? readOptionalString(partRow.type);
+          if (!data || !type) {
+            return;
+          }
+          blocks.push({
+            ordinal: partRow.ordinal ?? index,
+            type,
+            timeCreated: partRow.time_created,
+            timeUpdated: partRow.time_updated,
+            data,
+          });
+        });
+        // The engine's reader keeps a split row's leftover inline blocks after
+        // its parts; an older build wrote them there without renumbering the
+        // split ones, so parts.length + i restores their message index.
+        if (Array.isArray(inlineContent)) {
+          inlineContent.forEach((block, index) => {
+            const data = readObjectRecord(block);
+            const type = readOptionalString(data?.type);
+            if (data && type) {
+              blocks.push({
+                ordinal: partRows.length + index,
+                type,
+                timeCreated: null,
+                timeUpdated: null,
+                data,
+              });
+            }
+          });
+        }
+        return blocks;
+      }
+    }
+
+    if (!Array.isArray(inlineContent)) {
+      return [];
+    }
+    const blocks: OpenCodeV2ContentBlock[] = [];
+    inlineContent.forEach((block, index) => {
+      const data = readObjectRecord(block);
+      const type = readOptionalString(data?.type);
+      if (data && type) {
+        blocks.push({ ordinal: index, type, timeCreated: null, timeUpdated: null, data });
+      }
+    });
+    return blocks;
+  };
+
+  return { hasSessionPartTable, read };
 };
 
 /**
@@ -313,8 +408,9 @@ const toOpenCodeV2PartData = (record: AnyRecord, blockType: string): Record<stri
  * blocks inline (`user` rows hold the prompt text; `assistant` rows hold a
  * `content` array of text/reasoning/tool blocks), while v2.3+ moved them into
  * `session_part` rows and left `content: []` behind. A single database can
- * hold both shapes across upgrades, so `session_part` rows are looked up per
- * message and the inline blocks remain the fallback for messages without any.
+ * hold both shapes across upgrades, so each message uses its `session_part`
+ * rows when it has any and falls back to the inline blocks otherwise (with
+ * both present, the parts come first and leftover inline blocks follow).
  * Each message expands into one virtual message plus one virtual part per
  * block. Compaction rows are rendered (see `buildOpenCodeV2CompactionRows`);
  * idle and system rows carry no user-visible transcript content and are
@@ -324,6 +420,7 @@ const flattenOpenCodeV2HistoryRows = (
   db: Database.Database,
   sessionId: string,
 ): OpenCodeHistoryRow[] => {
+  const partReader = createOpenCodeV2PartReader(db);
   const messageRows = db.prepare(`
     SELECT id, type, time_created, time_updated, data
     FROM session_message
@@ -336,27 +433,6 @@ const flattenOpenCodeV2HistoryRows = (
     time_updated: number | null;
     data: string;
   }>;
-
-  const partsByMessageId = new Map<string, OpenCodeV2PartRow[]>();
-  const hasSessionPartTable = Boolean(db.prepare(
-    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_part'",
-  ).get());
-  if (hasSessionPartTable) {
-    const partRows = db.prepare(`
-      SELECT message_id, ordinal, type, time_created, time_updated, data
-      FROM session_part
-      WHERE session_id = ?
-      ORDER BY message_id, ordinal
-    `).all(sessionId) as OpenCodeV2PartRow[];
-    for (const partRow of partRows) {
-      const existing = partsByMessageId.get(partRow.message_id);
-      if (existing) {
-        existing.push(partRow);
-      } else {
-        partsByMessageId.set(partRow.message_id, [partRow]);
-      }
-    }
-  }
 
   const rows: OpenCodeHistoryRow[] = [];
   for (const messageRow of messageRows) {
@@ -381,33 +457,6 @@ const flattenOpenCodeV2HistoryRows = (
       part_data: null,
     });
 
-    const sessionParts = partsByMessageId.get(messageRow.id) ?? [];
-    if (sessionParts.length > 0) {
-      sessionParts.forEach((partRow, index) => {
-        const partRecord = readJsonRecord(partRow.data) ?? {};
-        const blockType = readOptionalString(partRecord.type) ?? readOptionalString(partRow.type);
-        if (!blockType) {
-          return;
-        }
-        const partData = toOpenCodeV2PartData(partRecord, blockType);
-        if (!partData) {
-          return;
-        }
-        rows.push({
-          message_id: messageRow.id,
-          message_time_created: messageRow.time_created,
-          message_data: messageData,
-          part_id: `${messageRow.id}_${partRow.ordinal ?? index}`,
-          part_time_created: partRow.time_created
-            ?? partRow.time_updated
-            ?? messageRow.time_updated
-            ?? messageRow.time_created,
-          part_data: JSON.stringify(partData),
-        });
-      });
-      continue;
-    }
-
     if (messageRow.type === 'user') {
       rows.push({
         message_id: messageRow.id,
@@ -420,31 +469,34 @@ const flattenOpenCodeV2HistoryRows = (
       continue;
     }
 
-    const content = Array.isArray(data.content) ? data.content : [];
-    content.forEach((block, index) => {
-      const blockRecord = readObjectRecord(block);
-      if (!blockRecord) {
-        return;
-      }
-
-      const blockType = readOptionalString(blockRecord.type);
-      if (!blockType) {
-        return;
-      }
-      const partData = toOpenCodeV2PartData(blockRecord, blockType);
+    const blocks = partReader.read(messageRow.id, data.content);
+    // The SSE stream names a part `${messageID}_text_${ordinal}` /
+    // `${messageID}_reasoning_${ordinal}`, where ordinal counts that type's
+    // parts within the message (the engine initializes the counter per
+    // message). Renumber blocks the same way so both transports name one
+    // record identically — the timeline deduplicates on that id.
+    let textOrdinal = 0;
+    let reasoningOrdinal = 0;
+    for (const block of blocks) {
+      const partData = toOpenCodeV2PartData(block.data, block.type);
       if (!partData) {
-        return;
+        continue;
       }
-
+      let partId = `${messageRow.id}_${block.ordinal}`;
+      if (block.type === 'text') {
+        partId = `text_${textOrdinal++}`;
+      } else if (block.type === 'reasoning') {
+        partId = `reasoning_${reasoningOrdinal++}`;
+      }
       rows.push({
         message_id: messageRow.id,
         message_time_created: messageRow.time_created,
         message_data: messageData,
-        part_id: `${messageRow.id}_${index}`,
-        part_time_created: messageRow.time_updated ?? messageRow.time_created,
+        part_id: partId,
+        part_time_created: block.timeCreated ?? block.timeUpdated ?? messageRow.time_updated ?? messageRow.time_created,
         part_data: JSON.stringify(partData),
       });
-    });
+    }
   }
 
   return rows;
