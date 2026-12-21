@@ -12,6 +12,10 @@
 // client build is staged into dist.next and only promoted once the server
 // build (which stages and promotes itself) has also succeeded; a failed run
 // resets the checkout to where it started and brings the server back.
+//
+// After the restart the runner stays until the new server has proven itself,
+// then runs `pm2 save` so a reboot resurrects this process list. A restart
+// that cannot be verified keeps the previous dump.
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -19,14 +23,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { getConnectableHost } from '../shared/networkHosts.js';
+
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 // A stalled install or build must fail the update, not leave it "running"
 // forever. The default is generous for a cold npm install on Windows; tests
 // and unusual hosts can override it with SELF_UPDATE_COMMAND_TIMEOUT_MS.
-const COMMAND_TIMEOUT_MS = (() => {
-  const override = Number(process.env.SELF_UPDATE_COMMAND_TIMEOUT_MS);
-  return Number.isFinite(override) && override > 0 ? override : 30 * 60 * 1000;
-})();
+const COMMAND_TIMEOUT_MS = durationFromEnv('SELF_UPDATE_COMMAND_TIMEOUT_MS', 30 * 60 * 1000);
+// How long the restarted server may take to prove itself before the PM2 dump
+// is left alone, and how often it is asked.
+const VERIFY_TIMEOUT_MS = durationFromEnv('SELF_UPDATE_VERIFY_TIMEOUT_MS', 2 * 60 * 1000);
+const VERIFY_INTERVAL_MS = durationFromEnv('SELF_UPDATE_VERIFY_INTERVAL_MS', 2000);
+// One answer is not enough: a server in a crash loop also answers briefly.
+const VERIFY_HEALTHY_CHECKS = 3;
 const [phase, ...rawOptions] = process.argv.slice(2);
 const options = parseOptions(rawOptions);
 
@@ -72,7 +81,9 @@ for (const key of ['name', 'namespace', 'NODE_APP_INSTANCE']) {
 
 const progress = { merged: false, depsChanged: false, stopped: false, serverPromoted: false };
 let fromCommit = null;
+let restarted = false;
 
+const jobId = readState().id;
 writeState({ pid: process.pid, state: 'running', step: 'start' });
 log(`self-update ${options.mode} started (pid ${process.pid}) in ${root}`);
 
@@ -117,13 +128,72 @@ try {
   log(`build ready at ${targetCommit}; restarting ${appName}`);
   await runShell(pm2RestartCommand());
   log('restart issued');
+  restarted = true;
 } catch (error) {
   const message = error instanceof Error ? error.message : String(error);
   log(`FAILED: ${message}`);
   await rollBack();
   writeState({ state: 'failed', step: null, error: message, finishedAt: new Date().toISOString() });
-} finally {
-  fs.closeSync(logFd);
+}
+
+// Outside the try block on purpose: the update itself is done, so nothing here
+// may roll it back or overwrite the outcome the new server recorded.
+if (restarted) {
+  await persistProcessList();
+}
+fs.closeSync(logFd);
+
+async function persistProcessList() {
+  try {
+    const problem = await findRestartProblem();
+    if (problem) {
+      log(`pm2 process list NOT saved, the previous dump is kept: ${problem}`);
+      return;
+    }
+    await runShell('pm2 save');
+    log('pm2 process list saved');
+  } catch (error) {
+    log(`pm2 save failed, the update itself is unaffected: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+// Returns null once the restarted server has settled this job as succeeded
+// (it booted the target build) and keeps answering, else why it did not.
+async function findRestartProblem() {
+  const healthUrl = restartedServerHealthUrl();
+  const deadline = Date.now() + VERIFY_TIMEOUT_MS;
+  log(`waiting for the new server at ${healthUrl}`);
+  let healthyChecks = 0;
+  while (Date.now() < deadline) {
+    const healthy = await isHealthy(healthUrl);
+    // Read after the request, so the job is still ours right before saving.
+    const job = readState();
+    if (job.id !== jobId) return 'another update has started';
+    if (job.state === 'failed') return job.error || 'the new server reported a failure';
+    healthyChecks = healthy && job.state === 'succeeded' ? healthyChecks + 1 : 0;
+    if (healthyChecks >= VERIFY_HEALTHY_CHECKS) return null;
+    await new Promise((resolve) => setTimeout(resolve, VERIFY_INTERVAL_MS));
+  }
+  return `the new server was not confirmed healthy within ${formatDuration(VERIFY_TIMEOUT_MS)}`;
+}
+
+async function isHealthy(url) {
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+    await response.arrayBuffer();
+    return response.ok;
+  } catch {
+    // Not listening yet.
+    return false;
+  }
+}
+
+// The restart may have applied an edited ecosystem env, so that one wins over
+// the environment inherited from the old server.
+function restartedServerHealthUrl() {
+  const environment = { ...childEnvironment, ...findEcosystemApp()?.app.env };
+  const host = getConnectableHost(environment.HOST);
+  return `http://${host.includes(':') ? `[${host}]` : host}:${environment.SERVER_PORT || 3001}/health`;
 }
 
 async function rollBack() {
@@ -148,6 +218,13 @@ async function rollBack() {
 // defines this app for this checkout, restart through it with --update-env;
 // hosts without one (or whose entry points elsewhere) keep the plain restart.
 function pm2RestartCommand() {
+  const ecosystem = findEcosystemApp();
+  return ecosystem
+    ? `pm2 restart "${ecosystem.path}" --only ${appName} --update-env`
+    : `pm2 restart ${appName}`;
+}
+
+function findEcosystemApp() {
   const pm2Home = process.env.PM2_HOME || path.join(os.homedir(), '.pm2');
   const ecosystemPath = path.join(pm2Home, 'ecosystem.config.cjs');
   try {
@@ -156,13 +233,13 @@ function pm2RestartCommand() {
       const app = require(ecosystemPath)?.apps?.find((entry) => entry?.name === appName);
       const comparable = (value) => (process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value));
       if (app?.cwd && comparable(app.cwd) === comparable(root)) {
-        return `pm2 restart "${ecosystemPath}" --only ${appName} --update-env`;
+        return { path: ecosystemPath, app };
       }
     }
   } catch (error) {
-    log(`ecosystem file unreadable, using plain restart: ${error instanceof Error ? error.message : String(error)}`);
+    log(`ecosystem file unreadable, ignoring it: ${error instanceof Error ? error.message : String(error)}`);
   }
-  return `pm2 restart ${appName}`;
+  return null;
 }
 
 function promoteClientBuild() {
@@ -331,16 +408,24 @@ function log(line) {
   fs.writeSync(logFd, `[${new Date().toISOString()}] ${line}\n`);
 }
 
-function writeState(patch) {
-  let current = {};
+function readState() {
   try {
-    current = JSON.parse(fs.readFileSync(options.state, 'utf8'));
+    return JSON.parse(fs.readFileSync(options.state, 'utf8'));
   } catch {
-    // First write, or a corrupt file the patch replaces.
+    // Not written yet, or a corrupt file the next write replaces.
+    return {};
   }
+}
+
+function writeState(patch) {
   const temporaryPath = `${options.state}.${process.pid}.tmp`;
-  fs.writeFileSync(temporaryPath, JSON.stringify({ ...current, ...patch }, null, 2));
+  fs.writeFileSync(temporaryPath, JSON.stringify({ ...readState(), ...patch }, null, 2));
   fs.renameSync(temporaryPath, options.state);
+}
+
+function durationFromEnv(name, fallback) {
+  const override = Number(process.env[name]);
+  return Number.isFinite(override) && override > 0 ? override : fallback;
 }
 
 function parseOptions(argv) {

@@ -93,8 +93,8 @@ export function createSystemUpdateService(dependencies: SystemUpdateDependencies
     return failed;
   }
 
-  // The runner's last act is `pm2 restart`, so it cannot see the outcome; the
-  // server it restarted records it, judged by whether it booted the target build.
+  // Only the restarted server knows which build it booted, so it records the
+  // outcome. The runner waits for this verdict before it runs `pm2 save`.
   function settleJobAfterRestart(): void {
     const job = readJob();
     if (!job || job.state !== 'restarting') return;
