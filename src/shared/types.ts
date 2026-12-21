@@ -22,6 +22,7 @@ import type {
   AnsweredQuestion,
   AsyncQuestion,
   BackgroundTaskStatus,
+  BotContextBadge,
   CompactionInfo,
   LiveTaskStatus,
   SubagentActivity,
@@ -78,6 +79,7 @@ export type {
   ApprovalNoteStatus,
   AsyncQuestion,
   BackgroundTaskStatus,
+  BotContextBadge,
   CompactionInfo,
   GatewayEventKind,
   LiveTaskStatus,
@@ -200,7 +202,7 @@ export type ProviderModelActions = {
 //----------------- PROJECTS AND SESSIONS ------------
 
 /** Identifies the workspace pane the user is looking at; plugin panes are namespaced by plugin id. */
-export type AppTab = 'chat' | 'files' | 'shell' | 'git' | 'browser' | 'scheduled' | `plugin:${string}`;
+export type AppTab = 'chat' | 'files' | 'shell' | 'git' | 'browser' | 'scheduled' | 'executions' | `plugin:${string}`;
 
 /** A message queued to be sent to a session at a future time. */
 export type ScheduledMessage = {
@@ -252,6 +254,8 @@ export type ScheduledJob = {
   nextRunAt: string;
   lastRunAt: string | null;
   lastStatus: ScheduledJobStatus | null;
+  /** Owning project Bot id when bound to a Bot; null for plain scheduled jobs. */
+  botId?: string | null;
   createdAt: string;
 };
 
@@ -303,6 +307,10 @@ export type ProjectSession = {
   // Ancestor context for the Projects tree only; excluded from pagination and
   // the Conversations feed (upstream #1621).
   forkAncestors?: ProjectSession[];
+  // Cross-engine coordinator session id when this session is an orchestrated worker.
+  orchestrationParentSessionId?: string | null;
+  // Owning project Bot id when this session belongs to a Bot; null for plain sessions.
+  botId?: string | null;
   [key: string]: unknown;
 }
 
@@ -477,8 +485,8 @@ export type SessionActivitySnapshot = {
 
 //----------------- SHARED UI PRIMITIVES ------------
 
-/** Progress state of a single queue row, driving the indicator the Queue primitive renders. */
-export type QueueItemStatus = 'completed' | 'in_progress' | 'pending';
+/** Progress state of a single queue row ('completed', 'in_progress', 'pending', 'failed' or 'skipped'), driving the indicator and text styling the Queue primitive renders. */
+export type QueueItemStatus = 'completed' | 'in_progress' | 'pending' | 'failed' | 'skipped';
 
 // ---------------------------
 
@@ -639,6 +647,8 @@ export type ChatMessage = {
   asyncQuestions?: AsyncQuestion[];
   /** User rows: the questions this turn answers, as the provider read them off the reply. */
   answeredQuestions?: AnsweredQuestion[];
+  /** User rows: Bot context badge stripped from the `[CloudCLI Bot Context]` envelope on the server. */
+  botContextBadge?: BotContextBadge;
 }
 
 /** The user's locally persisted Claude preferences (default permission mode and allowed/disallowed tool lists, plus project sort order) read from and written back to browser storage. */
@@ -922,10 +932,11 @@ export type PendingSteer = {
  */
 export type SteerOutcome = 'accepted' | 'refused' | 'delivered';
 
-/** Viewport-relative placement box (right/bottom offsets plus max height and width) computed for a composer popover so the model and permission menus stay inside the window. */
+/** Viewport-relative placement box (right offset, vertical bottom or top offset, plus max height and width) computed for a composer popover so menus stay inside the window and flip downward when space above is tight. */
 export type ComposerMenuAnchor = {
   right: number;
-  bottom: number;
+  bottom?: number;
+  top?: number;
   maxHeight: number;
   maxWidth: number;
 };
@@ -1062,6 +1073,7 @@ export type CodeEditorGotoTarget = {
  */
 export type MarkdownImageContext = {
   projectId?: string;
+  projectPath?: string;
   baseDir?: string;
   isExternal: boolean;
 };
@@ -1525,7 +1537,7 @@ export type AgentContext = {
 };
 
 /** Identifier of a top-level section in the settings dialog; use it whenever a tab is stored, compared or requested so deep links, the sidebar and the command palette all agree on the same set of names. */
-export type SettingsMainTab = 'agents' | 'sessions' | 'appearance' | 'git' | 'api' | 'voice' | 'browser' | 'scheduled' | 'notifications' | 'plugins' | 'diagnostics' | 'about';
+export type SettingsMainTab = 'agents' | 'sessions' | 'appearance' | 'git' | 'api' | 'voice' | 'browser' | 'scheduled' | 'executions' | 'notifications' | 'plugins' | 'diagnostics' | 'about';
 
 /** The coding-agent CLI a settings screen is configuring, aliasing LLMProvider so agent-scoped settings read as being about an agent rather than a chat model. */
 export type AgentProvider = LLMProvider;
@@ -1719,8 +1731,8 @@ export type ThemeMode = 'light' | 'dark' | 'system';
 /** The ordering applied to the project list, either alphabetically by name or by most recent activity, persisted alongside the user's appearance settings. */
 export type ProjectSortOrder = 'name' | 'date';
 
-/** Which list the sidebar is currently showing: projects, conversation search results, running sessions or archived items. */
-export type SidebarSearchMode = 'projects' | 'conversations' | 'running' | 'archived';
+/** Which list the sidebar is currently showing: projects, bots, conversation search results, running sessions or archived items. */
+export type SidebarSearchMode = 'projects' | 'bots' | 'conversations' | 'running' | 'archived';
 
 /** A Project narrowed to the archived state so archived entries can be listed and restored without being mistaken for active projects. */
 export type ArchivedProjectListItem = Project & { isArchived: true };
@@ -1742,12 +1754,14 @@ export type ArchivedSessionListItem = {
   updatedAt: string | null;
   lastActivity: string | null;
   isProjectArchived: boolean;
+  /** Owning project Bot id when this session belongs to a Bot; null for plain sessions. */
+  botId?: string | null;
 };
 
 /** The subset of archived-session fields needed to render a recent-conversations row and reopen the session it points at. */
 export type RecentConversationListItem = Pick<
   ArchivedSessionListItem,
-  'sessionId' | 'provider' | 'projectId' | 'projectDisplayName' | 'sessionTitle' | 'lastActivity'
+  'sessionId' | 'provider' | 'projectId' | 'projectDisplayName' | 'sessionTitle' | 'lastActivity' | 'botId'
 > & {
   /** True when the user pinned the session; the feed lists pinned rows first. */
   isPinned?: boolean;
@@ -2070,3 +2084,213 @@ export type BrowserUseSession = {
     actor: 'agent' | 'user';
   } | null;
 };
+
+// ---------------------------
+
+//----------------- EXECUTION ORCHESTRATION ------------
+
+/** Lifecycle state of a unified execution task. */
+export type ExecutionTaskState =
+  | 'queued'
+  | 'preparing'
+  | 'running'
+  | 'waiting_approval'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled'
+  | 'interrupted';
+
+/** Objective Git and reply summary captured when a task settles. */
+export type ExecutionTaskSummary = {
+  headCommitSha: string | null;
+  commitsAhead: number | null;
+  uncommittedFilesCount: number | null;
+  diffStat: string;
+  responseExcerpt: string;
+};
+
+/** View shape returned by `/api/executions` for one orchestrated task. */
+export type ExecutionTaskView = {
+  promptPreview: string;
+  approval?: { id: string; action: 'postCreate' | 'merge' | 'cleanup'; details: string };
+  taskId: string;
+  requestId: string;
+  callerType: 'external' | 'session' | 'ui';
+  coordinatorSessionId: string | null;
+  batchId: string | null;
+  projectPath: string;
+  workspaceMode: 'worktree' | 'inplace';
+  cwd: string;
+  worktreePath: string | null;
+  worktreeBranch: string | null;
+  baseBranch: string | null;
+  baseCommitSha: string | null;
+  worktreeCreated: boolean;
+  worktreeCleanedAt: string | null;
+  provider: string;
+  model: string;
+  effort: string | null;
+  permissionMode: string;
+  workerSessionId: string | null;
+  notifyMode: 'each' | 'batch' | 'none';
+  state: ExecutionTaskState;
+  stopConfirmed: boolean;
+  currentRunId: string | null;
+  lastHeadCommitSha: string | null;
+  summary: ExecutionTaskSummary | null;
+  error: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  endedAt: string | null;
+  updatedAt: string;
+};
+
+/** Callback outbox entry returned by `/api/executions/callbacks`. */
+export type ExecutionCallbackItem = {
+  callbackId: string;
+  taskId: string | null;
+  runId: string | null;
+  batchId: string | null;
+  coordinatorSessionId: string;
+  payload: unknown;
+  status: string;
+  attempts: number;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+/** Capability row returned by `/api/executions/capabilities`. */
+export type ExecutionProviderCapability = {
+  provider: string;
+  installed: boolean;
+  supportsTaskExecution: boolean;
+  supportsCoordinator: boolean;
+  maxConcurrency: number | null;
+  active: number;
+  queued: number;
+  models: string[];
+  defaultModel: string | null;
+};
+
+/** Settings persisted at `/api/settings/execution`. */
+export type ExecutionSettings = {
+  enabled: boolean;
+  allowWorktreePostCreate: boolean;
+  globalConcurrencyLimit: number;
+  taskTimeoutSec: number;
+};
+
+// ---------------------------
+
+//----------------- MULTI-INSTANCE BOTS ------------
+
+/** Lifecycle state of a project-scoped Bot (`active` or read-only `archived`). */
+export type BotStatus = 'active' | 'archived';
+
+/** Coordinator providers eligible to back a project-scoped Bot. */
+export type BotCoordinatorProvider = 'zcode' | 'claude' | 'codex' | 'antigravity';
+
+/** Structured L1 working state (strictly capped at 2048 UTF-8 bytes serialized JSON). */
+export type BotWorkingState = {
+  activeGoals: string[];
+  blockers: string[];
+  nextWakeupNote: string;
+};
+
+/** Bot summary served by `/api/bots` list, detail, and mutation endpoints. */
+export type BotSummary = {
+  botId: string;
+  projectPath: string;
+  slug: string;
+  name: string;
+  avatar: string | null;
+  status: BotStatus;
+  defaultProvider: BotCoordinatorProvider;
+  defaultModel: string | null;
+  defaultEffort: string | null;
+  permissionMode: string;
+  soulPrompt: string;
+  workingState: BotWorkingState;
+  createdAt: string;
+  updatedAt: string;
+  scheduledJobCount: number;
+  enabledScheduledJobCount: number;
+  activeSessionCount: number;
+  latestSessionId: string | null;
+};
+
+/** Memory retention tier in a Bot's append-only ledger (`L2` episodic vs `L3` semantic). */
+export type BotMemoryTier = 'episodic' | 'semantic';
+
+/** Structured category tagging each memory ledger entry. */
+export type BotMemoryCategory = 'observation' | 'experience' | 'decision' | 'preference';
+
+/** One inspectable memory record returned by `GET /api/bots/:botId/memory`. */
+export type BotMemoryInspectRecord = {
+  recordId: string;
+  tier: BotMemoryTier;
+  category: BotMemoryCategory;
+  content: string;
+  tags: string[];
+  importance: 1 | 2 | 3 | 4 | 5;
+  sourceSessionId?: string;
+  whenCondition?: string;
+  evidenceNote?: string;
+  supersedesRecordId?: string;
+  recordedAtMs: number;
+  invalidated: boolean;
+};
+
+/** Paginated memory response returned by `GET /api/bots/:botId/memory`. */
+export type BotMemoryListResponse = {
+  records: BotMemoryInspectRecord[];
+  total: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+};
+
+/** Result returned by `POST /api/bots/:botId/sessions`. */
+export type OpenBotSessionResponse = {
+  sessionId: string;
+  provider: BotCoordinatorProvider;
+  projectPath: string;
+  sessionName: string;
+  botId: string;
+  reused: boolean;
+};
+
+/** Request body for `POST /api/bots`. */
+export type CreateBotPayload = {
+  projectPath: string;
+  slug?: string;
+  name: string;
+  avatar?: string | null;
+  defaultProvider?: BotCoordinatorProvider;
+  defaultModel?: string | null;
+  defaultEffort?: string | null;
+  permissionMode?: string;
+  allowUnattendedElevation?: boolean;
+  soulPrompt?: string;
+  workingState?: Partial<BotWorkingState>;
+};
+
+/** Request body for `PUT /api/bots/:botId`. */
+export type UpdateBotPayload = {
+  slug?: string;
+  name?: string;
+  avatar?: string | null;
+  defaultProvider?: BotCoordinatorProvider;
+  defaultModel?: string | null;
+  defaultEffort?: string | null;
+  permissionMode?: string;
+  allowUnattendedElevation?: boolean;
+  soulPrompt?: string;
+  workingState?: Partial<BotWorkingState>;
+};
+
+/** Request body for `PATCH /api/bots/:botId/working-state`. */
+export type BotPatchWorkingStatePayload = Partial<BotWorkingState>;
+
+// ---------------------------

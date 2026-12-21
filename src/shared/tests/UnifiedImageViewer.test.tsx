@@ -2,9 +2,13 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 
 import { UnifiedImageViewer } from '@/shared/ui/UnifiedImageViewer';
+import type * as sharedUtils from '@/shared/utils';
 import { saveOrShareBlob } from '@/shared/utils';
 
-vi.mock('@/shared/utils', () => ({ saveOrShareBlob: vi.fn().mockResolvedValue(undefined) }));
+vi.mock('@/shared/utils', async (original) => ({
+  ...await original<typeof sharedUtils>(),
+  saveOrShareBlob: vi.fn().mockResolvedValue(undefined),
+}));
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -52,30 +56,29 @@ test.each([
   expect(screen.queryByRole('alert')).toBeNull();
 });
 
-test('toggles the solid backing behind the image between black and white', () => {
-  render(<UnifiedImageViewer src="blob:http://localhost/diagram" title="流程图.png" onClose={vi.fn()} />);
-  const backdrop = screen.getByRole('region', { name: '流程图.png' }).firstElementChild as HTMLElement;
+test('clears a previous download error when switching to a new image source', async () => {
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(new TypeError('Failed to fetch')));
+  const { rerender } = render(<UnifiedImageViewer src="blob:http://localhost/first" title="first.png" onClose={vi.fn()} />);
 
-  // Dark matches the viewer chrome by default; light rescues light-stroked diagrams.
-  expect(backdrop).toHaveProperty('style.backgroundColor', 'rgb(0, 0, 0)');
+  fireEvent.click(screen.getByRole('button', { name: '下载图片' }));
+  expect(await screen.findByRole('alert')).toBeTruthy();
 
-  fireEvent.click(screen.getByRole('button', { name: '切换图片背景颜色' }));
-  expect(backdrop).toHaveProperty('style.backgroundColor', 'rgb(255, 255, 255)');
-
-  fireEvent.click(screen.getByRole('button', { name: '切换图片背景颜色' }));
-  expect(backdrop).toHaveProperty('style.backgroundColor', 'rgb(0, 0, 0)');
+  rerender(<UnifiedImageViewer src="blob:http://localhost/second" title="second.png" onClose={vi.fn()} />);
+  expect(screen.queryByRole('alert')).toBeNull();
 });
 
-test('seeds the backing from defaultBackdrop and keeps it togglable', () => {
-  // Diagram entries pass a theme-matched initial backing; other callers stay dark.
-  render(
+test('keeps defaultBackdrop for diagram callers without rendering a manual toggle button', () => {
+  const { rerender } = render(<UnifiedImageViewer src="blob:http://localhost/photo" title="photo.png" onClose={vi.fn()} />);
+  expect(screen.queryByRole('button', { name: '切换图片背景颜色' })).toBeNull();
+  const photo = screen.getByRole('region', { name: 'photo.png' }).firstElementChild as HTMLElement;
+  expect(photo.style.backgroundColor).toBe('');
+
+  rerender(
     <UnifiedImageViewer src="blob:http://localhost/diagram" title="流程图.svg" defaultBackdrop="light" onClose={vi.fn()} />,
   );
-  const backdrop = screen.getByRole('region', { name: '流程图.svg' }).firstElementChild as HTMLElement;
-  expect(backdrop).toHaveProperty('style.backgroundColor', 'rgb(255, 255, 255)');
-
-  fireEvent.click(screen.getByRole('button', { name: '切换图片背景颜色' }));
-  expect(backdrop).toHaveProperty('style.backgroundColor', 'rgb(0, 0, 0)');
+  const diagram = screen.getByRole('region', { name: '流程图.svg' }).firstElementChild as HTMLElement;
+  expect(diagram).toHaveProperty('style.backgroundColor', 'rgb(255, 255, 255)');
 });
 
 test('disables duplicate downloads while the save hand-off is pending', async () => {
@@ -91,4 +94,65 @@ test('disables duplicate downloads while the save hand-off is pending', async ()
   expect(saveOrShareBlob).toHaveBeenCalledTimes(1);
   finishSave();
   await waitFor(() => expect(screen.getByRole('button', { name: '下载图片' })).toHaveProperty('disabled', false));
+});
+
+test.each([
+  ['data:image/svg+xml;utf8,<svg/>', '流程图.svg', undefined, false],
+  ['data:image/png;base64,aGVsbG8=', '内联.png', undefined, false],
+  ['blob:http://localhost/diagram', 'diagram.svg', '/repo/diagram.svg', false],
+  ['/api/media/signed?ticket=abc', 'vector', '/repo/vector.SVG', false],
+  ['https://example.test/archive.svgz', 'archive', undefined, false],
+  ['https://example.test/photo.png', 'photo.png', undefined, true],
+  ['blob:http://localhost/photo', 'photo.png', undefined, true],
+])('controls open-in-new-tab safely for %s', (src, title, filePath, expected) => {
+  render(<UnifiedImageViewer src={src} title={title} filePath={filePath} onClose={vi.fn()} />);
+  const link = screen.queryByRole('link', { name: '在新标签页中打开' });
+  expect(Boolean(link)).toBe(expected);
+});
+
+test('supports inline rendering without a modal dialog and closes on backdrop click in modal mode', () => {
+  const onClose = vi.fn();
+  const { rerender } = render(<UnifiedImageViewer src="https://example.test/a.png" title="a.png" inline onClose={onClose} />);
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.queryByRole('button', { name: '全屏' })).toBeNull();
+  fireEvent.keyDown(window, { key: 'Escape' });
+  expect(onClose).not.toHaveBeenCalled();
+
+  rerender(<UnifiedImageViewer src="https://example.test/a.png" title="a.png" onClose={onClose} />);
+  const dialog = screen.getByRole('dialog');
+  expect(screen.getByRole('button', { name: '全屏' })).toBeTruthy();
+  fireEvent.click(dialog);
+  expect(onClose).toHaveBeenCalledTimes(1);
+});
+
+test('closes on Escape only when no higher Escape layer sits inside or after the dialog', () => {
+  const onClose = vi.fn();
+  const behind = document.createElement('div');
+  behind.setAttribute('aria-modal', 'true');
+  document.body.appendChild(behind);
+
+  try {
+    render(<UnifiedImageViewer src="https://example.test/layer.png" title="layer.png" onClose={onClose} />);
+    const dialog = screen.getByRole('dialog');
+
+    const nestedMenu = document.createElement('div');
+    nestedMenu.setAttribute('role', 'menu');
+    dialog.appendChild(nestedMenu);
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+    nestedMenu.remove();
+
+    const higherModal = document.createElement('div');
+    higherModal.setAttribute('aria-modal', 'true');
+    document.body.appendChild(higherModal);
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+    higherModal.remove();
+
+    // Only an earlier modal remains behind this viewer, so Escape dismisses the viewer.
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  } finally {
+    behind.remove();
+  }
 });

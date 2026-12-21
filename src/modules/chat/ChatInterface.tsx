@@ -1,11 +1,13 @@
-import React, { useCallback, useEffect, useMemo, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowDownIcon } from 'lucide-react';
 
+import { BotMemoryPanel, BotSessionBar } from '@/modules/bots';
 import { useWebSocket } from '@/shared/context/WebSocketContext';
 import PermissionContext from '@/modules/chat/context/PermissionContext';
 import type { ChatInterfaceProps, PermissionMode } from '@/shared/types';
 import { readDraftText, writeDraftText } from '@/shared/chatDrafts';
+import { useConfirmDialog } from '@/shared/ui';
 import { appendQuoteToDraft, buildQuoteBlock, setPendingQuoteJump } from '@/modules/chat/utils/quoteReply';
 import { shouldClearComposerAfterSchedule } from '@/modules/chat/utils/composerScheduleClear';
 import { useChatProviderState } from '@/modules/chat/hooks/useChatProviderState';
@@ -14,6 +16,7 @@ import { useEscapeToAbortSession } from '@/modules/chat/hooks/useEscapeToAbortSe
 import { useChatRealtimeHandlers } from '@/modules/chat/hooks/useChatRealtimeHandlers';
 import { useChatComposerState } from '@/modules/chat/hooks/useChatComposerState';
 import { useSessionStore } from '@/modules/chat/hooks/useSessionStore';
+import { useChatFontFamily } from '@/modules/chat/hooks/useChatFontFamily';
 import { getProviderDisplayName } from '@/shared/providerDisplay';
 import { useProviderAuthStatus } from '@/modules/provider-auth';
 
@@ -56,10 +59,18 @@ function ChatInterface({
   const { subscribe, isConnected } = useWebSocket();
   const { t } = useTranslation('chat');
   const { providerAuthStatus, refreshProviderAuthStatuses } = useProviderAuthStatus();
+  // Tracks which Bot's docked Workbench & Memory panel is open; automatically closes when switching sessions.
+  const [memoryPanelBotId, setMemoryPanelBotId] = useState<string | null>(null);
+
+  const activeBotId = selectedSession?.botId ?? null;
+  const isBotMemoryPanelOpen = Boolean(activeBotId && memoryPanelBotId === activeBotId);
 
   useEffect(() => {
     void refreshProviderAuthStatuses();
   }, [refreshProviderAuthStatuses]);
+
+  // Reflects the chosen message font as `--chat-font-family` on <html>.
+  useChatFontFamily();
 
   const sessionStore = useSessionStore();
   // When each session's `chat.subscribe` was last sent; idle acks older than
@@ -97,6 +108,7 @@ function ChatInterface({
     providerModelCatalog,
     providerModelsLoading,
     providerModelsError,
+    modelSaveFailed,
     providerModelsReload,
     providerModelActions,
     selectProviderModel,
@@ -237,6 +249,15 @@ function ChatInterface({
     }
   }, [addMessage, currentSessionId, requestLatestMessages, routeSessionId, selectedSession?.id, setTokenBudget, supportsContextClearing, t]);
 
+  // In-app confirmation ahead of the destructive /clear; `dialog` renders next
+  // to the composer command dialog below.
+  const { confirm, dialog: clearContextDialog } = useConfirmDialog();
+  const confirmClearContext = useCallback(async () => {
+    if (await confirm({ title: t('misc.clearContextConfirm'), danger: true })) {
+      await handleClearContext();
+    }
+  }, [confirm, handleClearContext, t]);
+
 
   const {
     input,
@@ -303,6 +324,7 @@ function ChatInterface({
     pendingAnswers,
     recallContentToComposer,
     askSideQuestionFromComposer,
+    dialog: composerCommandDialog,
 } = useChatComposerState({
     supportsContextClearing,
     selectedProject,
@@ -717,7 +739,16 @@ function ChatInterface({
 
   return (
     <PermissionContext.Provider value={permissionContextValue}>
-      <div className="flex h-full min-h-0 flex-col">
+      <div className="flex h-full min-h-0 flex-1 overflow-hidden">
+      <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
+        {activeBotId && (
+          <BotSessionBar
+            botId={activeBotId}
+            selectedProject={selectedProject}
+            isMemoryPanelOpen={isBotMemoryPanelOpen}
+            onToggleMemoryPanel={() => setMemoryPanelBotId((current) => (current === activeBotId ? null : activeBotId))}
+          />
+        )}
         {chatMessages.length === 0 ? (
           (isLoadingSessionMessages || isProcessing) ? (
             <div className="flex min-h-0 flex-1 items-center justify-center">
@@ -794,6 +825,7 @@ function ChatInterface({
           )}
 
           <ChatComposer
+          onNavigateToSession={onNavigateToSession}
           pendingPermissionRequests={pendingPermissionRequests}
           handlePermissionDecision={handlePermissionDecision}
           handleGrantToolPermission={handleGrantToolPermission}
@@ -824,6 +856,7 @@ function ChatInterface({
           onSelectModel={handleSelectComposerModel}
           modelsLoading={providerModelsLoading}
           modelsError={providerModelsError}
+          modelSaveFailed={modelSaveFailed}
           onReloadModels={() => void providerModelsReload()}
           tokenBudget={tokenBudget}
           onShowTokenUsage={showCostModal}
@@ -890,11 +923,7 @@ function ChatInterface({
           onForceSendQueuedDraft={canForceSendQueuedDraft ? forceSendQueuedDraft : undefined}
           backgroundSendPrompt={backgroundSendPrompt}
           onResolveBackgroundSendPrompt={resolveBackgroundSendPrompt}
-          onClearContext={supportsContextClearing ? () => {
-            if (window.confirm(t('misc.clearContextConfirm'))) {
-              void handleClearContext();
-            }
-          } : undefined}
+          onClearContext={supportsContextClearing ? () => void confirmClearContext() : undefined}
           supportsSteering={supportsSteering}
           pendingSteers={pendingSteers}
           onSteerFromComposer={supportsSteering ? steerFromComposer : undefined}
@@ -903,6 +932,15 @@ function ChatInterface({
           sideQuestionSessionId={currentSessionId}
         />
         </div>
+      </div>
+
+      {activeBotId && isBotMemoryPanelOpen && (
+        <BotMemoryPanel
+          botId={activeBotId}
+          onClose={() => setMemoryPanelBotId(null)}
+          onNavigateToSession={onNavigateToSession}
+        />
+      )}
       </div>
 
       <CommandResultModal
@@ -916,6 +954,10 @@ function ChatInterface({
         providerAuthStatus={providerAuthStatus}
         onSelectProviderModel={selectProviderModel}
       />
+
+      {/* In-app confirmations: composer bash commands and /clear. */}
+      {composerCommandDialog}
+      {clearContextDialog}
     </PermissionContext.Provider>
   );
 }

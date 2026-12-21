@@ -395,13 +395,14 @@ export const api = {
   // cron expression, or a one-off at runAt — into a bound session or a fresh
   // one per run.
   scheduledJobs: {
-    list: (filter: { projectPath?: string; sessionId?: string } = {}) =>
-      get(`/api/scheduled-jobs${query({ projectPath: filter.projectPath, sessionId: filter.sessionId })}`),
+    list: (filter: { projectPath?: string; sessionId?: string; botId?: string } = {}) =>
+      get(`/api/scheduled-jobs${query({ projectPath: filter.projectPath, sessionId: filter.sessionId, botId: filter.botId })}`),
     create: (body: {
       name: string;
       prompt: string;
       sessionMode: 'reuse' | 'new';
       sessionId?: string;
+      botId?: string;
       /** Reuse jobs only; omitted or null never rotates. */
       rotateAfterDays?: number | null;
       provider?: string;
@@ -435,6 +436,62 @@ export const api = {
     saveSettings: (settings: unknown) => put('/api/scheduled-jobs/settings', settings),
     status: () => get('/api/scheduled-jobs/status'),
     syncMcp: () => post('/api/scheduled-jobs/mcp/sync'),
+  },
+
+  // Multi-instance Bots control plane & per-Bot memory ledger (`/api/bots`)
+  bots: {
+    list: (filter: { projectPath?: string; includeArchived?: boolean } = {}, options: ApiRequestOptions = {}) =>
+      get(
+        `/api/bots${query({
+          projectPath: filter.projectPath,
+          includeArchived: filter.includeArchived ? 'true' : undefined,
+        })}`,
+        options,
+      ),
+    get: (botId: string, options: ApiRequestOptions = {}) =>
+      get(`/api/bots/${encodeURIComponent(botId)}`, options),
+    create: (body: Record<string, unknown>) =>
+      post('/api/bots', body),
+    update: (botId: string, body: Record<string, unknown>) =>
+      put(`/api/bots/${encodeURIComponent(botId)}`, body),
+    patchWorkingState: (botId: string, body: Record<string, unknown>) =>
+      patch(`/api/bots/${encodeURIComponent(botId)}/working-state`, body),
+    resume: (botId: string) =>
+      post(`/api/bots/${encodeURIComponent(botId)}/resume`),
+    archive: (botId: string) =>
+      post(`/api/bots/${encodeURIComponent(botId)}/archive`),
+    openSession: (botId: string, body: { reuseLatest?: boolean; initialMessage?: string } = {}) =>
+      post(`/api/bots/${encodeURIComponent(botId)}/sessions`, body),
+    listMemory: (
+      botId: string,
+      filter: {
+        query?: string;
+        tier?: string;
+        category?: string;
+        includeInvalidated?: boolean;
+        limit?: number;
+        offset?: number;
+      } = {},
+      options: ApiRequestOptions = {},
+    ) =>
+      get(
+        `/api/bots/${encodeURIComponent(botId)}/memory${query({
+          query: filter.query,
+          tier: filter.tier,
+          category: filter.category,
+          includeInvalidated: filter.includeInvalidated ? 'true' : undefined,
+          limit: filter.limit,
+          offset: filter.offset,
+        })}`,
+        options,
+      ),
+    invalidateMemory: (botId: string, recordId: string, opId?: string) =>
+      post(
+        `/api/bots/${encodeURIComponent(botId)}/memory/${encodeURIComponent(recordId)}/invalidate`,
+        opId ? { opId } : {},
+      ),
+    rebuildMemory: (botId: string) =>
+      post(`/api/bots/${encodeURIComponent(botId)}/memory/rebuild`),
   },
 
   // Workspace file tree
@@ -480,6 +537,9 @@ export const api = {
   // Uploads with a progress bar go through XMLHttpRequest, which needs the URL.
   uploadFilesUrl: (projectId: string) =>
     `/api/file-tree/projects/${encodeURIComponent(projectId)}/files/upload`,
+
+  // Per-file size cap (server-configurable) and per-request file count the upload endpoint enforces.
+  fileUploadLimits: () => get('/api/file-tree/upload-limits'),
 
   // Browse filesystem for project suggestions
   browseFilesystem: (dirPath: string | null = null) =>
@@ -834,6 +894,50 @@ export const api = {
     createTicket: (url: string) => post('/api/local-proxy/tickets', { url }),
   },
 
+  executions: {
+    capabilities: (provider?: string) =>
+      get(`/api/executions/capabilities${provider ? `?provider=${encodeURIComponent(provider)}` : ''}`),
+    list: (params: { projectPath?: string; coordinatorSessionId?: string; batchId?: string; state?: string; limit?: number } = {}) => {
+      const qs = new URLSearchParams();
+      if (params.projectPath) qs.set('projectPath', params.projectPath);
+      if (params.coordinatorSessionId) qs.set('coordinatorSessionId', params.coordinatorSessionId);
+      if (params.batchId) qs.set('batchId', params.batchId);
+      if (params.state) qs.set('state', params.state);
+      if (params.limit) qs.set('limit', String(params.limit));
+      const suffix = qs.toString();
+      return get(`/api/executions${suffix ? `?${suffix}` : ''}`);
+    },
+    get: (taskId: string) => get(`/api/executions/${encodeURIComponent(taskId)}`),
+    dispatch: (body: Record<string, unknown>) => post('/api/executions', body),
+    approve: (taskId: string, approvalId: string, approved: boolean) =>
+      post(`/api/executions/${encodeURIComponent(taskId)}/approval`, { approvalId, approved }),
+    confirmStopped: (taskId: string) =>
+      post(`/api/executions/${encodeURIComponent(taskId)}/cancel`, { confirmStopped: true }),
+    continueTask: (taskId: string, body: Record<string, unknown>) =>
+      post(`/api/executions/${encodeURIComponent(taskId)}/continue`, body),
+    cancel: (taskId: string, reason?: string) =>
+      post(`/api/executions/${encodeURIComponent(taskId)}/cancel`, reason ? { reason } : {}),
+    merge: (taskId: string, body: Record<string, unknown> = {}) =>
+      post(`/api/executions/${encodeURIComponent(taskId)}/merge`, body),
+    cleanup: (taskId: string, body: Record<string, unknown> = {}) =>
+      post(`/api/executions/${encodeURIComponent(taskId)}/cleanup`, body),
+    deleteRecord: (taskId: string) => del(`/api/executions/${encodeURIComponent(taskId)}`),
+    cleanupRecords: () => post('/api/executions/records/cleanup', {}),
+    callbacks: (params: { status?: string; coordinatorSessionId?: string } = {}) => {
+      const qs = new URLSearchParams();
+      if (params.status) qs.set('status', params.status);
+      if (params.coordinatorSessionId) qs.set('coordinatorSessionId', params.coordinatorSessionId);
+      const suffix = qs.toString();
+      return get(`/api/executions/callbacks${suffix ? `?${suffix}` : ''}`);
+    },
+    retryCallback: (callbackId: string) =>
+      post(`/api/executions/callbacks/${encodeURIComponent(callbackId)}/retry`, {}),
+    dismissCallback: (callbackId: string) =>
+      post(`/api/executions/callbacks/${encodeURIComponent(callbackId)}/dismiss`, {}),
+    settings: () => get('/api/settings/execution'),
+    saveSettings: (patch: Record<string, unknown>) => put('/api/settings/execution', patch),
+  },
+
   voice: {
     health: () => get('/api/voice/health'),
     transcribe: (formData: FormData, headers: Record<string, string> = {}) =>
@@ -849,6 +953,9 @@ export const api = {
     // Self-update of a git checkout under PM2; `refresh` forces a `git fetch`.
     updateStatus: (refresh = false) => get(`/api/system/update/status${refresh ? '?refresh=1' : ''}`),
     update: () => post('/api/system/update'),
+    // Whether the computer running the server is kept awake while agents work.
+    keepAwake: () => get('/api/system/keep-awake'),
+    saveKeepAwake: (enabled: boolean) => put('/api/system/keep-awake', { enabled }),
   },
 };
 

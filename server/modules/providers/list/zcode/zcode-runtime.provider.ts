@@ -42,8 +42,10 @@ import type {
   ActiveEngineTurn,
   AnyRecord,
   SessionBackgroundWork,
+  SessionDynamicMcpServer,
   NormalizedMessage,
   ProviderPermissionDecision,
+  ProviderMcpServer,
   ProviderRuntimeContext,
   ProviderRuntimeWriter,
   ProviderTokenUsageResult,
@@ -58,6 +60,7 @@ import {
   createTaskStatusMessage,
 } from '@/modules/providers/shared/background-work/task-status.js';
 
+import { ZCodeMcpProvider } from './zcode-mcp.provider.js';
 import { zcodeBackgroundWork } from './zcode-background-work.js';
 import { SESSION_LOST_METHOD } from './zcode-codec.js';
 import { listZCodeEngineTurns, observeZCodeEngineTurn } from './zcode-engine-turns.js';
@@ -80,6 +83,141 @@ import {
 } from './zcode-models.provider.js';
 import { EngineSilenceTimeoutError, ZCodeRunLifecycle, resolveSilenceTimeoutMs } from './zcode-run-lifecycle.js';
 import type { RunHandle, RunSettle } from './zcode-run-lifecycle.js';
+
+// The managed execution bridge's registered server name and session-env var,
+// owned by server/modules/execution/execution-managed-mcp.service.ts. Kept as
+// literals here because importing the execution module from providers would
+// close a module cycle.
+const EXECUTION_MCP_SERVER_NAME = 'cloudcli-execution';
+const EXECUTION_SESSION_ENV = 'CLOUDCLI_EXECUTION_SESSION';
+
+/**
+ * Upper bound (ms) to wait for session-scoped dynamic MCP servers (e.g.
+ * `cloudcli-bot`) to finish connecting via `v4/conversation/contextComposition`
+ * before sending the turn prompt. Prevents slow or unreachable user MCPs from
+ * wedging a turn indefinitely while giving local stdio bridges ample time.
+ */
+const SESSION_MCP_READY_TIMEOUT_MS = 10_000;
+
+/**
+ * A session-dynamic MCP server definition a caller hands to the runtime so an
+ * engine session sees it on top of the servers the user already configured.
+ * Alias over the shared `SessionDynamicMcpServer` contract.
+ */
+export type ZCodeSessionExtraMcpServer = SessionDynamicMcpServer;
+
+/**
+ * Pure builder for the ZCode session `mcpServers` payload.
+ *
+ * ZCode treats `params.mcpServers` on session/create and session/resume as a
+ * full replacement list, so any payload must carry every server the session
+ * should see. This converts the user's configured servers into the engine's
+ * wire format, merges the session-dynamic extra servers on top — a same-name
+ * extra entry replaces the configured one so a managed per-session server
+ * cannot be shadowed or duplicated by user config — and stamps the execution
+ * bridge's session identity onto the bridge entry's env (the id resolves the
+ * bridge call to this session's coordinator identity; workers are rejected
+ * server-side).
+ *
+ * Returns undefined when there is nothing session-specific to send (no
+ * configured bridge entry and no extras): create/resume then omit
+ * `params.mcpServers` entirely so the engine applies its default
+ * configuration. Consumed by ZCodeRuntimeProvider.buildSessionMcpServers and
+ * by zcode-session-mcp.test.ts.
+ */
+export const buildZCodeSessionMcpPayload = (
+  appSessionId: string | null,
+  existing: ProviderMcpServer[],
+  extraServers: ZCodeSessionExtraMcpServer[],
+): AnyRecord[] | undefined => {
+  if (
+    !existing.some((server) => server.name === EXECUTION_MCP_SERVER_NAME)
+    && extraServers.length === 0
+  ) {
+    return undefined;
+  }
+
+  const merged: AnyRecord[] = [];
+  const seen = new Set<string>();
+  for (const server of existing) {
+    if (seen.has(server.name)) continue;
+    seen.add(server.name);
+    const envEntries = Object.entries(server.env ?? {}).map(([name, value]) => ({ name, value }));
+    if (server.transport === 'stdio' && server.command) {
+      merged.push({
+        name: server.name,
+        scope: server.scope === 'project' ? 'workspace' : 'user',
+        command: server.command,
+        ...(server.cwd ? { cwd: server.cwd } : {}),
+        args: server.args ?? [],
+        // The session id resolves the bridge call to this session's
+        // coordinator identity (workers are rejected server-side).
+        ...(server.name === EXECUTION_MCP_SERVER_NAME && appSessionId
+          ? { env: [...envEntries.filter((entry) => entry.name !== EXECUTION_SESSION_ENV), { name: EXECUTION_SESSION_ENV, value: appSessionId }] }
+          : { env: envEntries }),
+      });
+    } else if (server.transport === 'http' && server.url) {
+      merged.push({
+        name: server.name,
+        scope: server.scope === 'project' ? 'workspace' : 'user',
+        type: 'http',
+        url: server.url,
+        headers: Object.entries(server.headers ?? {}).map(([name, value]) => ({ name, value })),
+      });
+    }
+  }
+
+  // Extra servers merge by name AFTER the configured list: a name the user's
+  // config already defines is replaced by the session-dynamic definition, so
+  // the caller's entry always wins over possibly stale user config.
+  //
+  // Server-injected dynamic servers use `scope: 'user'` (never `'workspace'`):
+  // ZCode flags `scope: 'workspace'` entries as untrusted project MCP servers
+  // and refuses to connect without an interactive trust prompt.
+  for (const extra of extraServers) {
+    const entry: AnyRecord = extra.type === 'stdio'
+      ? {
+          name: extra.name,
+          scope: 'user',
+          command: extra.command,
+          args: extra.args,
+          ...(extra.cwd ? { cwd: extra.cwd } : {}),
+          env: Object.entries(extra.env ?? {}).map(([name, value]) => ({ name, value })),
+          isolation: extra.isolation ?? 'session',
+          ...(typeof extra.alwaysLoad === 'boolean' ? { alwaysLoad: extra.alwaysLoad } : {}),
+        }
+      : {
+          name: extra.name,
+          scope: 'user',
+          type: 'http',
+          url: extra.url,
+          headers: Object.entries(extra.headers ?? {}).map(([name, value]) => ({ name, value })),
+          isolation: extra.isolation ?? 'session',
+          ...(typeof extra.alwaysLoad === 'boolean' ? { alwaysLoad: extra.alwaysLoad } : {}),
+        };
+    const overriddenIndex = merged.findIndex((item) => item.name === extra.name);
+    if (overriddenIndex >= 0) {
+      merged[overriddenIndex] = entry;
+    } else {
+      merged.push(entry);
+    }
+  }
+
+  // A same-name extra entry replaces the configured bridge entry wholesale
+  // and would drop the session identity injected above; re-stamp it so the
+  // bridge keeps resolving to this session's coordinator identity.
+  if (appSessionId) {
+    const bridgeEntry = merged.find((item) => item.name === EXECUTION_MCP_SERVER_NAME);
+    if (bridgeEntry && Array.isArray(bridgeEntry.env)) {
+      bridgeEntry.env = [
+        ...bridgeEntry.env.filter((entry) => entry.name !== EXECUTION_SESSION_ENV),
+        { name: EXECUTION_SESSION_ENV, value: appSessionId },
+      ];
+    }
+  }
+
+  return merged;
+};
 
 /**
  * Permission mode mapping from CloudCLI to ZCode (§5 of integration plan).
@@ -377,6 +515,24 @@ async function sendZCodeCommand(
 }
 
 /**
+ * Extracts the finished `toolCallId` from a live engine event carrying a tool
+ * result or error, so the global session-event observer can retract zombie
+ * question/approval cards even during engine-initiated turns with no active run.
+ */
+function readFinishedToolCallId(
+  event: NonNullable<ReturnType<typeof readZCodeSessionEvent>>,
+): string | undefined {
+  const kind = readOptionalString(event.payload.kind);
+  if (event.type === 'tool_call_scheduled' && (kind === 'result' || kind === 'error')) {
+    return readOptionalString(event.payload.toolCallId);
+  }
+  if (event.type === 'model_streaming' && (kind === 'tool_result' || kind === 'tool_error')) {
+    return readOptionalString(event.payload.toolCallId);
+  }
+  return undefined;
+}
+
+/**
  * ZCode Runtime Provider Implementation
  *
  * Manages ZCode session execution using the app-server protocol, handling:
@@ -389,6 +545,8 @@ async function sendZCodeCommand(
 export class ZCodeRuntimeProvider implements IProviderRuntime {
   /** execution 模块依赖引擎终态通知和 v4 stop 确认，RPC 失败只发送 error。 */
   readonly supportsTaskExecution = true;
+  /** Phase 1.0 probe confirmed ZCode supports session-isolated HTTP MCP headers on session/create & resume. */
+  readonly supportsCoordinator = true;
   constructor() {
     // Installed once per process: the bridge is stateless over the lifecycle
     // registries, so a single installation serves every run. (Per-run
@@ -398,7 +556,10 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     // Installed once per process, like the request handler above: the registry
     // is module state, and one observer covers every session's events — not
     // only those a run still listens to.
-    protocolClient.setSessionEventObserver((notification) => observeZCodeEngineTurn(notification));
+    protocolClient.setSessionEventObserver((notification) => {
+      observeZCodeEngineTurn(notification);
+      this.observeSessionPermissions(notification);
+    });
   }
 
   /**
@@ -425,19 +586,39 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     // Runs before the main try block below; without its own error emission a
     // session/create failure would never reach the chat stream and the page
     // would stay silent (the gateway only logs runtime rejections).
+    const suppressNotifications = options.suppressNotifications === true;
     let zcodeSessionId: string;
+    let dynamicMcpInjected = false;
     try {
       const resolved = await this.resolveOrCreateSession(appSessionId, options, context, writer);
       zcodeSessionId = resolved.sessionId;
+      dynamicMcpInjected = resolved.dynamicMcpInjected;
     } catch (error) {
       this.sendRuntimeError(writer, appSessionId, error);
       this.notifyRunOutcome({
         userId: writer.userId,
         sessionId: appSessionId,
         sessionSummary,
+        suppressNotifications,
         outcome: { failed: true, error },
       });
       throw error;
+    }
+
+    // Register the session's persistent event-channel target for interactive
+    // conversations so interactions raised outside an active run (background
+    // agents, engine-initiated report turns after background work settles)
+    // reach subscribed clients and the replay buffer instead of failing with
+    // "No active chat stream for this session".
+    if (appSessionId && context.publishSessionEvent && options.residentBetweenTurns !== false) {
+      const publishSessionEvent = context.publishSessionEvent;
+      runLifecycle.registerSessionTarget(zcodeSessionId, {
+        appSessionId,
+        writer: {
+          userId: writer.userId,
+          send: (data: unknown) => publishSessionEvent(appSessionId, data as NormalizedMessage),
+        },
+      });
     }
 
     // Abort is requested with the app-facing id; fall back to the ZCode id
@@ -463,6 +644,9 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
         await this.subscribeToSessionEvents(zcodeSessionId);
         await this.configureSessionMode(zcodeSessionId, options);
         modelParams = await this.resolveSendModelParams(options, context);
+        if (dynamicMcpInjected && !handle.abortRequested) {
+          await this.waitForSessionMcpReady(zcodeSessionId, modelParams);
+        }
       } catch (error) {
         this.releaseSessionListener(handle, eventListener, writer, context);
         throw error;
@@ -495,6 +679,7 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
             silenceTimeoutMs,
             notifySessionId,
             sessionSummary,
+            suppressNotifications,
           });
           return { sessionId: zcodeSessionId, success: false };
         }
@@ -506,11 +691,12 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
           // stopped with an `aborted` reason instead of a failure, matching
           // the other runtimes. The complete frame is still emitted so the
           // client ends the turn immediately.
-          this.sendCompletionEvent(handle, writer);
+          this.sendCompletionEvent(handle, writer, true);
           this.notifyRunOutcome({
             userId: writer.userId,
             sessionId: notifySessionId,
             sessionSummary,
+            suppressNotifications,
             outcome: { failed: false, stopReason: 'aborted' },
           });
           return { sessionId: zcodeSessionId, success: false };
@@ -523,6 +709,7 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
             userId: writer.userId,
             sessionId: notifySessionId,
             sessionSummary,
+            suppressNotifications,
             outcome: completion.failed
               ? { failed: true, error: completion.failedMessage ?? 'ZCode run failed' }
               : { failed: false, stopReason: 'completed' },
@@ -541,6 +728,7 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
           userId: writer.userId,
           sessionId: notifySessionId,
           sessionSummary,
+          suppressNotifications,
           outcome: { failed: true, error },
         });
 
@@ -568,10 +756,14 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     userId: string | number | null | undefined;
     sessionId: string | null;
     sessionSummary: string | null | undefined;
+    suppressNotifications?: boolean;
     outcome:
       | { failed: false; stopReason: 'completed' | 'aborted' }
       | { failed: true; error: unknown };
   }): void {
+    if (options.suppressNotifications === true) {
+      return;
+    }
     const userId = options.userId != null ? String(options.userId) : null;
     if (options.outcome.failed) {
       notifyRunFailed({
@@ -713,6 +905,24 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
    */
   listEngineTurns(): ActiveEngineTurn[] {
     return listZCodeEngineTurns();
+  }
+
+  /**
+   * Whether the session still has an active run, tracked background work,
+   * pending permission request, or an engine-initiated turn in flight.
+   */
+  hasSessionWork(sessionId: string): boolean {
+    if (runLifecycle.handleOf(sessionId)) {
+      return true;
+    }
+    if (zcodeBackgroundWork.hasSession(sessionId)) {
+      return true;
+    }
+    if (runLifecycle.listPendingPermissions(sessionId).length > 0) {
+      return true;
+    }
+    const engineSessionId = sessionsDb.getSessionById(sessionId)?.provider_session_id ?? sessionId;
+    return listZCodeEngineTurns().some((turn) => turn.engineSessionId === engineSessionId);
   }
 
   /**
@@ -1056,6 +1266,56 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
   }
 
   /**
+   * Keeps pending interaction cards clean even when no run listener is
+   * attached to the session (engine-initiated turns after background work
+   * completes, or engine death/session close): retracts timed-out tool calls,
+   * stopped subagents, and closed/lost sessions before releasing the session's
+   * channel target.
+   */
+  private observeSessionPermissions(notification: AnyRecord): void {
+    if (notification.method === SESSION_LOST_METHOD) {
+      const params = notification.params as Record<string, unknown> | undefined;
+      const sessionId = readOptionalString(params?.sessionId);
+      if (!sessionId) {
+        runLifecycle.retractAllPermissions('ZCode engine connection was lost');
+        runLifecycle.releaseSessionTarget();
+        return;
+      }
+      runLifecycle.retractSessionPermissions(sessionId, 'ZCode engine connection was lost');
+      runLifecycle.releaseSessionTarget(sessionId);
+      return;
+    }
+
+    const event = readZCodeSessionEvent(notification.params ?? notification, null);
+    if (!event?.sessionId) {
+      return;
+    }
+
+    if (event.type === 'session.closed') {
+      runLifecycle.retractSessionPermissions(event.sessionId, 'The session has closed');
+      runLifecycle.releaseSessionTarget(event.sessionId);
+      return;
+    }
+
+    if (!runLifecycle.hasPendingPermissionsForSession(event.sessionId)) {
+      return;
+    }
+
+    if (event.type === 'subagent_stopped') {
+      const agentId = readOptionalString(event.payload.agentId);
+      if (agentId) {
+        runLifecycle.retractSubagentPermissions(event.sessionId, agentId);
+      }
+      return;
+    }
+
+    const finishedToolCallId = readFinishedToolCallId(event);
+    if (finishedToolCallId) {
+      runLifecycle.retractPermissionByToolId(event.sessionId, finishedToolCallId);
+    }
+  }
+
+  /**
    * Optional permission gateway (first version uses mode mapping only).
    *
    * Per §3.2.3: first version uses mode mapping instead of per-tool approval.
@@ -1090,7 +1350,7 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     options: AnyRecord,
     context: ProviderRuntimeContext,
     writer: ProviderRuntimeWriter,
-  ): Promise<{ sessionId: string; resumed: boolean }> {
+  ): Promise<{ sessionId: string; resumed: boolean; dynamicMcpInjected: boolean }> {
     const existingSessionId = appSessionId
       ? context.resolveProviderSessionId(appSessionId)
       : null;
@@ -1099,12 +1359,23 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
       throw new Error('原会话缺少引擎映射，拒绝创建替代会话');
     }
 
+    const mcpWorkspacePath = readOptionalString(options.projectPath)
+      ?? readOptionalString(options.workspacePath)
+      ?? readOptionalString(options.cwd);
+    const extraMcpServers = Array.isArray(options.sessionMcpServers)
+      ? (options.sessionMcpServers as ZCodeSessionExtraMcpServer[])
+      : [];
+    const mcpServers = mcpWorkspacePath
+      ? await this.buildSessionMcpServers(appSessionId, mcpWorkspacePath, extraMcpServers)
+      : undefined;
+    const dynamicMcpInjected = extraMcpServers.length > 0 && Boolean(mcpServers);
+
     if (existingSessionId) {
-      const resumed = await this.tryResumeSession(existingSessionId);
+      const resumed = await this.tryResumeSession(existingSessionId, mcpServers);
       if (resumed) {
         console.debug(`[ZCodeRuntime] Resumed existing session: ${existingSessionId}`);
         await this.repairSessionModelSelection(existingSessionId, resumed, options, context);
-        return { sessionId: existingSessionId, resumed: true };
+        return { sessionId: existingSessionId, resumed: true, dynamicMcpInjected };
       }
       if (options.strictResume === true) {
         throw new Error('原会话已丢失，拒绝创建替代会话');
@@ -1167,6 +1438,7 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
             ? { model: createModelSelection.modelSelection }
             : {}),
           ...(createThoughtLevel ? { thoughtLevel: createThoughtLevel } : {}),
+          ...(mcpServers ? { mcpServers } : {}),
         }
       );
 
@@ -1196,11 +1468,41 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
       writer.send(sessionCreatedEvent);
 
       console.info(`[ZCodeRuntime] Created new session: ${newSessionId}`);
-      return { sessionId: newSessionId, resumed: false };
+      return { sessionId: newSessionId, resumed: false, dynamicMcpInjected };
     } catch (error) {
       console.error('[ZCodeRuntime] Failed to create session:', error);
       throw new Error(`Failed to create ZCode session: ${error instanceof Error ? error.message : 'Unknown error'}`);
     }
+  }
+
+  /**
+   * Builds the `params.mcpServers` payload for session/create and
+   * session/resume, or undefined when there is nothing session-specific to
+   * send.
+   *
+   * The engine is a singleton shared by every ZCode session, so the managed
+   * execution bridge cannot read its caller's session id from the engine
+   * environment, and ZCode treats `params.mcpServers` as a full replacement
+   * list: a payload must carry every server the session should see. When the
+   * configured list cannot be read, degrade to undefined — the session then
+   * keeps the engine's default configuration instead of a replacement list
+   * that silently drops the user's servers.
+   */
+  private async buildSessionMcpServers(
+    appSessionId: string | null,
+    workspacePath: string,
+    extraServers: ZCodeSessionExtraMcpServer[] = [],
+  ): Promise<AnyRecord[] | undefined> {
+    let existing: ProviderMcpServer[];
+    try {
+      const mcpProvider = new ZCodeMcpProvider();
+      const existingByScope = await mcpProvider.listServers({ workspacePath });
+      existing = Object.values(existingByScope).flat();
+    } catch (error) {
+      console.warn('[ZCodeRuntime] Failed to read existing MCP servers before session identity injection:', error);
+      return undefined;
+    }
+    return buildZCodeSessionMcpPayload(appSessionId, existing, extraServers);
   }
 
   /**
@@ -1215,17 +1517,19 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
    * transport errors) must propagate so the run surfaces the real cause
    * instead of silently forking a fresh session on every send.
    */
-  private async tryResumeSession(sessionId: string): Promise<AnyRecord | null> {
+  private async tryResumeSession(sessionId: string, mcpServers?: AnyRecord[]): Promise<AnyRecord | null> {
     try {
-      // Engine 0.16.9 validates resume against a strict schema that accepts
-      // `sessionId` alone; any extra key is rejected with -32602.
-      const result = await protocolClient.sendRequest<AnyRecord>('session/resume', {
+      // The engine validates resume against a strict schema: the only key sent
+      // beside `sessionId` is `mcpServers`, and only when the session needs a
+      // replacement list. Everything else (the model) is repaired afterwards.
+      const response = await protocolClient.sendRequest<AnyRecord>('session/resume', {
         sessionId,
+        ...(mcpServers ? { mcpServers } : {}),
       });
       // A resumed session carries the same settings payload as create; capture
       // the catalog for the reasoning level required by a model repair.
-      ingestZCodeModelCatalog(result);
-      return result ?? {};
+      ingestZCodeModelCatalog(response);
+      return response ?? {};
     } catch (error) {
       const code = (error as AnyRecord | undefined)?.code;
       const message = error instanceof Error ? error.message : String(error);
@@ -1354,7 +1658,46 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
       console.debug(`[ZCodeRuntime] Set mode for session ${sessionId}: ${permissionMode} → ${zcodeMode}`);
     } catch (error) {
       console.warn(`[ZCodeRuntime] Failed to set mode ${zcodeMode} for session ${sessionId}:`, error);
-      // Continue with default mode
+      if (options.residentBetweenTurns === false || options.strictResume === true) throw error;
+    }
+  }
+
+  /**
+   * Waits for ZCode's background session MCP startup to finish before sending
+   * the turn prompt when this run injected session-dynamic MCP servers (such as
+   * `cloudcli-bot`).
+   *
+   * ZCode app-server runs with `mcpStartupPolicy: 'background'`, so a freshly
+   * created (or cold-resumed) session launches `isolation: 'session'` stdio
+   * bridges asynchronously and the first `session/send` can race ahead before
+   * `mcp__cloudcli-bot__*` tools are registered.
+   *
+   * Calling the read-only `v4/conversation/contextComposition` query drives
+   * `previewContextComposition` -> `runtime.initializeMcp()` (blocking mode,
+   * awaiting `mcpSession.startup`) on a cold session without mutating history,
+   * and returns immediately from the recorded composition cache on later turns.
+   * Best-effort: older engines (-32601) or timeouts log a warning and continue
+   * so a degraded MCP server never blocks the turn indefinitely.
+   */
+  private async waitForSessionMcpReady(
+    sessionId: string,
+    modelParams: ReturnType<typeof buildZCodeSendModelParams>,
+  ): Promise<void> {
+    const modelSelection = modelParams?.modelSelection;
+    try {
+      await protocolClient.sendRequest(
+        'v4/conversation/contextComposition',
+        {
+          sessionId,
+          ...(modelSelection ? { modelSelection } : {}),
+        },
+        SESSION_MCP_READY_TIMEOUT_MS,
+      );
+    } catch (error) {
+      console.warn(
+        `[ZCodeRuntime] Waiting for session MCP readiness via v4/conversation/contextComposition failed for ${sessionId}; continuing turn:`,
+        error,
+      );
     }
   }
 
@@ -1792,10 +2135,11 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     silenceTimeoutMs: number;
     notifySessionId: string | null;
     sessionSummary: string | undefined;
+    suppressNotifications?: boolean;
   }): void {
     const {
       handle, eventListener, writer, context,
-      silenceTimeoutMs, notifySessionId, sessionSummary,
+      silenceTimeoutMs, notifySessionId, sessionSummary, suppressNotifications,
     } = options;
 
     void (async () => {
@@ -1819,6 +2163,7 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
             userId: writer.userId,
             sessionId: notifySessionId,
             sessionSummary,
+            suppressNotifications,
             outcome: { failed: true, error },
           });
           return;
@@ -1827,11 +2172,12 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
         if (settle.kind === 'aborted') {
           // User-requested abort while detached: same contract as the
           // attached abort path — complete frame + aborted notification.
-          this.sendCompletionEvent(handle, writer);
+          this.sendCompletionEvent(handle, writer, true);
           this.notifyRunOutcome({
             userId: writer.userId,
             sessionId: notifySessionId,
             sessionSummary,
+            suppressNotifications,
             outcome: { failed: false, stopReason: 'aborted' },
           });
           return;
@@ -1843,6 +2189,7 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
           userId: writer.userId,
           sessionId: notifySessionId,
           sessionSummary,
+          suppressNotifications,
           outcome: completion.failed
             ? { failed: true, error: completion.failedMessage ?? 'ZCode run failed' }
             : { failed: false, stopReason: 'completed' },
@@ -1867,6 +2214,7 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
   private sendCompletionEvent(
     handle: RunHandle,
     writer: ProviderRuntimeWriter,
+    aborted = false,
   ): void {
     const completion = runLifecycle.completionOf(handle);
 
@@ -1874,6 +2222,7 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
       provider: 'zcode',
       sessionId: handle.sessionId,
       exitCode: completion.failed ? 1 : 0,
+      aborted,
     });
     if (typeof completion.tokenUsage === 'number') {
       completeMessage.tokens = completion.tokenUsage;

@@ -1,7 +1,7 @@
 import { useContext, useCallback, useState } from 'react';
 import type { ReactNode } from 'react';
 
-import { DownloadContext } from '@/shared/context/DownloadContext';
+import { DownloadContext } from '@/modules/downloads';
 import { LargeFileOpenDialog } from '@/modules/file-tree';
 import { api, readExternalFileContent } from '@/shared/api';
 import { LARGE_FILE_OPEN_BYTES } from '@/shared/constants';
@@ -10,7 +10,7 @@ import { isWorkspaceExternalPath, saveOrShareBlob } from '@/shared/utils';
 
 // `diffInfo` is intentionally `any`, matching the editor handlers this wraps
 // and the resolver chain that feeds them.
-type OpenGuardHandler = (filePath: string, diffInfo?: any, line?: number | null) => boolean;
+type OpenGuardHandler = (filePath: string, diffInfo?: any, line?: number | null) => boolean | Promise<boolean>;
 
 type OpenGuardDecision = 'open' | 'download' | 'cancel';
 

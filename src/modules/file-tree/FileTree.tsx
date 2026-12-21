@@ -194,7 +194,7 @@ export default function FileTree({ selectedProject, onFileOpen, revealDirectory 
         setSelectedImage({
           name: item.name,
           path: item.path,
-          projectPath: selectedProject.path,
+          projectPath: selectedProject.path || selectedProject.fullPath,
           // Image URL uses the DB projectId so ImageViewer can hit the
           // /api/file-tree/projects/:projectId/files/content endpoint directly.
           projectId: selectedProject.projectId,
@@ -299,6 +299,7 @@ export default function FileTree({ selectedProject, onFileOpen, revealDirectory 
         operationLoading={operationLoading}
         isUploading={upload.uploadProgress?.status === 'uploading'}
         uploadProgress={upload.uploadProgress?.progress ?? null}
+        maxUploadSizeLabel={upload.maxUploadSizeLabel}
       />
 
       <FileTreeUploadProgress upload={upload.uploadProgress} />

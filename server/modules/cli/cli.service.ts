@@ -8,7 +8,7 @@ import type {
   CliPackageMetadata,
   SandboxCommandService,
 } from '@/shared/types.js';
-import { terminalTextStyles } from '@/shared/utils.js';
+import { readUploadMaxFileSizeMegabytes, terminalTextStyles } from '@/shared/utils.js';
 
 type CliServiceDependencies = {
   applicationRoot: string;
@@ -24,6 +24,8 @@ type CliServiceDependencies = {
   startServer(): Promise<void>;
   startBrowserUseMcp(): Promise<void>;
   startScheduledJobsMcp(): Promise<void>;
+  startExecutionMcp(): Promise<void>;
+  startBotsMcp(): Promise<void>;
 };
 
 type ParsedCliArguments = {
@@ -78,6 +80,15 @@ function isNewerVersion(candidateVersion: string, currentVersion: string): boole
   return false;
 }
 
+// Prints the cap the server will actually enforce, so a typo such as "1GB" shows up here.
+function formatUploadSizeLimitStatus(environment: CliEnvironment): string {
+  const { megabytes, configuredValue, warning } = readUploadMaxFileSizeMegabytes(environment);
+  if (warning) {
+    return `${configuredValue} (invalid, using ${megabytes})`;
+  }
+  return configuredValue === null ? `${megabytes} (default)` : String(megabytes);
+}
+
 function showStatus(dependencies: CliServiceDependencies): void {
   const { environment, fileSystem, output } = dependencies;
   const databasePath = environment.DATABASE_PATH || dependencies.defaultDatabasePath;
@@ -107,6 +118,7 @@ function showStatus(dependencies: CliServiceDependencies): void {
   output.log(`       DATABASE_PATH: ${terminalTextStyles.dim(environment.DATABASE_PATH || '(using default location)')}`);
   output.log(`       CLAUDE_CLI_PATH: ${terminalTextStyles.dim(environment.CLAUDE_CLI_PATH || 'claude (default)')}`);
   output.log(`       CONTEXT_WINDOW: ${terminalTextStyles.dim(environment.CONTEXT_WINDOW || '(unset: engine-reported, else 200000)')}`);
+  output.log(`       UPLOAD_MAX_FILE_SIZE_MB: ${terminalTextStyles.dim(formatUploadSizeLimitStatus(environment))}`);
   output.log(`\n${terminalTextStyles.info('[INFO]')} Claude Projects Folder:`);
   output.log(`       ${terminalTextStyles.dim(claudeProjectsPath)}`);
   output.log(`       Status: ${fileSystem.pathExists(claudeProjectsPath)
@@ -140,6 +152,8 @@ Commands:
   sandbox          Manage Docker sandbox environments
   browser-use-mcp  Run Browser MCP stdio server
   scheduled-jobs-mcp  Run Scheduled Tasks MCP stdio server
+  execution-mcp  Run Execution (orchestration) MCP stdio server
+  bots-mcp       Run per-session Bot memory MCP stdio server
   status           Show configuration and data locations
   update           Update to the latest version
   help             Show this help information
@@ -164,6 +178,8 @@ Environment Variables:
   CLAUDE_CLI_PATH     Set custom Claude CLI path
   CONTEXT_WINDOW      Fallback context window for sessions this app has
                       never run; the engine's own value wins when known
+  UPLOAD_MAX_FILE_SIZE_MB
+                      Largest file the Files panel uploads, in MB (default: 200)
 
 Documentation:
   ${dependencies.packageMetadata.homepage || 'https://github.com/siteboon/claudecodeui'}
@@ -243,6 +259,12 @@ export function createCliService(dependencies: CliServiceDependencies): CliAppli
           return 0;
         case 'scheduled-jobs-mcp':
           await dependencies.startScheduledJobsMcp();
+          return 0;
+        case 'execution-mcp':
+          await dependencies.startExecutionMcp();
+          return 0;
+        case 'bots-mcp':
+          await dependencies.startBotsMcp();
           return 0;
         case 'status':
         case 'info':

@@ -1,6 +1,6 @@
 # Provider 架构与接入指南
 
-> 基准：2.25.0 / 2026-11-23
+> 基准：2.35.0 / 2026-12-20
 > **核心文档**：改动 `server/modules/providers/**` 或 `server/shared/{types,interfaces}.ts` 时**必须同步更新本文**。
 > 普通 bug 修复不动架构的不需要更新（提交时走 `--no-verify`，见 `AGENTS.md`）。
 > 引用一律给"文件路径 + 符号名"，不用行号。
@@ -188,8 +188,8 @@ ZCode 的 `SendMessage` 能把已结束的 agent 复活到后台。引擎把这�
 - **Codex**：子 agent 跑在同一个 app-server 连接的另一条线程上。审批是连接级的服务端请求（`onRequest`），不看线程 id，所以子 agent 的批准能到页面。子线程的 `item/completed` 通知此前被丢弃，现在按线程 id 在登记簿里找到那张卡，用与历史相同的行渲染器（跳过 agent 自己的提示词和生命周期条目）发出，带 `parentToolUseId`；不是本次运行派出的线程忽略。
 
   agent 是否在跑，以它自己线程的回合为准，不以父线程的活动记录为准。引擎只在父线程等待 agent 时写 `subAgentActivity completed`；父回合先失败（例如撞上额度上限）就没人写，agent 会一直显示在跑。实测本机全部子 agent 记录：同一 agent 一轮结束后又被父线程叫醒跑下一轮很常见，额度失败后再被叫醒也出现过，所以一轮结束只表示 agent 空闲，不表示它没了。运行时因此在子线程 `turn/completed` 时注销登记、按回合状态结算卡片，并记住这张卡；同一线程再出 `turn/started` 时按原卡片重新登记。父线程的 `started` 活动常常晚于 agent 自己这一轮的结束：驻留会话要等确认父线程事件属于哪一轮才处理它们，子线程事件则立即处理。所以运行时记住每个 agent 末轮的结局，下一轮开始时清掉；`started` 活动登记时若末轮已有结局，立即结算。父线程在 agent 新一轮开始前就记下叫醒时，卡片先结算一次，到 agent 那一轮开始再转回 `running`。停止或关进程结算掉的 agent 同样记住卡片，新进程叫醒它时回到原卡片。审批请求的 `threadId` 是子线程时，卡片的 `context.subagent` 取自同一条登记项。`collab_spawn` 的 `completed` 只表示派发调用完成；回执以异步结果表示，接收者线程继续登记，直到自己的回合结束。
-- **ZCode**：引擎的 `createSubagentInteractionBroker` 会把子 agent 的权限请求改写到父会话 id，并带上 `origin`（`kind: "subagent"`、`agentId`、`agentType`、`description`、`parentToolCallId`、`childSessionId`），所以只要父会话有一轮在跑，请求就按父会话找到对应运行；卡片的 `context.subagent` 取自 `origin.parentToolCallId`、`origin.agentId` 和 `origin.description`。父会话这一轮结束后后台 agent 仍可能请求批准，此时没有运行可找，请求曾被当场拒绝。现在 `ZCodeRunLifecycle.adoptIdleTarget` 让窄监听器把自己的 writer 登记为该会话的临时目标，批准和提问卡片发给它，回复和撤回卡片走同一条路。agent 停止时，它名下尚未回答的卡片会被撤回（先于临时目标的释放；按 `agentId` 匹配，因为复活的 agent 的请求挂在 SendMessage 调用上，而它的 stop 已改写到 `Agent` 调用），引擎那边挂着的请求按拒绝应答；引擎死亡时撤回该会话所有子 agent 的卡片。主线程的提问卡同理：引擎的 `AskUserQuestion` 自带超时，超时后引擎自行结算调用（时间线显示 Skipped）且不再重发询问、也不通知服务端，运行时收到同一 `toolCallId` 的 `tool_result` 即撤掉还挂着的卡并广播 `permission_cancelled`；TTL 到期的清理也走同一条广播。直播过程不需要订阅子会话：真实引擎把 agent 的工具调用镜像在父会话的流里（`tool.updated`，载荷带 `source: "subagent"`、`parentToolCallId`、`agentId`、`childSessionId`、`childToolCallId`），归一化器给这些 `tool_use` 行加上 `parentToolUseId`；agent 的文字不在父会话流里，刷新后由历史（子会话）补上。
-- **Antigravity**：默认以常驻 `agy acp` 会话运行（`docs/design/agyACP运行时.md`；`CLOUDCLI_ANTIGRAVITY_ACP=0` 回退 print 模式），与终端共用用户自有数据目录 `~/.gemini/antigravity-cli`（终端可续聊 ACP 会话）；spawn 前钉 settings 的 `toolPermission: request-review`（`always-proceed` 会吞掉全部权限请求，其余取值含缺省不干预），`session/request_permission` 与挂起的 `ask_question`（引擎以 pending 工具卡+回合结束挂起，下一条 prompt 即答案）都桥上 pending 卡通道，经 `permissions.resolve` 应答；会话跨进程恢复前确认数据根里有原生会话文件，再走 `session/load`。恢复失败时本轮结束并保留原会话映射。旧 print 会话用 print 续聊。启动权限改变后，先等原进程退出再恢复会话。后台命令仍在运行时保留进程并拒绝这次切换。控制请求和卡片各自超时，回合取消走 `session/cancel`，启动中或取消无响应时结束引擎进程。agy 在无 run 持有时仍会推帧（后台 `IsDaemon` 命令的完成通知），会话级路由把帧翻译后经 `publishSessionEvent` 发到会话频道。print 路径的子 agent 行为如下；ACP 路径的 `invoke_subagent` 帧不带 conversationId（调用在开始后几毫秒就以 completed 结束、无 content），卡片、登记簿与 transcript tail 从父 transcript 的 spawn 回执绑定（与历史同源，`docs/design/agyACP子代理直播绑定.md`）：回执写在普通步骤行里、每行一个 agent，按转录顺序依次分给本轮按宣告顺序排列的调用；调用在绑定前一直保留，引擎最后一次报告它之后 3 个轮询周期内仍无回执就不再计入未完成；发出本轮 prompt 前已有的回执全部记为已绑定，只有本轮的派发会被绑上；`session/load` 重放出来的、到达即已完成的派发帧不登记。引擎返回 `end_turn` 之后，在册子 agent 的 transcript 静默 60 秒（`CLOUDCLI_ANTIGRAVITY_AGENT_QUIET_TIMEOUT` 可覆盖）且末行不是等待结果的工具调用或 `RUNNING` 行时，按 transcript 结算：被引擎放弃的子 agent 不会把回合无限期挂住，长命令也不会被当成放弃；停在步骤里不再写的子 agent 则和卡住的工具调用一样等到用户停止（排空期间看门狗持续续期）。运行时的 `listBackgroundWork()` 就是登记簿，`running-sessions` 轮询把任务挂到在途回合上，状态条据此列出正在运行的 agent。子 agent 的过程不在 `agy` 的流里，只写在它自己的 transcript（brain 目录，按 conversationId）；agent 登记期间，`antigravity-agent-tail.ts` 用 `fs.watch` 加定时轮询重读该 transcript（与历史同一个读取器，行和 id 一致），把新增或变化的步骤（工具调用、文字、思考）带上 `parentToolUseId` 发出。轮次结果到达、进程退出或出错时，先等每个 agent 最后一次读取发完，再发结算帧和 `complete`，所以最后的步骤不会落在结算之后；`conversationId` 不合法的 agent 只警告一次、不再轮询。实时流里 `invoke_subagent` 的原始 `tool_use` / `tool_result` 不再发出（agent 卡片已代表这次调用），与历史一致。ACP 翻译器同时将 `usage_update` 纳入文本段落闭合边界（在 `status(token_budget)` 之前发出 `stream_end`），避免无工具步骤的相邻回复段拼成一条。
+- **ZCode**：引擎的 `createSubagentInteractionBroker` 会把子 agent 的权限请求改写到父会话 id，并带上 `origin`（`kind: "subagent"`、`agentId`、`agentType`、`description`、`parentToolCallId`、`childSessionId`），所以只要父会话有一轮在跑，请求就按父会话找到对应运行；卡片的 `context.subagent` 取自 `origin.parentToolCallId`、`origin.agentId` 和 `origin.description`。父会话这一轮结束后，后台 agent 仍可能请求批准，且后台任务完成后引擎自发启动的汇报回合里主线程也可能发起 `AskUserQuestion` / `ExitPlanMode` / 工具审批，此时已无活跃运行（且最后一个子 agent 结束后窄监听器也会撤下）。为此 `ZCodeRuntimeProvider.run()` 在非一次性会话（`residentBetweenTurns !== false`）且具备 `context.publishSessionEvent` 时，将应用会话的会话事件通道包装为持久化目标登记进 `ZCodeRunLifecycle.registerSessionTarget`（LRU 有界 500 条）；目标查找顺序为「活跃运行 → 会话通道目标 → 窄监听器 `adoptIdleTarget` 回落」，使回合外与引擎自发回合里的批准/提问卡片和撤回帧都直达当前订阅该会话的所有连接并进入重放缓冲。全局会话事件观察者（`setSessionEventObserver`）同步承担回合外卡片撤回：引擎 `AskUserQuestion` 自带超时或工具调用自行结算时，观察者见到匹配 `toolCallId` 的工具结果/错误即撤掉挂起卡并广播 `permission_cancelled`；`subagent_stopped` 按 `agentId` 撤回该 agent 的卡片（复活 agent 的请求挂在 SendMessage 调用上，stop 已改写到 `Agent` 调用）；`session.closed` 或引擎死亡（`SESSION_LOST_METHOD`）先撤回并拒绝对应会话（或全部会话）的挂起卡片，再释放会话通道目标；TTL 到期清理走同一条广播。直播过程不需要订阅子会话：真实引擎把 agent 的工具调用镜像在父会话的流里（`tool.updated`，载荷带 `source: "subagent"`、`parentToolCallId`、`agentId`、`childSessionId`、`childToolCallId`），归一化器给这些 `tool_use` 行加上 `parentToolUseId`；agent 的文字不在父会话流里，刷新后由历史（子会话）补上。
+- **Antigravity**：默认以常驻 `agy acp` 会话运行（`docs/design/agyACP运行时.md`；`CLOUDCLI_ANTIGRAVITY_ACP=0` 回退 print 模式），与终端共用用户自有数据目录 `~/.gemini/antigravity-cli`（终端可续聊 ACP 会话）；spawn 前钉 settings 的 `toolPermission: request-review`（`always-proceed` 会吞掉全部权限请求，其余取值含缺省不干预），`session/request_permission` 与挂起的 `ask_question`（引擎以 pending 工具卡+回合结束挂起，下一条 prompt 即答案；agy 1.6.0 起多问可合并为一条已是 pending 态的 `tool_call` 帧，翻译器对非终态 `ask_question` 调用直接从该帧立起 pending 卡，不再等后续 `tool_call_update`）都桥上 pending 卡通道，经 `permissions.resolve` 应答；会话跨进程恢复前确认数据根里有原生会话文件，再走 `session/load`。恢复失败时本轮结束并保留原会话映射。`session/load` 会把整段历史当直播 `session/update` 帧重放，所以续接回合带**游标回放守卫**：文本先缓冲到转录尾部已知，再由 `classifyBufferedReplay` / `consumeReplayChunk`（`antigravity-runtime.provider.ts`）沿尾部游标消费——重放止于尾部末尾，游标之后的文本才是模型的新输出；全局子串匹配会误吞恰好出现在历史里的首块真输出，占位行对不上落盘行，回复就画两遍（见 [agy回放守卫游标判定](../archive/agy回放守卫游标判定_2026-12-20.md)）。旧 print 会话用 print 续聊。启动权限改变后，先等原进程退出再恢复会话。后台命令仍在运行时保留进程并拒绝这次切换。控制请求和卡片各自超时，回合取消走 `session/cancel`，启动中或取消无响应时结束引擎进程。agy 在无 run 持有时仍会推帧（后台 `IsDaemon` 命令的完成通知），会话级路由把帧翻译后经 `publishSessionEvent` 发到会话频道。print 路径的子 agent 行为如下；ACP 路径的 `invoke_subagent` 帧不带 conversationId（调用在开始后几毫秒就以 completed 结束、无 content），卡片、登记簿与 transcript tail 从父 transcript 的 spawn 回执绑定（与历史同源，`docs/archive/agyACP子代理直播绑定_2026-12-20.md`）：回执写在普通步骤行里、每行一个 agent，按转录顺序依次分给本轮按宣告顺序排列的调用；调用在绑定前一直保留，引擎最后一次报告它之后 3 个轮询周期内仍无回执就不再计入未完成；发出本轮 prompt 前已有的回执全部记为已绑定，只有本轮的派发会被绑上；`session/load` 重放出来的、到达即已完成的派发帧不登记。引擎返回 `end_turn` 之后，在册子 agent 的 transcript 静默 60 秒（`CLOUDCLI_ANTIGRAVITY_AGENT_QUIET_TIMEOUT` 可覆盖）且末行不是等待结果的工具调用或 `RUNNING` 行时，按 transcript 结算：被引擎放弃的子 agent 不会把回合无限期挂住，长命令也不会被当成放弃；停在步骤里不再写的子 agent 则和卡住的工具调用一样等到用户停止（排空期间看门狗持续续期）。运行时的 `listBackgroundWork()` 就是登记簿，`running-sessions` 轮询把任务挂到在途回合上，状态条据此列出正在运行的 agent。子 agent 的过程不在 `agy` 的流里，只写在它自己的 transcript（brain 目录，按 conversationId）；agent 登记期间，`antigravity-agent-tail.ts` 用 `fs.watch` 加定时轮询重读该 transcript（与历史同一个读取器，行和 id 一致），把新增或变化的步骤（工具调用、文字、思考）带上 `parentToolUseId` 发出。轮次结果到达、进程退出或出错时，先等每个 agent 最后一次读取发完，再发结算帧和 `complete`，所以最后的步骤不会落在结算之后；`conversationId` 不合法的 agent 只警告一次、不再轮询。实时流里 `invoke_subagent` 的原始 `tool_use` / `tool_result` 不再发出（agent 卡片已代表这次调用），与历史一致。ACP 翻译器同时将 `usage_update` 纳入文本段落闭合边界（在 `status(token_budget)` 之前发出 `stream_end`），避免无工具步骤的相邻回复段拼成一条。
 
 **过程折进卡片（前端）**：前端把 `parentToolUseId` 指向某张 `Agent` 卡的行，不再当作主线程的行，而是折成这张卡的时间线（`normalizedToChatMessages`）。历史行自带 `subagentTools` 时以它为准，否则用直播送来的行。这样历史和直播是同一种形状，Claude 也走这条路（此前直播的子 agent 行会混在主线程里，刷新后才收进卡片）。嵌套的 agent 和它名下的行都折进最外层那张卡；父卡尚未到达的行先不进主线程。五家引擎里，Claude、OpenCode、Codex、ZCode、Antigravity 都按这个机制送直播行，各家的来源见上面各条。
 
@@ -299,7 +299,7 @@ Claude 的模型目录由 `claude-models.provider.ts` 向对话所用的同一�
 - zcode 发送链路：每 turn 的模型选择随 `sendText` 下发（`modelSelection` + `modelExecution`，均 optional——本地 `cli/config.json` 与 App native provider 配置都组不成完整选择时降级省略，由引擎默认模型执行，不阻断发送）；引擎所需的 personal provider registry 由服务端从 `cli/config.json` 物化为 `~/.zcode/cli/cloudcli-provider-config.json` 并随 spawn env 注入，环境继承的 `ZCODE_*_PROVIDER_CONFIG_FILE`（ZCode App 会话残留）一律剥离，注入以 cloudcli 的解析为权威。引擎进程**不再注入 `ZCODE_APP_VERSION`**（曾经从 App 安装包 `Info.plist` 读取注入，伪装桌面版号不可维护，已拆除）：引擎以自身版本号生成模型请求的 `User-Agent` 和 `X-ZCode-App-Version`。体验套餐（start plan）整条模型链路已从 cloudcli 拆除——其网关要求桌面版号，伪装不可维护。旧会话的体验引用走现有降级路径：多数路径下同名模型解析回个人套餐凭证，残留 scoped ref 直接进解析的边缘路径则不带模型选择、由引擎默认模型执行——均不阻断发送。付费套餐网关校验宽松，不受影响。
 - zcode 模型目录三来源：账号套餐条目由 builtin 配置的套餐目录直接生成（见下条），自定义 provider 取 `cli/config.json` 的 `provider.*` 表，再合并 ZCode App 设置页配置的 personal provider（`v2/provider_config.json`：模型顺序取 `modelOrder`∪`personalModelIds`∪手动条目；每模型启用 = 用户 `providerModelRules` 覆盖 → 引擎 builtin 配置 `templateModelRules` 的模板默认值（`readZCodeTemplateModelDefaults`，按文件 mtime+size 缓存），模板默认值不可得时宽松启用——菜单与 App 模型页一致，只列启用的子集；禁用 provider 与 `builtin:`/`account:`/`bigmodel-coding-plan` 保留行不列）。native 选项以 `providerName` 分组；推理档位与上下文窗口也来自 builtin 配置的 `modelRules` 行（`modelMatch` 按引擎同款 `^(?:正则)$` 锚定 + 忽略大小写匹配 modelId、后匹配覆盖前匹配，`.*` 兜底排最前）的 `optionSpecs.reasoningLevel.values` 与 `properties.contextWindow`：档位型进菜单（默认取最高档，实测 qwen3.8 为 low/medium/xhigh、App 的"极高"即 xhigh），纯 disabled/enabled 开关不进菜单；上下文窗口作 `readZCodeModelContextLimit` 的兜底（cli/config.json 记录仍优先）；引擎对登记了 reasoningSpec 的模型强制要求 `options.reasoningLevel`（缺了报 `Reasoning level is required for <provider>/<model>`），所以发送缺省补档——用户选过则照选。裸模型 key 重名时先登记的行拥有该 key（自定义 provider 与套餐行的先后按 cli/config.json 行序），`resolveZCodeModelRef` 按同一顺序路由。native provider 发送只带 `modelSelection` + execution 范围标记，api-key 凭据留在交给引擎的 personal 配置文件里自取、不进发送参数；无 api-key 凭据的 native 条目降级为引擎默认。目录在 server 进程内只读一次且无失效入口，配置变更须重启服务端生效。
 - zcode 账号套餐：builtin 配置单点解析优先取 ZCode 客户端远端同步的运行时缓存（`v2/runtime/provider/<平台>/<版本>/endpoint-*/zcode-builtin.json` 中 revision 最高的那份，Bad JSON 或低 revision 让位静态文件），引擎 spawn 的 `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`、模板默认、推理档位、账号同步 revision 与套餐目录都取自这一份。个人套餐条目直接以该配置里 `account:bigmodel-individual-coding-plan` 的 `builtinModelIds` 为成员生成（读不到时回退固定 `GLM-5.3`、`GLM-5.3-Flash`），`cli/config.json` 不再决定套餐成员、只按同 id 增强描述/上下文/档位；选项用裸模型 id、无分组头，与 claude/antigravity 的扁平菜单一致，默认模型仍锚定 `GLM-5.3-Flash`（ZCode App 个人套餐的默认项）不随目录顺序漂移。有当前账号匹配的个人项目登录材料或唯一且可解密的旧版个人套餐 API Key 时，裸 id 与旧会话保存的 `bigmodel-coding-plan`、`builtin:bigmodel-coding-plan` 引用在发送时都解析到 ZCode 原生 `account:bigmodel-individual-coding-plan` 并使用个人套餐凭证；同名自定义 provider 保持自身路由；没有账号登录材料时保留本地 provider 路径。新版登录材料存在但不完整或账号不匹配时拒绝发送，不回退本地旧 Key。`buildZCodeSendModelParams` 和 `interaction/requestProviderRuntimeHeaders` 为个人套餐使用对应凭证：旧版个人套餐用唯一 API Key（有旧 BigModel OAuth 时须匹配当前账号 ID；只有旧 OAuth 字段不能判定为新版，结合新版存储标记和 App 版本识别）；ZCode 3.18.2 的个人套餐由 runtime headers 桥接从当前 OAuth 账号匹配已保存的非团队 `project-key-location:v1` 项目，以业务登录凭证向固定 `https://bigmodel.cn` 的项目 `access_tokens` 接口换取短期模型令牌（`zcode-account-auth.ts`），不能将 OAuth 业务凭证直接当作模型 Key。发送参数只携带套餐选择，令牌在引擎请求时提供；只在内存按登录、项目和有效期缓存，提前刷新，并响应引擎拒绝的令牌指纹。换取前后核对账号，账号不符、项目缺失/不唯一、令牌禁用或接口拒绝均失败，不修改凭证文件、不自动创建项目或降级套餐；账号套餐缺少凭证时发送失败，不降级到引擎默认模型。回复底部的模型标签剥离 `account:`/`builtin:` 范围前缀。体验套餐（`account:bigmodel-start-plan`）的模型选择、发送凭证、（体验）标签、回读拼接与 entitlement 同步均已拆除，凭证里的 `zcodejwttoken` 仅供额度页的 MCP 用量组读取。引擎启动时账号类 provider 默认未授权；`ZCodeProtocolClient` 根据凭证同步可用套餐的 entitlement。同步 payload 不附带模型清单（个人套餐目录与引擎静态 builtin 表一致，access-only 即可），引擎注册表按静态 builtin 表取账号 provider 的模型清单。进程重启后重新同步。恢复会话时，本次选择与引擎保存的选择不一致就同步会话模型，供子代理继承。多份个人套餐 Key 无法确定账号时，不自动选择其中一份。
-- 运行期统一分发：`services/provider-runtime.service.ts`（`providerRuntimeService`：`run` / `abort` / `injectInput` / `getRunner` / `resolveToolApproval` / `resolveToolApprovalWithReceipt` / `getPendingApprovalsForSession` / `getApprovalNoteStatusesForSession` / `reconcilePendingInteractions` / `backgroundWorkQueuesInput` / `canInterruptBackgroundWork`）。常驻引擎的会话生命周期切面（`getSessionActivity` / `hasSessionWork` / `closeSessionAdmission` / `releaseSession` / `openSessionAdmission`）由各 runtime 自行实现，网关只通过 `IProviderRuntime` 的可选成员调用。
+- 运行期统一分发：`services/provider-runtime.service.ts`（`providerRuntimeService`：`run` / `abort` / `injectInput` / `getRunner` / `resolveToolApproval` / `resolveToolApprovalWithReceipt` / `getPendingApprovalsForSession` / `getApprovalNoteStatusesForSession` / `reconcilePendingInteractions` / `backgroundWorkQueuesInput` / `canInterruptBackgroundWork`）。常驻引擎的会话生命周期切面（`getSessionActivity` / `hasSessionWork` / `closeSessionAdmission` / `releaseSession` / `openSessionAdmission`）由各 runtime 自行实现，网关只通过 `IProviderRuntime` 的可选成员调用。`run` 是全部轮次（聊天/编辑/排程/agent API/commit）的唯一汇聚点，每次执行在 `dependencies.holdKeepAwake()` 的 try/finally 里持一次防休眠（opt-in，`system/keep-awake.service.ts` 计数持有、12h 上限兜底；设置走 `GET/PUT /api/system/keep-awake`，hosted `IS_PLATFORM` 不出卡片）。
 
 ## OpenCode 服务客户端（v2）
 
@@ -404,7 +404,7 @@ opencode 的自动命名由引擎自己做，CloudCLI 只负责不挡路。引�
 
 各家的来源都是原生记录，不做估算：Claude 从转录里取最新一条主线程 assistant 作为上下文、全部 assistant 行（含子代理）求和作为累计；Codex 的 `last_token_usage` / `total_token_usage` 由 `services/codex-usage.ts` 的 `buildCodexUsageSnapshot` 统一解析，实时通知与 roll-out 读取走同一函数，所以刷新前后同值；OpenCode 的上下文是最后一条 assistant 消息的 `tokens`，累计是 `session_v2` 的 token 列（旧库退回逐条求和）；ZCode 同理取最后一条带 `tokens` 的消息与全部消息之和；Antigravity 的上下文是最后一个 step 的 usage，累计取 `result.usage`（引擎自己的运行累计）。Cursor 不支持。
 
-窗口 `total` 只有引擎自己报了才有：Claude 优先取 SDK `getContextUsage({ detail: 'summary' })` 返回的实际生效窗口（`rawMaxTokens || maxTokens`，即自动压缩策略窗口，例如 1M 模型在默认 400K 策略下为 `400,000`，会随 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 等配置变化），并同步写入内存缓存、`sessions.context_window` 与实时帧，驻留进程切模型时重置重测；`getContextUsage` 不可用或失败时才退回 `result.modelUsage[...].contextWindow`；SDK 仍不报时（例如 Claude Code 走 Anthropic 兼容网关）按会话模型查本机模型元数据——`MODEL_CONTEXT_WINDOWS=model=window,...` 显式配置与接入方式无关、始终生效；OpenCode CLI 缓存在 `opencode.db` 里的 models.dev 目录只在 **Claude 当前接入确为 OpenCode 网关**时参与（`claude-gateway.ts`：`ANTHROPIC_BASE_URL` 取自 server 进程 env，其次 `~/.claude/settings.json` 的 env，host 须为 `opencode.ai` 或其子域，判定缓存 30 秒），且只认 `opencode-go`/`opencode` 家族，不借用其他家族的模型数据；换回官方或其他网关后目录自动退出。仍查不到才回落 `CONTEXT_WINDOW`（默认 160K）。历史回读用转录里最新一条主线程 assistant 的 model 走同一套解析，实时帧与历史页的窗口因此一致。Codex 用 `model_context_window`；Antigravity 从原生会话库 `conversations/<id>.db` 的最新 `gen_metadata` 行解析实际生效的 `ContextWindowMetadata.max_context_tokens`（protobuf 路径 `1.9.10.4`，如 Gemini 4 为 `512,000`、Gemini 3.7/3.8 Flash 为 `256,000`、Claude 5.5 为 `840,000`），实时流、持久化快照、历史回读与 `/cost` 统一按该值覆盖（ACP 首轮新行尚未落盘或切模型后新行尚未落盘前暂用 `usage_update.size`，不再硬编码 `1048576`；见 `docs/design/antigravity真实上下文窗口读取.md`）；OpenCode / ZCode 的转录不提供窗口（运行时和回读按各自模型配置/目录解析），查不到时详情显示占位而不是猜一个。
+窗口 `total` 只有引擎自己报了才有：Claude 优先取 SDK `getContextUsage({ detail: 'summary' })` 返回的实际生效窗口（`rawMaxTokens || maxTokens`，即自动压缩策略窗口，例如 1M 模型在默认 400K 策略下为 `400,000`，会随 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 等配置变化），并同步写入内存缓存、`sessions.context_window` 与实时帧，驻留进程切模型时重置重测；`getContextUsage` 不可用或失败时才退回 `result.modelUsage[...].contextWindow`；SDK 仍不报时（例如 Claude Code 走 Anthropic 兼容网关）按会话模型查本机模型元数据——`MODEL_CONTEXT_WINDOWS=model=window,...` 显式配置与接入方式无关、始终生效；OpenCode CLI 缓存在 `opencode.db` 里的 models.dev 目录只在 **Claude 当前接入确为 OpenCode 网关**时参与（`claude-gateway.ts`：`ANTHROPIC_BASE_URL` 取自 server 进程 env，其次 `~/.claude/settings.json` 的 env，host 须为 `opencode.ai` 或其子域，判定缓存 30 秒），且只认 `opencode-go`/`opencode` 家族，不借用其他家族的模型数据；换回官方或其他网关后目录自动退出。仍查不到才回落 `CONTEXT_WINDOW`（默认 160K）。历史回读用转录里最新一条主线程 assistant 的 model 走同一套解析，实时帧与历史页的窗口因此一致。Codex 用 `model_context_window`；Antigravity 从原生会话库 `conversations/<id>.db` 的最新 `gen_metadata` 行解析实际生效的 `ContextWindowMetadata.max_context_tokens`（protobuf 路径 `1.9.10.4`，如 Gemini 4 为 `512,000`、Gemini 3.7/3.8 Flash 为 `256,000`、Claude 5.5 为 `840,000`），实时流、持久化快照、历史回读与 `/cost` 统一按该值覆盖（ACP 首轮新行尚未落盘或切模型后新行尚未落盘前暂用 `usage_update.size`，不再硬编码 `1048576`；见 `docs/archive/antigravity真实上下文窗口读取_2026-12-20.md`）；OpenCode / ZCode 的转录不提供窗口（运行时和回读按各自模型配置/目录解析），查不到时详情显示占位而不是猜一个。
 
 `/cost` 路由在实时载荷缺 `cumulative` 时读一次 provider 的持久化快照补齐，已有累计量就不再扫转录。前端把 `tokenUsage` 写进输入框按钮、把 `cumulativeUsage` 写进详情；页面回到前台（`visibilitychange`）会补拉一次用量，避免手机休眠后按钮停在旧快照。
 
@@ -485,7 +485,30 @@ claude 的窗口与 reset 列表由 `/api/oauth/usage?cedar_ember=1` 直连一�
 由 `provider-catalog-parity.test.ts` 跨树钉住——这正是它此前缺的：
 旧的三张散表没有守卫，Cursor 明明会写 `cwd`，表里却写着不支持，工作目录字段因此对 Cursor 用户一直不可见。
 
-**受管 MCP（CloudCLI 自带的桥）**：`providerMcpService.addMcpServerToAllProviders` 遍历 live registry 向六家写入同一条 stdio/HTTP 条目，逐 provider 收集结果、单家失败不阻塞；`envFor(provider)` 可按引擎追加 env。两个使用者：`cloudcli-browser`（浏览器自动化，见 browser-use 模块）与 `cloudcli-scheduled-tasks`（定时任务，`envFor` 注入 `CLOUDCLI_SCHEDULED_JOBS_PROVIDER`，让桥知道自己来自哪个引擎）。两者都由 Settings 的全局开关驱动注册/注销，并在启动时 `syncAgentMcpIfNeeded()` 幂等对账，桥的 stdio 框架共用 `server/shared/mcp-stdio.ts`。
+**受管 MCP（CloudCLI 自带的桥）**：`providerMcpService.addMcpServerToAllProviders` 遍历 live registry 向六家写入同一条 stdio/HTTP 条目，逐 provider 收集结果、单家失败不阻塞；`envFor(provider)` 可按引擎追加 env。两个使用者：`cloudcli-browser`（浏览器自动化，见 browser-use 模块）、`cloudcli-scheduled-tasks`（定时任务，`envFor` 注入 `CLOUDCLI_SCHEDULED_JOBS_PROVIDER`，让桥知道自己来自哪个引擎）与 `cloudcli-execution`（编排，见下文「本机执行 MCP」）。两者都由 Settings 的全局开关驱动注册/注销，并在启动时 `syncAgentMcpIfNeeded()` 幂等对账。启动对账只在打包安装（`installMode === 'npm'`）时执行；从 git 源码目录启动的开发服默认跳过，免得覆盖与生产实例共用的全局引擎配置（`CLOUDCLI_SYNC_MANAGED_MCP=true|1` 强制执行，`false|0` 强制跳过）。桥的 stdio 侧入口是 `scheduled-jobs-mcp.ts`，与浏览器桥共用 `server/shared/mcp-stdio.ts`。三座桥 spawn 命令里的 node 可执行路径统一经 `server/shared/utils.ts` 的 `resolveStableNodeExecPath` 解析：Homebrew Cellar / Volta 这类随版本变化的 node 路径改写为稳定入口路径（如 `/opt/homebrew/bin/node`），node 升级删掉旧版本目录后桥仍能拉起（见 [受管MCP稳定Node路径](../archive/受管MCP稳定Node路径_2026-12-20.md)）。
+
+**会话压缩（`/compact`）是静态能力 `supportsCompaction`**：前端只在为真时往斜杠菜单里加 `/compact`，
+它和技能一样作为消息文本发给引擎，不走 cloudcli 内置命令。各家怎么压缩的差异收在运行时里：
+claude、zcode、antigravity 的引擎自己从提示词里认出 `/compact`，原样透传；
+codex 和 opencode 的引擎只认专门的调用，运行时用 `readCompactCommand` 认出命令后改调
+`thread/compact/start`（codex，应答不带回合 id，常驻会话先把这一轮标成已领取，下一个宣布的回合就是压缩）
+和 `POST /api/session/:id/compact`（opencode，压缩失败时执行照样报成功，失败只能从 `session.compaction.failed` 显示）。
+这两家不接受附加说明，`/compact <说明>` 直接报错，不把说明丢掉。cursor 不支持。
+zcode 不需要另发 `session/compact`：引擎的这个方法内部也是 `submitPrompt("/compact")`，落盘结果与 ZCode app 手动压缩一致。
+antigravity 的 `-p` 模式会先让模型回一轮，再生成压缩检查点，这是 agy 自身行为。
+
+**压缩在时间线上只有一种行**：五家都用 `createCompactionMessage`（`server/shared/utils.ts`）生成 assistant `text` 行，
+`content` 是一句话（`Compacted · manual · 334k → 19k tokens · 2m 20s` / `Compacting conversation…` / `Compaction failed: …`），
+`compact` 字段带阶段、触发方式与数字；引擎留下的摘要另成一行 `isCompactSummary`，由前端折进压缩行。
+进行中与结束用同一个 id，实时与历史由同一条引擎记录推导 id：
+
+| 引擎 | 压缩行来源（实时 / 历史） | id | 摘要 |
+| --- | --- | --- | --- |
+| claude | `status: compacting`、`compact_boundary` | `${行}_compact` | `isCompactSummary` 记录 |
+| codex | `contextCompaction` 项开始 / 完成 | 项 id | 无 |
+| opencode | `session.compaction.started/ended/failed` / `compaction` 消息 | `${压缩输入 id}_compaction` | 历史读消息的 `summary` |
+| zcode | `session.updated` 里 `operationId: cmp_…` 的进度（引擎把内部事件统一转成 `session.updated`，只能按载荷认）/ 时间线消息的 `compaction` part | `${part id}_compact` | 实时取 `querySource: compact` 的正文、历史取被引擎标成 hidden 的 `compact_summary` 消息，id `${摘要消息 id}_summary` |
+| antigravity | `step_update` 的 `checkpoint` / `CHECKPOINT` 步骤 | `msg_${会话}_${步}_compact` | 历史读步骤正文 |
 
 ## 差异吃在适配器里，不漏给前端
 
@@ -504,6 +527,8 @@ claude 的窗口与 reset 列表由 `/api/oauth/usage?cedar_ember=1` 直连一�
   `providers/shared/memory-citations.ts` 是唯一的剥离点，`liftMemoryCitations(provider, text)`
   归一化成 `memoryCitations`，前端统一渲染成回复下方的折叠脚注。新引擎在这个模块里加一条模式，
   不要在自己的适配器里另写一份。注意两种形态的处理方式相反：codex 是整块切掉，claude 是脱壳保留内容。
+
+- **Bot 上下文信封与会话级动态 MCP**：多实例 Bot 上下文按引擎能力分两条路径——**Claude**（`sdkOptions.systemPrompt = { type: 'preset', preset: 'claude_code', append }`）与 **Codex**（`thread/start` / `thread/resume` `developerInstructions`）经服务端保留字段 `options.botSystemPrompt` 透传会话级冻结的 L0 快照（首轮写入 `sessions.bot_l0_snapshot`，同会话后续轮次与重启后均复用该快照而不漂移、不击穿常驻复用；仅在 `/clear` 拆离或新开会话后重新捕获最新 L0，绝不固化易变 L1/L2/L3）；**ZCode** 与 **Antigravity** 交互首轮及四引擎定时/回调唤醒在提示词前附带 `[CloudCLI Bot Context]` 信封，`server/shared/bot-context-envelope.ts` 提供统一构造与剥离（历史归一化 `prepareTranscriptMessages`、实时 `ChatSessionWriter.send` 与标题提取 `sessions.service.ts` / `ZCodeSessionSynchronizer` / `AntigravitySessionSynchronizer` 均在边界剥离为 `NormalizedMessage.botContextBadge` 并保留纯净用户输入，前端零引擎分支）。Claude 适配层 `mapCliOptionsToSDK` 严格以显式 `permissionMode` 为准（旧版 `toolsSettings.skipPermissions` 仅在未传 `permissionMode` 且未显式置 `skipPermissions: false` 时回退，不得覆写服务端判定的 `'default'`/`'acceptEdits'` 审批档）。会话级动态 MCP 通过 `SessionDynamicMcpServer`（`server/shared/types.ts`，支持 `isolation` 与 `alwaysLoad`）经 `options.sessionMcpServers` 透传至 4 家 Coordinator 引擎（均不写全局用户配置）：**ZCode** 由 `buildZCodeSessionMcpPayload` 以 `scope: 'user'` 下发（避免被划入 `untrustedProjectMcpServers`）；**Claude** 由 `mergeClaudeSessionMcpServers` 合并进 `sdkOptions.mcpServers` 副本并参与 `heldProcessCompatibilityKey`；**Codex** 由 `buildCodexSessionMcpOptions` 注入连接级 `config['mcp_servers.<name>']` + 子进程 `env`（凭据键并入 `shell_environment_policy.exclude`）并在 `codex-session-manager.ts` 按 `dynamicMcpFingerprint` 判定常驻复用；**Antigravity** 由 `buildAntigravitySessionMcpPayload` 随 ACP `session/new` / `session/load` 下发并在 `AntigravityAcpSessionManager.acquire` 按 `dynamicMcpFingerprint` 判定复用。`sessions.service.ts` 暴露组合根钩子 `setSessionInvalidationHook`，在 `/clear`、归档或删除时通知消费模块即时吊销会话级凭据并清除冻结 L0 快照，并在最近会话、归档会话与会话详情接口中透传 `botId`。
 
 判断标准很简单：如果一段共用代码需要知道「这是哪家引擎」才能正确工作，那它就放错了地方。
 
@@ -669,34 +694,45 @@ Claude、Codex 的全历史缓存按归一化结果的序列化大小、字符�
 
 ## 本机执行 MCP
 
+> 编排 Worker 的完整链路按环节分散在三篇：本文写派发、隔离树、合并与清理；Worker 会话在聊天界面的呈现、手动续聊与终帧结算见 [chat.md](./chat.md)「本机执行 MCP 的会话」；任务目录、崩溃补录与执行事件流的数据事实见 [overview.md](./overview.md)。
+
 `server/modules/execution/` 提供 `/mcp/execution`，通过 Streamable HTTP 暴露异步执行工具。
 执行复用 `providerRuntimeService` 和 `chatRunRegistry`，应用会话可在聊天界面查看、处理审批。
-执行能力从 provider 注册表发现已安装且声明 `supportsTaskExecution` 的引擎及模型，不在 nexus-kit 维护第二份引擎列表。
-当前只有 ZCode 声明可靠终止契约，已完成真实派发、交付、返工续跑和取消验证。其他引擎继续使用原直连执行器。
+执行能力从 provider 注册表发现已安装且声明 `supportsTaskExecution` 的引擎及模型，同时通过 `supportsCoordinator` 声明是否支持模型不可见的传输层会话级 MCP 身份绑定。
+当前五家核心引擎均声明 `supportsTaskExecution = true`（补齐 `strictResume`、`hasSessionWork`、`suppressNotifications` 与 worker `residentBetweenTurns: false` 释放）：
+- `zcode`（阶段 1.0 探针已核实 `session/create` / `session/resume` 支持 `mcpServers` + `isolation: 'session'` 隔离 HTTP header，零落盘泄露）：`supportsCoordinator = true`。
+- `opencode`（本机未安装 CLI 且现有 `opencode serve` HTTP API 无会话级 MCP 注入接口）：`supportsCoordinator = false`（仅作为一等低成本 Worker）。
+- `claude` / `codex` / `antigravity`（每会话独立子进程，支持隔离传输层注入）：`supportsCoordinator = true`；`AntigravityAcpSessionManager` 新增最大常驻进程上限（`CLOUDCLI_ANTIGRAVITY_ACP_MAX_RESIDENT`，默认 4）及 LRU 空闲回收。
+引擎自身的常驻容量经 `IProviderRuntime.getExecutionMaxConcurrency` 声明（每次实时读取，无上限的引擎不声明，按 null 处理），调度器据此夹值；通用服务不按引擎 id 分支，也不反向 import 引擎内部文件。
+编排工具唯一的下发通道是受管 stdio 桥 `cloudcli-execution`（见上文「受管 MCP」；注册/对账在 `execution-managed-mcp.service.ts`，开关切换与启动时同步各引擎 user 配置）。桥是透明 JSON-RPC 代理，把请求转发到 `/mcp/execution`，工具模式由 `execution.routes.ts` 单独持有。会话身份经 `CLOUDCLI_EXECUTION_SESSION` 环境变量随引擎进程传入桥、再以 `x-cloudcli-execution-session` 头到达服务端，由 `resolveManagedSessionCaller` 按既有资格校验（开关、未归档、非 Worker、权限档）结算为总控身份；无会话头的调用以受管令牌作为外部编排器主体（受 `CLOUDCLI_EXECUTION_ROOTS` 约束）。四个引擎的身份通道：Claude/Codex/Antigravity 在拉起引擎进程时注入环境变量（Claude 走 `sdkOptions.env`、Codex 走每连接 env、Antigravity 走每会话 ACP 进程 env）；ZCode 引擎是跨会话单例，改经每会话 `mcpServers` 参数把会话 ID 写进该条目 env。旧 `setCoordinatorMcpResolver` 会话级 HTTP 注入已拆除（`coordinator-mcp.service.ts` 已删除）。
 聊天 complete 不自动等于引擎停止：RPC 失败或超时补出的界面终态不能作为自动任务的停止凭据。
 现有 `/api/agent` 保留原协议与鉴权，与执行 MCP 共用 provider 调度层；它在起跑前把本次 `model`/`effort` 写进会话行（新会话缺省 effort 记为 `default`），续跑未显式给 `effort` 时沿用会话已记录值，避免下一轮把引擎档位重置。
 
-服务默认关闭。服务进程须显式配置：
+聊天编排默认关闭。外部调用由服务进程单独配置。
 
 - `CLOUDCLI_EXECUTION_TOKEN`：至少 32 字符的专用令牌，由环境提供；不写入源码或任务配置。
 - `CLOUDCLI_EXECUTION_ROOTS`：允许的工作目录根路径，使用 JSON 字符串数组。路径经过真实路径校验；它限制启动目录，不构成操作系统沙箱。
 - `CLOUDCLI_EXECUTION_DIR`：可选的执行记录目录，默认 `~/.cloudcli/executions`。同一目录只由一个服务进程使用。
 
 入口校验专用 Bearer 令牌、本机连接和 Host，拒绝浏览器 Origin 与代理头。
+拒绝时记一行 `[ExecutionMCP] 拒绝请求`，桥转发失败向 stderr 记 `[ExecutionMCPBridge] 转发失败`，只含原因、状态码、JSON-RPC 方法名和会话 id 前缀，不含令牌。
 使用 PM2 时配置放在其 ecosystem 的进程环境中；更新后的启动或重启由用户执行。
 
-工具名与参数以 `execution.service.ts` 的工具定义为准。`execution_start` 使用 `requestId` 幂等派发；
-同标识不同内容会失败。`execution_continue` 复用应用会话，但每轮生成独立 `runId`；
-原生会话不存在时，严格续跑报错，不创建替代会话。`execution_get` 返回运行状态、最终回复和按字节游标分页的事件；
-事件保留有限预览，完整内容由引擎历史提供。`execution_cancel` 按 runId 或 requestId 取消；尚未启动的请求保存取消墓碑，阻止迟到启动。只有 `stopConfirmed: true`
-表示执行已停止。工具调用或连接结束均不等于执行结束。
-
-运行状态区分执行中、等待审批、成功、失败、取消和中断。回合 complete 后仍有后台工作时，
-执行继续等待，会话保持忙碌；最终收尾才向聊天网关发送 complete。审批由 CloudCLI 聊天界面处理，MCP 不自动批准。
-服务端保存执行身份、状态、输出和请求指纹，重启后保留已完成结果；未确认停止的运行标为中断，
-不自动重派，也不允许在该会话上继续执行。记录损坏时保留正常历史查询，阻断新派发并输出恢复错误。操作者须先核对引擎现场，当前接口不提供强行确认停止。
+工具名与参数以 `execution.routes.ts` 与 `execution-kernel.service.ts` 为准：对外暴露 9 个标准工具（`task_capabilities / task_dispatch / task_batch_seal / task_continue / task_get / task_list / task_cancel / task_merge / task_cleanup`，无任何凭据参数）。
+状态已迁入 SQLite 五表（`execution_batches / execution_tasks / execution_runs / execution_cancellation_tombstones / execution_callbacks`），大事件流保留在 `~/.cloudcli/executions/<runId>/events.jsonl` 支持 O(1) 字节游标分页。
+`task_dispatch` 按全局余量和引擎常驻容量选择最早可运行的任务。批量派发整批校验、事务入库、提交后调度。Worker 继承当前总控权限，独立派发默认 `default`。执行前重新限制权限，支持 `default`、`acceptEdits` 和 `bypassPermissions`。初始化脚本及聊天发起的合并和清理需要用户批准，免审批权限除外。`task_merge` 按 `realpath(repositoryRoot)` 串行加锁，校验固化 `base_branch` / 源分支 / `expectedHeadSha` 并透传 `deleteBranch`；用户手动进入 Worker 会话续聊经 `server/index.ts` 注入的 `setExecutionSessionHook` 纳管为 `manual_chat` run，与合并/清理共享按 `taskId` 互斥锁。
+`execution_callbacks` 通过非抢断租约发件箱与显式批次封存/2s 短防抖合并后经 `runDetachedChatTurn` 回投总控。启动崩溃恢复把 `queued` 取消、`preparing/running/waiting_approval` 置 `interrupted`（保留现场）、`sending` 回调置 `needs_review` 禁盲目重发。
+任务记录清理走 `DELETE /api/executions/:taskId` 与 `POST /api/executions/records/cleanup`：只移除已终态、已确认停机、工作树不承载未合并工作的任务（原地执行、从未建树、已清理，或登记的工作树目录已不在盘上），仍有未决回调的返回 `409 TASK_CALLBACK_ACTIVE`；级联删除该任务的轮次、回调与任务行并删除 run 目录，取消墓碑与批次行保留。批量清理最多扫当前主体最近 500 条，返回 `{ removed, failed, skipped }`。
 
 执行使用 CloudCLI 服务端已有环境，不接收调用方的环境变量或启动命令覆盖。
-`nexus-devflow task` 的 `cloudcli` executor 只保存令牌环境变量的名称，不保存令牌；
-`executorEnvDeny` 非空时拒绝派发，因为客户端的剔除操作不能约束服务端环境。
-任务定义、工作树、自验、审计、独立验证和验收由 nexus-kit 管理，执行成功不能代替任务验收。
+执行成功不能代替任务验收，审结果与验收由调用方负责。
+
+OpenCode 在独立 Worker 被取消时仅凭引擎终态事件确认停止，超时兜底退出按未确认处理。普通聊天仍由网关发送取消终帧。
+
+带会话头的调用按总控身份结算，且只在总控会话有活动时接受，每次请求复核开关、会话状态和权限档；Worker 会话即使带上会话头也在服务端拒绝。桥上线前签发的内存令牌不再新发，只等持有它的常驻进程用到过期（1 小时）。工作树清理可传入预期分支，执行模块据此拒绝删除已切换分支的工作树。
+
+Codex 的 shell 命令环境排除 `CLOUDCLI_EXECUTION_SESSION` 等受管会话变量（`MANAGED_SESSION_SHELL_ENV_EXCLUDES`），引擎跑的 shell 命令拿不到总控的会话身份。
+
+执行模块按总控会话独立回投，同一总控串行。Worker 收到停止请求后最多等待 5 秒确认。引擎已接受取消、运行已返回且无残余工作时，允许没有终帧的取消完成；引擎已确认取消且 `aborted` 终帧已到时，残余工作（引擎自己后台化的命令、迟到的进程收尾）不再阻止结算为已确认取消。等待窗超时也以终帧为准：`aborted` 终帧已证明停止的按已确认取消结算，避免把确认过的取消冻成永远拒绝续跑、清理的 `interrupted`。对已经冻住的 `interrupted` 任务，运行时静止后的 `task_cancel` 可显式了结为已确认取消（工作树不动，合并/清理仍实时复核会话工作）。超时且无终帧证明则释放调度槽、保留现场并禁止续跑。任务摘要和轮次预览统一保留末尾 8192 字符。
+
+引擎明确拒绝取消时继续等待正常结果，不提前释放槽位。ZCode 的已取消终帧与其他引擎一样携带 `aborted: true`，优先于退出码判定。ZCode 停止被受理时对本会话遗留的权限/提问卡统一拒绝并撤回（同 id 重声明按已投递的拒绝回放），引擎轮次注册表把 `turn_cancelled`（含 `turn.cancelled` 别名）计为轮次终止。Claude 的错误结果（`subtype` 非 `success` 或 `is_error`，如认证失败）以 `exitCode 1` 收尾且不触发空闲重发，编排调用方据此把该轮记为失败。编排派发的 worker 会话在建立时把任务的权限模式写入会话行，手动续聊未携带权限模式时回填会话行存储值。

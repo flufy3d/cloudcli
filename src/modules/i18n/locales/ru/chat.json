@@ -151,6 +151,7 @@
     },
     "clickToChangeMode": "Нажмите для смены режима разрешений (или нажмите Tab в поле ввода)",
     "showAllCommands": "Показать все команды",
+    "moreTools": "Ещё",
     "clearInput": "Очистить ввод",
     "scrollToBottom": "Прокрутить вниз",
     "queue": {
@@ -266,6 +267,14 @@
     "forkFromHere": "Ответвить отсюда",
     "answeredBy": "Ответил {{model}}"
   },
+  "quote": {
+    "reply": "Цитировать в ответе",
+    "replyInNewSession": "Цитировать в новом сеансе",
+    "copy": "Копировать",
+    "menuLabel": "Действия с выделенным текстом",
+    "goToSource": "Перейти к цитируемому сообщению",
+    "untitledSource": "предыдущий сеанс"
+  },
   "composer": {
     "permissionHeading": "Как подтверждать действия {{provider}}?",
     "permissionCycleHint": "Нажмите Tab в поле ввода, чтобы переключить режим",
@@ -276,14 +285,6 @@
       "filesReverted": "уже изменённые файлы также возвращаются",
       "cancel": "Отмена"
     }
-  },
-  "quote": {
-    "reply": "Цитировать в ответе",
-    "replyInNewSession": "Цитировать в новом сеансе",
-    "copy": "Копировать",
-    "menuLabel": "Действия с выделенным текстом",
-    "goToSource": "Перейти к цитируемому сообщению",
-    "untitledSource": "предыдущий сеанс"
   },
   "misc": {
     "needsInput": "{{provider}} ждёт вашего ответа",

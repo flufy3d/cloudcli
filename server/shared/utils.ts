@@ -458,6 +458,49 @@ export function secretsMatch(candidate: unknown, expected: string): boolean {
 }
 
 // ---------------------------
+//----------------- UPLOAD SIZE LIMIT UTILITIES ------------
+const DEFAULT_UPLOAD_MAX_FILE_SIZE_MEGABYTES = 200;
+
+// The largest megabyte count whose byte count (x 1024 x 1024) is still a safe integer: 8589934591.
+const LARGEST_UPLOAD_MAX_FILE_SIZE_MEGABYTES = Math.floor(Number.MAX_SAFE_INTEGER / (1024 * 1024));
+
+/**
+ * Reads `UPLOAD_MAX_FILE_SIZE_MB`, the per-file cap of the Files panel upload in
+ * whole megabytes (1 MB = 1024 x 1024 bytes). The File Tree module enforces
+ * `megabytes` and logs `warning` at startup; `cloudcli status` prints the same
+ * effective value, so both always agree.
+ *
+ * - Unset or blank: `megabytes` is the 200 MB default and `configuredValue` is null.
+ * - Digits only, from 1 to 8589934591, surrounding whitespace ignored: that number.
+ * - Anything else, e.g. `0`, `1.5`, `1GB` or `"300"` (the `.env` loader keeps
+ *   quotes): the 200 MB default plus a `warning` naming the ignored value.
+ *   `parseInt` is avoided on purpose: it reads "1GB" as 1 and would quietly shrink the cap.
+ */
+export function readUploadMaxFileSizeMegabytes(environment: Record<string, string | undefined>): {
+  megabytes: number;
+  configuredValue: string | null;
+  warning: string | null;
+} {
+  const configuredValue = environment.UPLOAD_MAX_FILE_SIZE_MB?.trim() || null;
+  if (configuredValue === null) {
+    return { megabytes: DEFAULT_UPLOAD_MAX_FILE_SIZE_MEGABYTES, configuredValue, warning: null };
+  }
+
+  const configuredMegabytes = /^\d+$/.test(configuredValue) ? Number(configuredValue) : Number.NaN;
+  if (configuredMegabytes >= 1 && configuredMegabytes <= LARGEST_UPLOAD_MAX_FILE_SIZE_MEGABYTES) {
+    return { megabytes: configuredMegabytes, configuredValue, warning: null };
+  }
+
+  return {
+    megabytes: DEFAULT_UPLOAD_MAX_FILE_SIZE_MEGABYTES,
+    configuredValue,
+    warning: `[WARN] Ignoring UPLOAD_MAX_FILE_SIZE_MB="${configuredValue}": expected a positive whole number `
+      + `of megabytes (digits only, no quotes or units, at most ${LARGEST_UPLOAD_MAX_FILE_SIZE_MEGABYTES}). `
+      + `Using ${DEFAULT_UPLOAD_MAX_FILE_SIZE_MEGABYTES}MB.`,
+  };
+}
+
+// ---------------------------
 //----------------- NORMALIZED MESSAGE HELPER INPUT TYPES ------------
 /**
  * Input payload accepted by `createNormalizedMessage`.
@@ -2318,6 +2361,19 @@ export function sanitizeLeafDirectoryName(inputName: string, label = 'directory 
 }
 
 // ---------------------------
+//----------------- SAFE FILE NAME UTILITIES ------------
+/**
+ * Collapses a user-supplied file name to the storage-safe alphabet
+ * (`A-Z a-z 0-9 . -`, every other character becomes `_`). The image assets
+ * upload storage builds stored file names with it, and the media download
+ * service uses it to decide whether a client-supplied download name matches
+ * the stored original before restoring richer characters.
+ */
+export function sanitizeStorageFileName(name: string): string {
+  return name.replace(/[^a-zA-Z0-9.-]/g, '_');
+}
+
+// ---------------------------
 //----------------- SESSION SYNCHRONIZER FILESYSTEM HELPERS ------------
 /**
  * Sums the bytes under one file or directory. Missing paths count as zero and
@@ -3143,4 +3199,59 @@ export function debugLog(...args: unknown[]): void {
   if (debugLoggingEnabled) {
     console.log(...args);
   }
+}
+
+// ---------------------------
+//----------------- STABLE NODE EXECUTABLE PATH ------------
+const HOMEBREW_CELLAR_NODE_PATTERN = /^(.+)\/Cellar\/([^/]+)\/[^/]+\/bin\/node$/;
+const VOLTA_IMAGE_NODE_PATTERN = /^(.+)\/tools\/image\/node\/[^/]+\/bin\/node$/;
+
+/**
+ * Resolves a version-independent Node executable path suitable for persisting
+ * into external engine MCP configurations.
+ *
+ * On macOS/Linux package managers such as Homebrew, `process.execPath` expands
+ * symlinks into a versioned Cellar directory (e.g.
+ * `/opt/homebrew/Cellar/node/26.5.1/bin/node`). Writing that path to user MCP
+ * configs breaks every managed MCP server with `ENOENT` after the next
+ * `brew upgrade node`, and a long-lived server process retains the deleted
+ * `process.execPath` until restarted.
+ *
+ * When `execPath` matches a versioned Homebrew Cellar or Volta image path, this
+ * helper prefers the matching version-independent symlink if it exists on disk
+ * (`<prefix>/bin/node` or `<prefix>/opt/<formula>/bin/node` for Homebrew,
+ * `<voltaHome>/bin/node` for Volta). Versioned formulas such as `node@22` only
+ * resolve to their own `opt/<formula>` symlink so they do not drift to a
+ * different major version. All other paths (or missing candidates) fall back to
+ * `execPath` unchanged.
+ *
+ * Consumers: scheduled-jobs-settings.service, browser-use.service.
+ */
+export function resolveStableNodeExecPath(
+  execPath: string = process.execPath,
+  pathExists: (candidate: string) => boolean = fs.existsSync,
+): string {
+  const homebrewMatch = HOMEBREW_CELLAR_NODE_PATTERN.exec(execPath);
+  if (homebrewMatch) {
+    const [, prefix, formula] = homebrewMatch;
+    const candidates = formula === 'node'
+      ? [`${prefix}/bin/node`, `${prefix}/opt/node/bin/node`]
+      : [`${prefix}/opt/${formula}/bin/node`];
+    for (const candidate of candidates) {
+      if (pathExists(candidate)) {
+        return candidate;
+      }
+    }
+    return execPath;
+  }
+
+  const voltaMatch = VOLTA_IMAGE_NODE_PATTERN.exec(execPath);
+  if (voltaMatch) {
+    const candidate = `${voltaMatch[1]}/bin/node`;
+    if (pathExists(candidate)) {
+      return candidate;
+    }
+  }
+
+  return execPath;
 }

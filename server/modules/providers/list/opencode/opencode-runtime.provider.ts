@@ -380,6 +380,10 @@ export function createOpenCodeRuntime(dependencies: RuntimeDependencies = {}): I
     appSessionId: string;
     sessionSummary: string | undefined;
     userId: string | null;
+    /** Orchestrated workers report through their coordinator, so routine notifications stay off. */
+    suppressNotifications?: boolean;
+    /** No gateway abort handler emits this run's aborted `complete`; the runtime has to. */
+    ownsAbortFrame?: boolean;
   };
 
   const describeError = (error: unknown): string => (
@@ -403,13 +407,15 @@ export function createOpenCodeRuntime(dependencies: RuntimeDependencies = {}): I
       isError: true,
     }));
     writer.send(createCompleteMessage({ provider: PROVIDER, sessionId: identity.appSessionId, exitCode: 1 }));
-    notifyRunFailed({
-      userId: identity.userId,
-      provider: PROVIDER,
-      sessionId: identity.appSessionId,
-      sessionName: identity.sessionSummary,
-      error: message,
-    });
+    if (!identity.suppressNotifications) {
+      notifyRunFailed({
+        userId: identity.userId,
+        provider: PROVIDER,
+        sessionId: identity.appSessionId,
+        sessionName: identity.sessionSummary,
+        error: message,
+      });
+    }
     throw new Error(message);
   };
 
@@ -426,7 +432,15 @@ export function createOpenCodeRuntime(dependencies: RuntimeDependencies = {}): I
     const workingDir = readOptionalString(options.cwd) ?? readOptionalString(options.projectPath) ?? process.cwd();
     const sessionSummary = readOptionalString(options.sessionSummary);
     const userId = writer.userId === undefined || writer.userId === null ? null : String(writer.userId);
-    const identity: RunIdentity = { appSessionId, sessionSummary, userId };
+    const strictResume = options.strictResume === true;
+    const suppressNotifications = options.suppressNotifications === true;
+    const identity: RunIdentity = {
+      appSessionId,
+      sessionSummary,
+      userId,
+      suppressNotifications,
+      ownsAbortFrame: suppressNotifications && options.residentBetweenTurns === false,
+    };
 
     let endpoint: OpenCodeServiceEndpoint;
     try {
@@ -443,7 +457,15 @@ export function createOpenCodeRuntime(dependencies: RuntimeDependencies = {}): I
     let budgetTrackerModel: { providerID: string; id: string } | null = null;
     try {
       if (!providerSessionId) {
-        const created = await activeClient.createSession({ directory: workingDir, title: sessionSummary });
+        if (strictResume) {
+          throw new Error(`OpenCode strict resume failed: no native session is bound to "${appSessionId}".`);
+        }
+        // No title on purpose: the engine names a session it has not named
+        // yet, and it only does so while the session still carries the
+        // placeholder it falls back to. A title handed in here would occupy
+        // that placeholder and the session would keep the first message as
+        // its name forever.
+        const created = await activeClient.createSession({ directory: workingDir });
         providerSessionId = created.id;
         // The writer swallows session_created and persists the provider id.
         writer.setSessionId?.(providerSessionId);
@@ -453,6 +475,8 @@ export function createOpenCodeRuntime(dependencies: RuntimeDependencies = {}): I
           sessionId: appSessionId,
           newSessionId: providerSessionId,
         }));
+      } else if (strictResume) {
+        await activeClient.getSession(providerSessionId);
       }
       await settings.apply(activeClient, providerSessionId, resolveOpenCodeSessionSettings(options.permissionMode));
 
@@ -532,7 +556,7 @@ export function createOpenCodeRuntime(dependencies: RuntimeDependencies = {}): I
     // pill all flow through this run until the last child settles.
     let failure: unknown = null;
     try {
-      finishRun(identity, writer, settlement, activeRun.aborted);
+      finishRun(identity, writer, settlement, activeRun);
     } catch (error) {
       failure = error;
     }
@@ -560,33 +584,44 @@ export function createOpenCodeRuntime(dependencies: RuntimeDependencies = {}): I
     identity: RunIdentity,
     writer: ProviderRuntimeWriter,
     settlement: OpenCodeRunSettlement,
-    aborted: boolean,
+    activeRun: Pick<OpenCodeActiveRun, 'aborted' | 'terminalSeen'>,
   ): void => {
-    if (aborted) {
+    if (activeRun.aborted) {
+      // Detached workers own their terminal frame. A timeout alone cannot prove exit.
+      if (identity.ownsAbortFrame) {
+        if (!activeRun.terminalSeen) throw new Error('OpenCode interruption was not confirmed');
+        writer.send(createCompleteMessage({ provider: PROVIDER, sessionId: identity.appSessionId, exitCode: 0, aborted: true }));
+      }
       // The user stopped this run: the gateway's abort handler already
       // emitted the aborted complete, and a racing terminal event must not
       // paint a second, contradictory outcome over it.
       return;
     }
-    const { appSessionId, sessionSummary, userId } = identity;
+    const { appSessionId, sessionSummary, userId, suppressNotifications } = identity;
     if (settlement.outcome === 'succeeded') {
       writer.send(createCompleteMessage({ provider: PROVIDER, sessionId: appSessionId, exitCode: 0 }));
-      notifyRunStopped({
-        userId, provider: PROVIDER, sessionId: appSessionId, sessionName: sessionSummary, stopReason: 'completed',
-      });
+      if (!suppressNotifications) {
+        notifyRunStopped({
+          userId, provider: PROVIDER, sessionId: appSessionId, sessionName: sessionSummary, stopReason: 'completed',
+        });
+      }
       return;
     }
     if (settlement.outcome === 'interrupted') {
       writer.send(createCompleteMessage({ provider: PROVIDER, sessionId: appSessionId, exitCode: 0, aborted: true }));
-      notifyRunStopped({
-        userId, provider: PROVIDER, sessionId: appSessionId, sessionName: sessionSummary, stopReason: 'aborted',
-      });
+      if (!suppressNotifications) {
+        notifyRunStopped({
+          userId, provider: PROVIDER, sessionId: appSessionId, sessionName: sessionSummary, stopReason: 'aborted',
+        });
+      }
       return;
     }
     writer.send(createCompleteMessage({ provider: PROVIDER, sessionId: appSessionId, exitCode: 1 }));
-    notifyRunFailed({
-      userId, provider: PROVIDER, sessionId: appSessionId, sessionName: sessionSummary, error: settlement.error,
-    });
+    if (!suppressNotifications) {
+      notifyRunFailed({
+        userId, provider: PROVIDER, sessionId: appSessionId, sessionName: sessionSummary, error: settlement.error,
+      });
+    }
     throw new Error(settlement.error);
   };
 
@@ -660,7 +695,7 @@ export function createOpenCodeRuntime(dependencies: RuntimeDependencies = {}): I
         { appSessionId: run.appSessionId, sessionSummary: undefined, userId: null },
         run.writer,
         settlement,
-        run.aborted,
+        run,
       );
     } catch (error) {
       // finishRun rethrows failures so the gateway logs them; here nobody is
@@ -712,6 +747,10 @@ export function createOpenCodeRuntime(dependencies: RuntimeDependencies = {}): I
   };
 
   return {
+    /** Supports strictResume, full session-work tracking, and confirmed interrupt settlement. */
+    supportsTaskExecution: true,
+    /** Current `opencode serve` HTTP API has no per-session transport-level MCP header injection. */
+    supportsCoordinator: false,
     run,
     abort,
     /**

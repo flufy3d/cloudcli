@@ -5,7 +5,8 @@ import ComposerUsageStatusLine from '@/modules/chat/composer/ComposerUsageStatus
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (key: string, options?: { defaultValue?: string }) => {
+    t: (key: string, options?: { defaultValue?: string; size?: string }) => {
+      if (options?.size) return `${key} ${options.size}`;
       if (options?.defaultValue) return options.defaultValue;
       return key;
     },
@@ -44,6 +45,19 @@ describe('ComposerUsageStatusLine', () => {
     expect(container.querySelectorAll('span')).toHaveLength(0);
   });
 
+  it('shows the summary size, without a bar, right after a compaction', () => {
+    // `toTokenBudget` hands over exactly this shape for a just-compacted session.
+    const { container, rerender } = render(
+      <ComposerUsageStatusLine {...baseProps} tokenBudget={{ used: 0, summaryBytes: 9_651 }} />,
+    );
+    expect(screen.getByText('misc.compactedSummarySize 9.4KB')).toBeTruthy();
+    expect(container.querySelector('span.bg-muted')).toBeNull();
+
+    rerender(<ComposerUsageStatusLine {...baseProps} tokenBudget={{ used: 87_000, total: 400_000 }} />);
+    expect(screen.queryByText(/compactedSummarySize/)).toBeNull();
+    expect(screen.getByText('87K / 400K')).toBeTruthy();
+  });
+
   it('turns amber at 70% and red at 90%', () => {
     const { container, rerender } = render(
       <ComposerUsageStatusLine {...baseProps} tokenBudget={{ used: 280_000, total: 400_000 }} />,
@@ -61,5 +75,23 @@ describe('ComposerUsageStatusLine', () => {
       <ComposerUsageStatusLine {...baseProps} tokenBudget={{ used: 500_000, total: 400_000 }} />,
     );
     expect(findFill(container, '100%')).toBeTruthy();
+  });
+
+  it('rounds the count up into the next unit at the formatting thresholds', () => {
+    // Carried over from the removed desktop chip's format test: thresholds sit
+    // where rounding would carry into the next unit.
+    const cases: Array<[number, string]> = [
+      [9_949, '9.9K'],
+      [9_960, '10K'],
+      [376_000, '376K'],
+      [999_499, '999K'],
+      [999_600, '1.0M'],
+      [9_960_000, '10M'],
+    ];
+    for (const [used, formatted] of cases) {
+      const { unmount } = render(<ComposerUsageStatusLine tokenBudget={{ used, total: used }} />);
+      expect(screen.getByText(`${formatted} / ${formatted}`)).toBeTruthy();
+      unmount();
+    }
   });
 });

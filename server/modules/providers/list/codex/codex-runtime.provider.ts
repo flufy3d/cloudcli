@@ -22,7 +22,7 @@
  * - codexRuntime.abort(sessionId) — cancel an active session
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -46,6 +46,7 @@ import {
   isCodexResidentSessionBusy,
   listCodexReportingOnlySessions,
   readCodexResidentSessionActivity,
+  residentMaxSessions,
   openCodexResidentSessionAdmission,
   releaseCodexResidentSession,
   releaseCodexResidentSessionResources,
@@ -94,13 +95,108 @@ import type {
   ProviderRuntimeContext,
   ProviderRuntimeWriter,
 } from '@/shared/index.js';
-import type { ActiveBackgroundTask, BackgroundTaskSummary, NormalizedMessage, SessionBackgroundWork, SideQuestionOutcome, SideQuestionRequest, SideQuestionSink } from '@/shared/types.js';
+import type { ActiveBackgroundTask, BackgroundTaskSummary, NormalizedMessage, SessionBackgroundWork, SessionDynamicMcpServer, SideQuestionOutcome, SideQuestionRequest, SideQuestionSink } from '@/shared/types.js';
 
 const TASK_MCP_NAME = CODEX_TASK_MCP_NAME;
 const TASK_API_URL_ENV = 'CLOUDCLI_TASK_API_URL';
 const TASK_API_KEY_ENV = 'CLOUDCLI_TASK_API_KEY';
 const TASK_RUN_CONTEXT_ENV = 'CLOUDCLI_TASK_RUN_CONTEXT';
 const TASK_BRIDGE_ENV = 'CLOUDCLI_TASK_BRIDGE';
+const EXECUTION_SESSION_ENV = 'CLOUDCLI_EXECUTION_SESSION';
+
+/**
+ * Managed session names a shell command must not inherit.
+ *
+ * The engine passes the app-server's per-connection env through to the MCP
+ * servers it spawns, and their shell commands inherit that environment, so
+ * managed session names are stripped from every shell the engine runs.
+ * Append further managed names here as they appear (the next planned one is
+ * `CLOUDCLI_BOT_SESSION`).
+ */
+const MANAGED_SESSION_SHELL_ENV_EXCLUDES = [EXECUTION_SESSION_ENV];
+
+/**
+ * Converts server-injected per-session dynamic MCP servers (e.g. `cloudcli-bot`)
+ * into Codex connection-level `config['mcp_servers.<name>']`, child-process `env`,
+ * shell exclusion names (so credentials never leak into model shell commands),
+ * and a hashed fingerprint used by `codex-session-manager.ts` to keep resident
+ * processes warm while the token generation is unchanged and recycle on rotation.
+ *
+ * Consumed by `queryCodex` and Codex session-MCP unit tests.
+ */
+export function buildCodexSessionMcpOptions(
+  extraServers: readonly SessionDynamicMcpServer[] | undefined,
+): {
+  config: Record<string, unknown>;
+  env: NodeJS.ProcessEnv;
+  excludeEnvNames: string[];
+  fingerprint: string;
+} {
+  const config: Record<string, unknown> = {};
+  const env: NodeJS.ProcessEnv = {};
+  const excludeSet = new Set<string>();
+  const canonicalEntries: Array<Record<string, unknown>> = [];
+
+  if (Array.isArray(extraServers)) {
+    for (const extra of extraServers) {
+      const name = extra?.name?.trim();
+      if (!name) {
+        continue;
+      }
+      if (extra.type === 'stdio') {
+        const sortedEnvEntries = extra.env
+          ? Object.entries(extra.env)
+            .filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+            .sort(([a], [b]) => a.localeCompare(b))
+          : [];
+        const envVars: string[] = [];
+        for (const [envName, envValue] of sortedEnvEntries) {
+          env[envName] = envValue;
+          envVars.push(envName);
+          excludeSet.add(envName);
+        }
+        config[`mcp_servers.${name}`] = {
+          command: extra.command,
+          args: [...extra.args],
+          ...(extra.cwd ? { cwd: extra.cwd } : {}),
+          ...(envVars.length > 0 ? { env_vars: envVars } : {}),
+        };
+        canonicalEntries.push({
+          type: 'stdio',
+          name,
+          command: extra.command,
+          args: [...extra.args],
+          cwd: extra.cwd ?? null,
+          env: sortedEnvEntries,
+        });
+      } else if (extra.type === 'http') {
+        const sortedHeaderEntries = Object.entries(extra.headers ?? {}).sort(([a], [b]) => a.localeCompare(b));
+        const headers = Object.fromEntries(sortedHeaderEntries);
+        config[`mcp_servers.${name}`] = {
+          url: extra.url,
+          ...(sortedHeaderEntries.length > 0 ? { http_headers: headers } : {}),
+        };
+        canonicalEntries.push({
+          type: 'http',
+          name,
+          url: extra.url,
+          headers: sortedHeaderEntries,
+        });
+      }
+    }
+  }
+
+  const fingerprint = canonicalEntries.length === 0
+    ? ''
+    : createHash('sha256').update(JSON.stringify(canonicalEntries)).digest('hex');
+
+  return {
+    config,
+    env,
+    excludeEnvNames: [...excludeSet],
+    fingerprint,
+  };
+}
 
 function getTaskMcpCommand(): { command: string; args: string[] } {
   const moduleDirectory = path.dirname(fileURLToPath(import.meta.url));
@@ -905,6 +1001,15 @@ async function queryCodex(
     ? taskContinuationTarget.providerThreadId
     : null;
   const providerSessionId = pinnedProviderThreadId ?? context.resolveProviderSessionId(sessionId);
+  const suppressNotifications = options.suppressNotifications === true;
+  const strictResume = options.strictResume === true;
+  const residentBetweenTurns = options.residentBetweenTurns !== false;
+  if (strictResume && !providerSessionId) {
+    throw new AppError(`Codex strict resume failed: no native thread is bound to "${appSessionId ?? 'unknown'}".`, {
+      code: 'PROVIDER_SESSION_LOST',
+      statusCode: 409,
+    });
+  }
   const resolvedModel = await context.resolveResumeModel(sessionId, model);
   const workingDirectory = typeof taskContinuationTarget?.workingDirectory === 'string'
     ? taskContinuationTarget.workingDirectory
@@ -932,9 +1037,31 @@ async function queryCodex(
   const taskRunToken = typeof taskExecutionContext?.token === 'string'
     ? taskExecutionContext.token
     : '';
+  // The managed execution bridge (user-scope config.toml entry) reads its
+  // caller's session id from the app-server process environment; the engine
+  // passes per-connection env through to the MCP servers it spawns.
+  const executionSessionEnv: NodeJS.ProcessEnv = appSessionId ? {
+    [EXECUTION_SESSION_ENV]: appSessionId,
+  } : {};
+  const extraSessionMcpServers = Array.isArray(options.sessionMcpServers)
+    ? (options.sessionMcpServers as SessionDynamicMcpServer[])
+    : undefined;
+  const dynamicMcpOptions = buildCodexSessionMcpOptions(extraSessionMcpServers);
+  const developerInstructions = typeof options.botSystemPrompt === 'string' && options.botSystemPrompt.trim()
+    ? options.botSystemPrompt.trim()
+    : null;
+
   const taskMcpOptions = taskRunToken
     ? getTaskMcpRuntimeOptions({ token: taskRunToken })
     : null;
+  const hasShortMcpEnv = Boolean(
+    taskMcpOptions
+    || appSessionId
+    || Object.keys(dynamicMcpOptions.env).length > 0,
+  );
+  const effectiveShortMcpEnv = hasShortMcpEnv
+    ? { ...(taskMcpOptions?.env ?? {}), ...executionSessionEnv, ...dynamicMcpOptions.env }
+    : undefined;
   /**
    * The task MCP options of a resident process.
    *
@@ -945,10 +1072,16 @@ async function queryCodex(
    */
   let residentTaskMcpOptions: { config: Record<string, unknown>; env: NodeJS.ProcessEnv } | null = null;
   const createResidentTaskMcpOptions = (generation: number) => {
+    const baseEnv: NodeJS.ProcessEnv = { ...executionSessionEnv, ...dynamicMcpOptions.env };
+    const hasBaseEnv = Object.keys(baseEnv).length > 0;
+    const hasDynamicConfig = Object.keys(dynamicMcpOptions.config).length > 0;
+
     if (!normalizedUserId) {
       console.warn('[Codex] The conversation has no trusted user; the task tools are not available.');
-      residentTaskMcpOptions = null;
-      return null;
+      residentTaskMcpOptions = (hasBaseEnv || hasDynamicConfig)
+        ? { config: { ...dynamicMcpOptions.config }, env: baseEnv }
+        : null;
+      return hasBaseEnv ? { env: baseEnv, credentialToken: undefined } : null;
     }
     const bridge = context.createBridgeCredential?.({
       userId: normalizedUserId,
@@ -958,10 +1091,16 @@ async function queryCodex(
     if (!bridge) {
       // Without a bridge credential the process gets no task tools at all:
       // a per-round capability would outlive the round it belongs to.
-      residentTaskMcpOptions = null;
-      return null;
+      residentTaskMcpOptions = (hasBaseEnv || hasDynamicConfig)
+        ? { config: { ...dynamicMcpOptions.config }, env: baseEnv }
+        : null;
+      return hasBaseEnv ? { env: baseEnv, credentialToken: undefined } : null;
     }
-    residentTaskMcpOptions = getTaskMcpRuntimeOptions({ bridgeToken: bridge.token });
+    const taskOpts = getTaskMcpRuntimeOptions({ bridgeToken: bridge.token });
+    residentTaskMcpOptions = {
+      config: { ...taskOpts.config, ...dynamicMcpOptions.config },
+      env: { ...taskOpts.env, ...baseEnv },
+    };
     return { env: residentTaskMcpOptions.env, credentialToken: bridge.token };
   };
 
@@ -1452,13 +1591,15 @@ async function queryCodex(
         if (turn?.status === 'failed') {
           const message = readCodexFailureMessage({ error: turn.error }) || terminalFailure?.message || 'Turn failed';
           surfaceFailure(message, readCodexReportedTurnId(params) ?? engineTurnId);
-          notifyRunFailed({
-            userId: normalizedUserId,
-            provider: 'codex',
-            sessionId: appSessionId || capturedSessionId || null,
-            sessionName: sessionSummary,
-            error: terminalFailure,
-          });
+          if (!suppressNotifications) {
+            notifyRunFailed({
+              userId: normalizedUserId,
+              provider: 'codex',
+              sessionId: appSessionId || capturedSessionId || null,
+              sessionName: sessionSummary,
+              error: terminalFailure,
+            });
+          }
         }
         if (turn?.status === 'interrupted' && currentSession()?.status !== 'aborted') {
           // Codex ends a usage-limit, shutdown, or engine-internal interrupt
@@ -1475,13 +1616,15 @@ async function queryCodex(
           // an abort carries no cause for a failure row to be named after — a
           // row named after it would claim a join the transcript cannot make.
           surfaceFailure(message);
-          notifyRunFailed({
-            userId: normalizedUserId,
-            provider: 'codex',
-            sessionId: appSessionId || capturedSessionId || null,
-            sessionName: sessionSummary,
-            error: terminalFailure,
-          });
+          if (!suppressNotifications) {
+            notifyRunFailed({
+              userId: normalizedUserId,
+              provider: 'codex',
+              sessionId: appSessionId || capturedSessionId || null,
+              sessionName: sessionSummary,
+              error: terminalFailure,
+            });
+          }
         }
         settle();
         return;
@@ -1638,18 +1781,27 @@ async function queryCodex(
         userId: normalizedUserId,
         nativeThreadId: providerSessionId,
         workingDirectory,
+        dynamicMcpFingerprint: dynamicMcpOptions.fingerprint,
+        developerInstructions,
         env: (generation) => createResidentTaskMcpOptions(generation),
         config: async (openConnection) => {
-          const excludes = residentTaskMcpOptions
+          const needsShellExcludes = Boolean(
+            residentTaskMcpOptions
+            || appSessionId
+            || dynamicMcpOptions.excludeEnvNames.length > 0,
+          );
+          const excludes = needsShellExcludes
             ? await readEffectiveShellEnvironmentExcludes(openConnection, workingDirectory)
             : [];
           return {
             'features.defer_mailbox_preemption': true,
             ...(residentTaskMcpOptions?.config ?? {}),
-            ...(residentTaskMcpOptions ? {
+            ...(needsShellExcludes ? {
               'shell_environment_policy.exclude': [...new Set([
                 ...excludes,
-                TASK_BRIDGE_ENV,
+                ...(residentTaskMcpOptions ? [TASK_BRIDGE_ENV] : []),
+                ...(appSessionId ? MANAGED_SESSION_SHELL_ENV_EXCLUDES : []),
+                ...dynamicMcpOptions.excludeEnvNames,
               ])],
             } : {}),
           };
@@ -1727,9 +1879,14 @@ async function queryCodex(
         onExit: handleProcessExit,
         onRequest: handleRoundRequest,
         onNotification: handleRoundEvent,
-      }, taskMcpOptions ? { env: taskMcpOptions.env } : undefined);
+      }, effectiveShortMcpEnv ? { env: effectiveShortMcpEnv } : undefined);
 
-      const effectiveShellExcludes = taskMcpOptions
+      const needsShortShellExcludes = Boolean(
+        taskMcpOptions
+        || appSessionId
+        || dynamicMcpOptions.excludeEnvNames.length > 0,
+      );
+      const effectiveShellExcludes = needsShortShellExcludes
         ? await readEffectiveShellEnvironmentExcludes(connection, workingDirectory)
         : [];
 
@@ -1741,14 +1898,17 @@ async function queryCodex(
         config: {
           'features.defer_mailbox_preemption': true,
           ...(taskMcpOptions?.config ?? {}),
-          ...(taskMcpOptions ? {
+          ...dynamicMcpOptions.config,
+          ...(needsShortShellExcludes ? {
             'shell_environment_policy.exclude': [...new Set([
               ...effectiveShellExcludes,
-              TASK_API_KEY_ENV,
-              TASK_RUN_CONTEXT_ENV,
+              ...(taskMcpOptions ? [TASK_API_KEY_ENV, TASK_RUN_CONTEXT_ENV] : []),
+              ...(appSessionId ? MANAGED_SESSION_SHELL_ENV_EXCLUDES : []),
+              ...dynamicMcpOptions.excludeEnvNames,
             ])],
           } : {}),
         },
+        ...(developerInstructions ? { developerInstructions } : {}),
         ...(resolvedModel ? { model: resolvedModel } : {}),
       };
       const thread = readObjectRecord(providerSessionId
@@ -1850,7 +2010,7 @@ async function queryCodex(
         actualSessionId: capturedSessionId || sessionId || null,
         exitCode: terminalFailure ? 1 : 0,
       }));
-      if (!terminalFailure) {
+      if (!terminalFailure && !suppressNotifications) {
         notifyRunStopped({
           userId: normalizedUserId,
           provider: 'codex',
@@ -1894,7 +2054,7 @@ async function queryCodex(
         sessionId: capturedSessionId || sessionId || null,
         exitCode: 1,
       }));
-      if (!terminalFailure) {
+      if (!terminalFailure && !suppressNotifications) {
         notifyRunFailed({
           userId: normalizedUserId,
           provider: 'codex',
@@ -1919,7 +2079,10 @@ async function queryCodex(
       if (residentGeneration !== null && residentRoundId) {
         completeCodexResidentRound(residentKey, { generation: residentGeneration, clientUserMessageId: residentRoundId });
       }
-      if (toolOutputParam && residentGeneration !== null) {
+      if ((toolOutputParam || !residentBetweenTurns) && residentGeneration !== null) {
+        if (!residentBetweenTurns && !toolOutputParam) {
+          settleOutstandingAgents();
+        }
         releaseCodexResidentSession(residentKey, { dispose: true, generation: residentGeneration });
       } else if (!appSessionId && residentGeneration !== null) {
         // A run without an app session has no conversation to stay resident
@@ -2057,6 +2220,12 @@ async function askCodexSideQuestion(
 }
 
 export const codexRuntime = {
+  /** Supports strictResume, residentBetweenTurns=false, hasSessionWork, releaseSession, and permission bridging. */
+  supportsTaskExecution: true,
+  /** Separate app-server subprocess per session supports model-invisible per-session HTTP MCP injection. */
+  supportsCoordinator: true,
+  /** Engine resident capacity for the execution scheduler; reread on every scheduler poll. */
+  getExecutionMaxConcurrency: () => residentMaxSessions(),
   run: queryCodex,
   abort: abortCodexSession,
   /**

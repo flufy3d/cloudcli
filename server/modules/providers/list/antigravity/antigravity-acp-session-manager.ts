@@ -23,10 +23,11 @@
  * @module antigravity-acp-session-manager
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 
+import type { SessionDynamicMcpServer } from '@/shared/types.js';
 import { readObjectRecord, readOptionalString, sanitizeLeafDirectoryName } from '@/shared/utils.js';
 
 import { getAntigravityAcpDataRoot, getAntigravityDataRoot } from './antigravity-data-root.js';
@@ -136,7 +137,73 @@ type AcpAcquireOptions = {
   resumeProviderSessionId?: string | null;
   /** Spawns with `--dangerously-skip-permissions` (bypass modes). */
   skipPermissions?: boolean;
+  /** Per-session dynamic MCP servers injected into ACP `session/new` and `session/load`. */
+  sessionMcpServers?: SessionDynamicMcpServer[];
 };
+
+/**
+ * Serializes server-injected per-session dynamic MCP servers into Antigravity
+ * ACP's `mcpServers` array format (coexists with `~/.gemini/config/mcp_config.json`)
+ * and returns a hashed fingerprint for resident process reuse checks.
+ *
+ * Consumed by `AntigravityAcpSessionManager.acquire` and ACP session-manager tests.
+ */
+export function buildAntigravitySessionMcpPayload(
+  extraServers: readonly SessionDynamicMcpServer[] | undefined,
+): {
+  mcpServers: Array<Record<string, unknown>>;
+  fingerprint: string;
+} {
+  const mcpServers: Array<Record<string, unknown>> = [];
+  const canonicalEntries: Array<Record<string, unknown>> = [];
+
+  if (Array.isArray(extraServers)) {
+    for (const extra of extraServers) {
+      const name = extra?.name?.trim();
+      if (!name) {
+        continue;
+      }
+      if (extra.type === 'stdio') {
+        const sortedEnv = Object.entries(extra.env ?? {}).sort(([a], [b]) => a.localeCompare(b));
+        mcpServers.push({
+          name,
+          command: extra.command,
+          args: [...extra.args],
+          ...(extra.cwd ? { cwd: extra.cwd } : {}),
+          env: sortedEnv.map(([envName, value]) => ({ name: envName, value })),
+        });
+        canonicalEntries.push({
+          type: 'stdio',
+          name,
+          command: extra.command,
+          args: [...extra.args],
+          cwd: extra.cwd ?? null,
+          env: sortedEnv,
+        });
+      } else if (extra.type === 'http') {
+        const sortedHeaders = Object.entries(extra.headers ?? {}).sort(([a], [b]) => a.localeCompare(b));
+        mcpServers.push({
+          type: 'http',
+          name,
+          url: extra.url,
+          headers: sortedHeaders.map(([headerName, value]) => ({ name: headerName, value })),
+        });
+        canonicalEntries.push({
+          type: 'http',
+          name,
+          url: extra.url,
+          headers: sortedHeaders,
+        });
+      }
+    }
+  }
+
+  const fingerprint = canonicalEntries.length === 0
+    ? ''
+    : createHash('sha256').update(JSON.stringify(canonicalEntries)).digest('hex');
+
+  return { mcpServers, fingerprint };
+}
 
 type AcpManagerEvents = {
   onSessionExit: (appSessionId: string, info: { code: number | null; signal: NodeJS.Signals | null }, client: AntigravityAcpClient) => void;
@@ -149,13 +216,27 @@ function readIdleRecycleMs(): number {
   return Math.min(minutes * 60_000, 2_147_483_647);
 }
 
+// The managed execution bridge's session-env var, owned by
+// server/modules/execution/execution-managed-mcp.service.ts. A literal here
+// because importing the execution module from providers closes a cycle.
+const EXECUTION_SESSION_ENV = 'CLOUDCLI_EXECUTION_SESSION';
+
+/** Capacity reported by provider-runtime to the execution scheduler. */
+export function readMaxResidentSessions(): number {
+  const raw = Number(process.env.CLOUDCLI_ANTIGRAVITY_ACP_MAX_RESIDENT ?? '4');
+  if (!Number.isFinite(raw) || raw < 1) return 4;
+  return Math.floor(raw);
+}
+
 type ManagedSession = {
   client: AntigravityAcpClient;
   cwd: string;
   skipPermissions: boolean;
+  dynamicMcpFingerprint: string;
   handle?: AcpSessionHandle;
   busy: boolean;
   backgroundCommands: Set<string>;
+  lastUsedAt: number;
   idleTimer?: NodeJS.Timeout;
   cancelTimer?: NodeJS.Timeout;
 };
@@ -164,7 +245,9 @@ type ManagedSession = {
 export class AntigravityAcpSessionManager {
   private readonly sessions = new Map<string, ManagedSession>();
   private readonly opening = new Map<string, AbortController>();
+  private readonly closedAdmissions = new Set<string>();
   private readonly idleMs = readIdleRecycleMs();
+  private readonly maxResident = readMaxResidentSessions();
   private closed = false;
 
   constructor(
@@ -175,20 +258,28 @@ export class AntigravityAcpSessionManager {
   /** Reserves one turn before any asynchronous startup or replacement. */
   async acquire(appSessionId: string, options: AcpAcquireOptions): Promise<AcpSessionHandle> {
     if (this.closed) throw new Error('Antigravity ACP is shutting down');
+    if (this.closedAdmissions.has(appSessionId)) {
+      throw new Error(`Antigravity session ${appSessionId} admission is closed`);
+    }
     const existing = this.sessions.get(appSessionId);
     if (existing?.busy || this.opening.has(appSessionId)) {
       throw new Error(`Antigravity session ${appSessionId} is busy with another turn`);
     }
 
     const skipPermissions = options.skipPermissions === true;
+    const { mcpServers, fingerprint: dynamicMcpFingerprint } = buildAntigravitySessionMcpPayload(options.sessionMcpServers);
     const resumeId = existing?.handle?.sessionId ?? options.resumeProviderSessionId;
     if (existing && !existing.client.isClosed()) {
-      const matching = existing.cwd === options.cwd && existing.skipPermissions === skipPermissions;
+      const matching = existing.cwd === options.cwd
+        && existing.skipPermissions === skipPermissions
+        && existing.dynamicMcpFingerprint === dynamicMcpFingerprint;
+
       if (this.events.hasPendingCards?.(appSessionId)) {
         throw new Error('Antigravity is waiting for a pending card. Answer it before sending another message.');
       }
       if (matching && existing.handle) {
         existing.busy = true;
+        existing.lastUsedAt = Date.now();
         this.clearIdleTimer(existing);
         // Mutated in place: release() matches the handle by identity, and the
         // turn that opened the process has already finished reading it.
@@ -199,6 +290,8 @@ export class AntigravityAcpSessionManager {
         throw new Error('Antigravity cannot change the workspace or startup permissions while background commands are running. Retry after they finish.');
       }
     }
+
+    this.evictIdleSessionsIfOverLimit(appSessionId);
 
     const opening = new AbortController();
     this.opening.set(appSessionId, opening);
@@ -216,10 +309,12 @@ export class AntigravityAcpSessionManager {
         enginePath: this.enginePath,
         args: spawnArgs,
         cwd: options.cwd,
-        env: buildAntigravitySubprocessEnv(),
+        // One process per app session: the managed execution bridge spawned
+        // from agy's own config reads its caller's session id from here.
+        env: { ...buildAntigravitySubprocessEnv(), [EXECUTION_SESSION_ENV]: appSessionId },
         onDiagnostic: (line) => console.debug(`[AntigravityAcp] ${line}`),
       });
-      const session: ManagedSession = { client, cwd: options.cwd, skipPermissions, busy: true, backgroundCommands: new Set() };
+      const session: ManagedSession = { client, cwd: options.cwd, skipPermissions, dynamicMcpFingerprint, busy: true, backgroundCommands: new Set(), lastUsedAt: Date.now() };
       this.sessions.set(appSessionId, session);
       void client.whenExit().then((info) => {
         if (this.sessions.get(appSessionId) !== session) return;
@@ -234,7 +329,7 @@ export class AntigravityAcpSessionManager {
         protocolVersion: 1,
         clientCapabilities: { fs: { readTextFile: true, writeTextFile: true } },
       });
-      const workspace = { cwd: options.cwd, mcpServers: [] };
+      const workspace = { cwd: options.cwd, mcpServers };
       const payload = readObjectRecord(resumeId
         ? await client.request('session/load', { ...workspace, sessionId: resumeId })
         : await client.request('session/new', workspace));
@@ -256,13 +351,67 @@ export class AntigravityAcpSessionManager {
   }
 
   /** Releases a turn only if this exact handle still owns the resident process. */
-  release(appSessionId: string, handle: AcpSessionHandle): void {
+  release(appSessionId: string, handle: AcpSessionHandle, options: { residentBetweenTurns?: boolean } = {}): void {
     const session = this.sessions.get(appSessionId);
     if (!session || session.handle !== handle) return;
     clearTimeout(session.cancelTimer);
     session.cancelTimer = undefined;
     session.busy = false;
+    session.lastUsedAt = Date.now();
+    if (
+      options.residentBetweenTurns === false
+      && session.backgroundCommands.size === 0
+      && !this.events.hasPendingCards?.(appSessionId)
+    ) {
+      this.destroy(appSessionId);
+      return;
+    }
     this.armIdleTimer(appSessionId, session);
+  }
+
+  /** Whether the session still has startup, turn, background-command, or pending-card work. */
+  hasSessionWork(appSessionId: string): boolean {
+    if (this.opening.has(appSessionId)) return true;
+    const session = this.sessions.get(appSessionId);
+    if (!session) return Boolean(this.events.hasPendingCards?.(appSessionId));
+    return session.busy
+      || session.backgroundCommands.size > 0
+      || Boolean(this.events.hasPendingCards?.(appSessionId));
+  }
+
+  /** Blocks new turns for a session until {@link openSessionAdmission} is called. */
+  closeSessionAdmission(appSessionId: string): void {
+    this.closedAdmissions.add(appSessionId);
+  }
+
+  /** Re-enables turns for a session previously closed via {@link closeSessionAdmission}. */
+  openSessionAdmission(appSessionId: string): void {
+    this.closedAdmissions.delete(appSessionId);
+  }
+
+  /** Releases an idle resident process for a session without touching active work. */
+  releaseSession(appSessionId: string): void {
+    const session = this.sessions.get(appSessionId);
+    if (!session || session.busy || session.backgroundCommands.size > 0) return;
+    if (this.events.hasPendingCards?.(appSessionId)) return;
+    this.destroy(appSessionId);
+  }
+
+  private evictIdleSessionsIfOverLimit(exceptAppSessionId: string): void {
+    if (this.sessions.size < this.maxResident) return;
+    const idleCandidates = [...this.sessions.entries()]
+      .filter(([id, session]) => (
+        id !== exceptAppSessionId
+        && !session.busy
+        && session.backgroundCommands.size === 0
+        && !this.events.hasPendingCards?.(id)
+      ))
+      .sort((left, right) => left[1].lastUsedAt - right[1].lastUsedAt);
+    while (this.sessions.size >= this.maxResident && idleCandidates.length > 0) {
+      const [id] = idleCandidates.shift()!;
+      console.info(`[AntigravityAcp] Evicting idle session process ${id} (maxResident=${this.maxResident})`);
+      this.destroy(id);
+    }
   }
 
   /** Cancels a foreground turn or an in-progress acquisition. */

@@ -1,4 +1,5 @@
 import { getConnection } from '@/modules/database/connection.js';
+import { executionsDb } from '@/modules/database/repositories/executions.db.js';
 import { projectsDb } from '@/modules/database/repositories/projects.db.js';
 import type { ClearedContextSegment, SessionForkAncestor, SessionWorktreeInfo } from '@/shared/types.js';
 import { isDefaultProjectDisplayName, normalizeProjectPath } from '@/shared/utils.js';
@@ -32,6 +33,10 @@ type SessionRow = {
   isArchived: number;
   /** 1 when the user pinned the session; sidebar lists order it first. */
   isPinned: number;
+  /** Bound Bot id when this session belongs to a project Bot; NULL for plain sessions. */
+  bot_id: string | null;
+  /** Session-frozen L0 Bot system prompt snapshot for Claude/Codex; cleared on `/clear`. */
+  bot_l0_snapshot: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -42,7 +47,7 @@ type RecentSessionsPage = {
 };
 
 const SESSION_ROW_COLUMNS =
-  'session_id, provider, provider_session_id, project_path, jsonl_path, custom_name, name_locked, model, effort, context_window, permission_mode, forked_from_session_id, worktree_path, worktree_branch, isArchived, isPinned, created_at, updated_at';
+  'session_id, provider, provider_session_id, project_path, jsonl_path, custom_name, name_locked, model, effort, context_window, permission_mode, forked_from_session_id, worktree_path, worktree_branch, isArchived, isPinned, bot_id, bot_l0_snapshot, created_at, updated_at';
 
 /**
  * Archives the project row a session just moved away from, but only when it
@@ -145,12 +150,6 @@ export const sessionsDb = {
     const db = getConnection();
     const createdAtValue = normalizeTimestamp(createdAt);
     const updatedAtValue = normalizeTimestamp(updatedAt);
-    const normalizedProjectPath = normalizeProjectPathForProvider(provider, projectPath);
-
-    // First, ensure the project path is recorded in the projects table,
-    // since it's a foreign key in the sessions table.
-    projectsDb.ensureProjectPath(normalizedProjectPath);
-
     const existing = db
       .prepare(
         `SELECT session_id, project_path FROM sessions
@@ -158,6 +157,14 @@ export const sessionsDb = {
          LIMIT 1`
       )
       .get(providerSessionId, provider) as { session_id: string; project_path: string | null } | undefined;
+
+    // Native transcript paths can point at a worker subdirectory. Keep its registered owner.
+    const task = existing ? executionsDb.getTaskByWorkerSessionId(existing.session_id) : null;
+    const normalizedProjectPath = task?.project_path ?? normalizeProjectPathForProvider(provider, projectPath);
+    if (task) {
+      worktree = task.worktree_path ? { path: task.worktree_path, branch: task.worktree_branch } : null;
+    }
+    projectsDb.ensureProjectPath(normalizedProjectPath);
 
     if (existing) {
       // CASE 意图: 只有时间前进（或旧行无时间戳）的事件才解除归档，防止迟到的
@@ -255,6 +262,7 @@ export const sessionsDb = {
     provider: string,
     projectPath: string,
     customName?: string,
+    worktree?: { path: string; branch: string | null },
   ): string {
     const db = getConnection();
     const normalizedProjectPath = normalizeProjectPathForProvider(provider, projectPath);
@@ -262,9 +270,16 @@ export const sessionsDb = {
     projectsDb.ensureProjectPath(normalizedProjectPath);
 
     db.prepare(
-      `INSERT INTO sessions (session_id, provider, provider_session_id, custom_name, project_path, jsonl_path, isArchived, created_at, updated_at)
-       VALUES (?, ?, NULL, ?, ?, NULL, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
-    ).run(sessionId, provider, customName ?? null, normalizedProjectPath);
+      `INSERT INTO sessions (session_id, provider, provider_session_id, custom_name, project_path, jsonl_path, worktree_path, worktree_branch, isArchived, created_at, updated_at)
+       VALUES (?, ?, NULL, ?, ?, NULL, ?, ?, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
+    ).run(
+      sessionId,
+      provider,
+      customName ?? null,
+      normalizedProjectPath,
+      worktree?.path ?? null,
+      worktree?.branch ?? null,
+    );
 
     return sessionId;
   },
@@ -471,6 +486,7 @@ export const sessionsDb = {
       `UPDATE sessions SET
          provider_session_id = NULL,
          jsonl_path = NULL,
+         bot_l0_snapshot = NULL,
          updated_at = CURRENT_TIMESTAMP
        WHERE session_id = ?`
     ).run(sessionId);
@@ -1167,6 +1183,50 @@ export const sessionsDb = {
          WHERE jsonl_path IS NOT NULL AND jsonl_path <> ''`
       )
       .all() as Array<{ session_id: string; jsonl_path: string }>;
+  },
+
+  /**
+   * Binds or clears a session's owning `bot_id` without altering timestamps or transcript fields.
+   * Clears any frozen `bot_l0_snapshot` when the owning Bot changes.
+   * Used by the Bots module and scheduled-job atomic session initialization.
+   */
+  setSessionBotId(sessionId: string, botId: string | null): void {
+    getConnection()
+      .prepare(
+        `UPDATE sessions
+         SET bot_id = ?,
+             bot_l0_snapshot = CASE WHEN bot_id IS ? THEN bot_l0_snapshot ELSE NULL END
+         WHERE session_id = ?`,
+      )
+      .run(botId, botId, sessionId);
+  },
+
+  /**
+   * Persists or clears the session-frozen L0 Bot system prompt snapshot (used by
+   * Claude/Codex native system-instruction injection so Bot L0 edits only affect
+   * new sessions or sessions after `/clear`).
+   */
+  setSessionBotL0Snapshot(sessionId: string, snapshot: string | null): void {
+    getConnection()
+      .prepare('UPDATE sessions SET bot_l0_snapshot = ? WHERE session_id = ?')
+      .run(snapshot, sessionId);
+  },
+
+  /**
+   * Lists sessions bound to a specific Bot, ordered by most recent activity first.
+   * Used by the Bots module to locate active sessions or display Bot session history.
+   */
+  getSessionsByBotId(botId: string, options: { includeArchived?: boolean } = {}): SessionRow[] {
+    const whereArchive = options.includeArchived ? '' : 'AND isArchived = 0';
+    const rows = getConnection()
+      .prepare(
+        `SELECT ${SESSION_ROW_COLUMNS}
+         FROM sessions
+         WHERE bot_id = ? ${whereArchive}
+         ORDER BY datetime(COALESCE(updated_at, created_at)) DESC, rowid DESC`,
+      )
+      .all(botId) as SessionRow[];
+    return normalizeSessionRows(rows);
   },
 };
 

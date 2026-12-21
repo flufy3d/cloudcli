@@ -2,17 +2,14 @@ import { useTranslation } from 'react-i18next';
 import { Check, Copy, Download, Loader2 } from 'lucide-react';
 import { useContext, lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 
-import { DownloadContext } from '@/shared/context/DownloadContext';
-import { copyTextToClipboard, saveOrShareBlob } from '@/shared/utils';
+import { DownloadContext } from '@/modules/downloads';
+import { copyTextToClipboard, formatViewerDisplayPath, saveOrShareBlob } from '@/shared/utils';
 import { useSignedMedia } from '@/shared/hooks/useSignedMedia';
+import { useTopEscapeLayer } from '@/shared/hooks/useTopEscapeLayer';
 import { authenticatedFetch } from '@/shared/api';
 import type { CodeEditorFile, PreviewKind } from '@/shared/types';
 import { getPreviewMimeType } from '@/modules/code-editor/utils/previewableFile';
-import CodeEditorImageViewer, {
-  MAX_SCALE,
-  MIN_SCALE,
-  type ImageViewerHandle,
-} from '@/modules/code-editor/CodeEditorImageViewer';
+import { UnifiedImageViewer } from '@/shared/ui';
 import type { PdfPageInfo, PdfViewerHandle } from '@/modules/code-editor/CodeEditorPdfViewer';
 
 // pdf.js 体量大：viewer（含 worker）只在真正打开 PDF 时才动态加载；
@@ -25,6 +22,7 @@ type CodeEditorMediaPreviewProps = {
   // DB projectId used to build the raw-content URL; falls back to projectPath
   // for older callers, mirroring useCodeEditorDocument.
   projectId?: string;
+  projectPath?: string;
   isSidebar: boolean;
   isFullscreen: boolean;
   onClose: () => void;
@@ -64,6 +62,7 @@ export default function CodeEditorMediaPreview({
   file,
   kind,
   projectId,
+  projectPath,
   isSidebar,
   isFullscreen,
   onClose,
@@ -82,14 +81,9 @@ export default function CodeEditorMediaPreview({
   // this so a blob from a previously-opened file can never show under the new
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
 
-  /** Imperative ref to invoke zoomIn, zoomOut, and resetZoom on the child image viewer. */
-  const imageViewerRef = useRef<ImageViewerHandle | null>(null);
-
   /** Imperative ref to jump pages on the lazy-loaded PDF viewer. */
   const pdfViewerRef = useRef<PdfViewerHandle | null>(null);
-
-  /** Current image zoom multiplier displayed in the header percentage badge. */
-  const [imageScale, setImageScale] = useState<number>(1);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
 
   const isExternal = Boolean(file.isReadOnlyExternal);
   const sourceKey = `${isExternal ? 'external' : (projectId ?? '')}:${file.path}:${kind}`;
@@ -218,6 +212,46 @@ export default function CodeEditorMediaPreview({
   const currentUrl = usesSignedUrl ? signed.url : url && loadedKey === sourceKey ? url : null;
   const currentError = usesSignedUrl ? (signed.error || (!isExternal && !projectId) ? labels.error : null) : error;
   const currentLoading = usesSignedUrl ? !currentUrl && !currentError : loading;
+  const delegatesToImageViewer = kind === 'image' && !currentLoading && Boolean(currentUrl);
+
+  // Adding aria-modal to the modal shell makes useEditorKeyboardShortcuts yield Escape, so handle top-layer Escape here.
+  useTopEscapeLayer(dialogRef, !isSidebar && !delegatesToImageViewer, onClose);
+
+  // Delegate loaded images straight to UnifiedImageViewer so editor and global previews share one shell.
+  if (delegatesToImageViewer && currentUrl) {
+    return (
+      <UnifiedImageViewer
+        src={currentUrl}
+        alt={file.name}
+        title={file.name}
+        filePath={file.path}
+        projectPath={projectPath}
+        inline={isSidebar}
+        isFullscreen={isFullscreen}
+        onToggleFullscreen={onToggleFullscreen}
+        downloadSource={signed.source}
+        resolveSrc={signed.ensureFresh}
+        onImageError={signed.onError}
+        onImageLoad={signed.onLoad}
+        onClose={onClose}
+        labels={{
+          zoomIn: labels.zoomIn,
+          zoomOut: labels.zoomOut,
+          resetZoom: labels.resetZoom,
+          download: labels.download,
+          downloading: labels.downloading,
+          downloadFailed: labels.downloadFailed,
+          openInNewTab: labels.openInNewTab,
+          fullscreen: labels.fullscreen,
+          exitFullscreen: labels.exitFullscreen,
+          close: labels.close,
+          copyPath: labels.copyPath,
+          pathCopied: labels.pathCopied,
+          loading: labels.loading,
+        }}
+      />
+    );
+  }
 
   // 工作区直接提交来源。仅独立渲染时续签预览票据并读取完整文件。
   const handleDownloadMedia = async () => {
@@ -251,22 +285,11 @@ export default function CodeEditorMediaPreview({
 
   // 路径与复制按钮放头部（与代码编辑器一致），反馈按文件路径区分，2 秒后恢复。
   const pathCopied = copiedPath === file.path;
+  const displayPath = formatViewerDisplayPath(file.path, projectPath);
 
   const renderMedia = () => {
     if (!currentUrl) return null;
     switch (kind) {
-      case 'image':
-        // 路径与复制已在头部：隐藏查看器 footer 的路径行，仅保留尺寸显示。
-        return (
-          <CodeEditorImageViewer
-            src={currentUrl}
-            alt={file.name}
-            hideFooterPath
-            viewerRef={imageViewerRef}
-            onScaleChange={setImageScale}
-            onError={signed.onError} onLoad={signed.onLoad}
-          />
-        );
       case 'pdf':
         // Rendered in-app by pdf.js: the browser's built-in viewer only shows the
         // first page of an iframe-embedded PDF under WebKit, so the other pages
@@ -324,59 +347,8 @@ export default function CodeEditorMediaPreview({
     </div>
   );
 
-  const canZoomOut = imageScale > MIN_SCALE + 0.01;
-  const canZoomIn = imageScale < MAX_SCALE - 0.01;
-
   const headerActions = (
     <div className="flex shrink-0 items-center gap-0.5">
-      {kind === 'image' && currentUrl && (
-        <>
-          <button
-            type="button"
-            disabled={!canZoomOut}
-            onClick={() => imageViewerRef.current?.zoomOut()}
-            className={`flex items-center justify-center rounded-md p-1.5 ${
-              canZoomOut
-                ? 'text-gray-600 hover:bg-gray-100 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-white'
-                : 'cursor-not-allowed text-gray-400 opacity-30 dark:text-gray-600'
-            }`}
-            aria-label={labels.zoomOut ?? 'Zoom out'}
-            title={labels.zoomOut ?? 'Zoom out'}
-          >
-            <svg aria-hidden="true" className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <circle cx="11" cy="11" r="8" strokeWidth={2} />
-              <path strokeLinecap="round" strokeWidth={2} d="M21 21l-4.35-4.35M8 11h6" />
-            </svg>
-          </button>
-          <button
-            type="button"
-            onClick={() => imageViewerRef.current?.resetZoom()}
-            className="rounded px-1.5 py-0.5 font-mono text-xs font-medium text-gray-600 hover:bg-gray-100 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-white"
-            aria-label={labels.resetZoom ?? 'Reset zoom'}
-            title={labels.resetZoom ?? 'Reset zoom'}
-          >
-            {Math.round(imageScale * 100)}%
-          </button>
-          <button
-            type="button"
-            disabled={!canZoomIn}
-            onClick={() => imageViewerRef.current?.zoomIn()}
-            className={`flex items-center justify-center rounded-md p-1.5 ${
-              canZoomIn
-                ? 'text-gray-600 hover:bg-gray-100 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-white'
-                : 'cursor-not-allowed text-gray-400 opacity-30 dark:text-gray-600'
-            }`}
-            aria-label={labels.zoomIn ?? 'Zoom in'}
-            title={labels.zoomIn ?? 'Zoom in'}
-          >
-            <svg aria-hidden="true" className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <circle cx="11" cy="11" r="8" strokeWidth={2} />
-              <path strokeLinecap="round" strokeWidth={2} d="M21 21l-4.35-4.35M11 8v6M8 11h6" />
-            </svg>
-          </button>
-          <div className="mx-1 h-3.5 w-px bg-border/60" />
-        </>
-      )}
       {kind === 'pdf' && currentUrl && pdfPage && (
         <>
           <button
@@ -500,7 +472,7 @@ export default function CodeEditorMediaPreview({
         <div className="min-w-0 shrink">
           <h3 className="truncate text-sm font-medium text-gray-900 dark:text-white">{file.name}</h3>
           <div className="flex min-w-0 items-center gap-1">
-            <p className="truncate text-xs text-gray-500 dark:text-gray-400" title={file.path}>{file.path}</p>
+            <p className="truncate text-xs text-gray-500 dark:text-gray-400" title={file.path}>{displayPath}</p>
             <button
               type="button"
               onClick={() => void handleCopyPath()}
@@ -539,7 +511,18 @@ export default function CodeEditorMediaPreview({
     : 'bg-background shadow-2xl flex flex-col w-full h-full md:rounded-lg md:shadow-2xl md:w-full md:max-w-6xl md:h-[80vh] md:max-h-[80vh]';
 
   return (
-    <div className={containerClassName}>
+    <div
+      ref={dialogRef}
+      role="dialog"
+      aria-modal="true"
+      aria-label={file.name}
+      className={containerClassName}
+      onClick={(event) => {
+        if (!isFullscreen && event.target === event.currentTarget) {
+          onClose();
+        }
+      }}
+    >
       <div className={innerClassName}>
         {header}
         {previewBody}

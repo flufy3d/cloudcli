@@ -1,6 +1,6 @@
 # 前端架构（Frontend）
 
-> 基准：2.11.0 / 2026-10-24（i18n 节 2026-10-29 核对，性能守则第 12 条 2026-11-08 核对，第 13 条 2026-11-09 核对）
+> 基准：2.35.0 / 2026-12-20
 > **核心文档**：改动 `src/shared/**` 或聊天渲染/性能相关代码时**必须同步更新本文**。
 > 普通 bug 修复不动架构的不需要更新（提交时走 `--no-verify`，见 `AGENTS.md`）。
 
@@ -23,6 +23,7 @@ React 18 + TypeScript + Vite 7（`vite.config.js`，别名 `@` → `src/`，`@sh
 | `ProjectsStateContext` | `src/modules/project-workspace/context/ProjectsStateContext.tsx` | 项目/会话列表（消费 `session_upserted` 等侧边栏 WS 帧） |
 | `PermissionContext` | `src/modules/chat/context/PermissionContext.tsx` | 聊天权限批准 |
 | `PluginsContext` | `src/modules/plugins/context/PluginsContext.tsx` | 插件 |
+| `DownloadContext` | `src/modules/downloads/context/DownloadContext.ts` | 下载请求入口 `(source, name)`；下载模块所有，共享查看器与各业务入口经 `@/modules/downloads` barrel 消费 |
 
 聊天消息**不走 Context**：走 `SessionTimelineStore`（框架无关）+ `useSessionStore` 适配器，见 [chat.md](./chat.md) 的四层结构。
 
@@ -50,7 +51,8 @@ composer 的定时卡片同样不走 Context，也不是实时状态：`useSched
 
 - **能力/目录的唯一来源是后端**：`useProviderCapabilities`（`GET /api/providers/capabilities`，模块级缓存 + 失败按 2s/8s 退避重试后仍失败才回退，因为 `/compact` 这类能力项只靠这一次请求）+ `useChatProviderState`（`GET /api/providers/<p>/models` 拉统一模型目录，合成 `providerModelCatalog`；带 `FALLBACK` 的替身目录先展示，再按 5s/15s/30s/60s 后台重拉直到拿到真实目录，期间不覆盖 localStorage 里已选但替身目录中没有的模型）。
 - **回退镜像**：`src/shared/providerCatalogFallback.ts` 只用于首屏与请求失败兜底，由 parity 测试钉住与后端一致；**其 key 顺序是全应用引擎规范顺序**（一处改动不要在别处另排顺序）。
-- 本地选择持久化为 `<provider>-model` / `<provider>-effort`（`useChatProviderState` 直接读写 localStorage，设备本地，不经 preference store）。
+- 共享模型选择器由调用方传入当前选项和保存失败状态（`modelSaveFailed`）。菜单区分保存失败与模型目录加载失败，聊天会话的保存与回滚由 [聊天状态层](./chat.md#模型选择与分组呈现composermodelmenu) 处理。
+- 本地选择持久化为 `<provider>-model` / `<provider>-effort`（`useChatProviderState` 直接读写 localStorage，设备本地，不经 preference store）；共享选择器 `src/shared/ui/ComposerModelMenu.tsx` 完全按当前模型目录的 `effortOptions` 动态投影推理深度分段条与执行模式卡片，不按引擎名写分支，并按 `scopeKey + model` 隔离执行模式回退深度，配合 `useComposerMenuAnchor` 在桌面短上沿空间自动向下翻转及整层滚动兜底。
 - 引擎外观：`src/shared/providerDisplay.ts`（显示名）、`src/shared/ui/LLMProviderLogo.tsx`（Logo）。
 - 新增引擎的前端步骤见 [providers.md](./providers.md) 第六步——composer 不写 provider 分支，一切按能力矩阵渲染（slash 菜单同理：`/compact` 仅在 `supportsCompaction` 为真时出现，它和技能一样作为消息文本发出；编辑横幅的「文件会不会一并还原」也按 `editRevertsFiles` 切换文案，见 [providers.md](./providers.md) 的编辑段）。
 - **上下文占用展示**：`tokenBudget`（WS `token_budget` 指令 / 历史页 `tokenUsage`）喂 composer 与 `/cost` 弹窗，每个视口只画一条占用进度条。桌面（`sm` 以上）是顶沿细进度条 `ContextUsageBar`（`<60%` 绿 / `60–84%` 黄 / `≥85%` 红）加工具行徽章 `TokenUsageSummary`（K 数与百分比），二者读同一份 `readContextUsage`（`src/modules/chat/utils/contextUsage.ts`；引擎自报 `percentage` 优先，否则 `used/total`），点击都开 `/cost`。手机不画顶沿细条（`hidden sm:block`），由输入区与工具行之间的 `ComposerUsageStatusLine`（读 `readTokenUsageTotals`）显示「已用 / 窗口」数字和兼作分隔线的通栏进度条（`≥70%` 琥珀、`≥90%` 红）；该行纯展示，明细入口是工具行的用量图标按钮。没有窗口时进度条与状态行都不画；徽章在整份读数缺失时才不画（快照全 0，或刚压缩且没有摘要大小）。刚压缩时引擎还没有 token 数，徽章改用 `summaryBytes`（压缩摘要的 UTF-8 字节数）显示 "9.4KB"，占用条不画。字段语义与来源见 [providers.md](./providers.md)，前端不按引擎分支；`cumulativeUsage`（会话累计）只在 `/cost` 详情里单列。
@@ -208,8 +210,24 @@ HTML、PDF 导出通过 assets API 顺序读取引用的资源并内嵌 data URL
 
 上传前本地预览、导出嵌入图片以及 PDF 预览保留各自的 Blob 生命周期；编辑器里的音视频预览不走 Blob，由签名 URL 直读。媒体 URL 不持久化；注销不能清除已下载的媒体字节。
 
-全屏查看器与编辑器图片预览共用 `ImageViewerSurface` 的底部信息栏。分辨率来自浏览器解码后的 `naturalWidth`、`naturalHeight`，按图片源隔离，缩放不改变它。入口单独传入原始路径，信息栏不把临时签名地址当文件路径；复制复用公共剪贴板工具，路径保留手动选择能力。
+全站图片预览（聊天、Markdown 预览、流程图、文件树、下载管理与代码编辑器）统一使用 `UnifiedImageViewer` 的主题化外壳（`bg-background`），支持弹窗（`createPortal`、`z-[9999]`、桌面居中/可全屏）与编辑器侧栏 `inline` 两种挂载方式。头部展示文件名、精简路径、复制按钮和统一工具栏（缩放、下载、非 SVG/非 `data:` 新标签页打开、桌面弹窗全屏、关闭）；`ImageViewerSurface` 以 `hideFooterPath` 仅在底部保留分辨率行。分辨率来自浏览器解码后的 `naturalWidth`、`naturalHeight`，按图片源隔离，缩放不改变它。入口单独传入原始路径与 `projectPath`，不把临时签名地址、`blob:` 或 `data:` 当文件路径；代码编辑器、音视频/PDF 预览与图片查看器头部共用 `formatViewerDisplayPath` 精简展示（项目内显示相对路径、段数 ≥ 4 时同样按「首段/…/末2级」折叠；项目外本地路径折算家目录，段数 ≥ 4 折叠；远程 URL 去协议，段数 ≥ 3 折叠），悬停 `title`、复制按钮写入内容及复制失败状态条始终保持完整原始路径。
 
 聊天正文的图片地址识别共用 `isImageReference`，仅判断明确图片扩展名及可用的地址形式，不读取文件；本地权限仍由图片签名入口校验。
 
 聊天 Markdown 的本地文件、目录链接由聊天模块私有的 `usePathExists` 挂载时经 file-tree 批量存在性接口探测（转录已虚拟化，挂载行即贴近视口）；明确不存在或不可读的判定渲染为不可点的普通文字，其余保持可点。探测只缓存成功结果，失败结果不缓存，账号切换使缓存失效。
+
+## 多代理编排监管（`src/modules/executions/`）
+
+- API 与类型集中放在 `src/shared/api.ts`（`api.executions.*`）和 `src/shared/types.ts`（全部使用 `type`）；`execution_tasks_changed` 轻量信号已纳入 `shared/protocol/{chatEvents,frames,frameNarrowing}.ts`，在 `SessionTimelineStore` 与 `useProjectsState` 中作为非时间线信号转发为 `executionTasksChanged` 窗口事件。
+- `ExecutionTaskStrip` 挂载在总控会话输入框上方，显示活跃、近期失败或中断、工作树未清理的 Worker，终态按总控、任务和更新时间在本机收起（含 `waiting_approval` 高亮、点击跳转、停止按钮）以及崩溃重启后滞留的 `needs_review` 回调（`重投 / 忽略`）。
+- 侧栏 `buildProjectSessionTree` 除同引擎 `forkedFromSessionId` 外，还按 `orchestrationParentSessionId` 将跨引擎 worker 折叠挂在总控会话下。
+- `useExecutionEnabled` 在设置保存后刷新工作区标签页。开启时 `ExecutionsPanel` 按项目展示任务和审批；面板没有手动派发表单，派发由总控模型或外部编排器经 MCP / REST 完成，面板只在已结束、已确认停止且工作树还在的任务卡上提供续跑输入（能力接口只由设置页的引擎徽章使用）。关闭后隐藏项目编排页。侧边栏的 `ExecutionHub` 共用一份全项目任务列表来计算待审批角标和筛选任务，复用 `ExecutionTaskPanel` 处理已有任务，始终不提供派发和续跑。设置仅保留总开关、初始化脚本开关、全局并发和单轮超时。任务卡提供「移除记录」，面板提供批量「清除已结束记录」，可否移除由服务端判定（见 [providers.md](./providers.md)「本机执行 MCP」）。
+
+任务摘要中的提交数与未提交文件数允许为 `null`，表示 Git 状态未知，界面不能显示为零。
+
+## 多实例 Bot 前端体验（`src/modules/bots/`）
+
+- **集中契约与 API**：全部 Bot 类型与常量位于 `src/shared/types.ts`（`BotSummary`、`BotWorkingState`、`BotMemoryInspectRecord`、`BotContextBadge` 等）和 `src/shared/constants.ts`（`BOT_WORKING_STATE_MAX_BYTES`、`BOT_SOUL_PROMPT_MAX_CHARS`、`BOT_COORDINATOR_PROVIDERS`、`BOTS_CHANGED_EVENT`），API 客户端集中于 `src/shared/api.ts`（`api.bots.*` 与 `api.scheduledJobs` 的 `botId` 参数）；三语命名空间 `bots` 在 `src/modules/i18n/config.ts` 与 `locales/{en,zh-CN,zh-TW}/bots.json` 同步登记。
+- **左侧独立导航列表（`SidebarBotsList`）**：`SidebarModeTabs` 扩展 `SidebarSearchMode` 新增一等模式 `bots`（`[ 项目 | Bots | 对话 | 运行中 | 归档 ]`，右侧工作区顶栏 5 个 Tab 保持不变）。列表支持跨项目或按当前项目筛选、包含已归档开关、搜索过滤、按项目分组展示 Bot 卡片（状态、默认引擎、L1 阻塞/主线摘要与定时任务数）、展开其绑定会话树并一键打开/新建绑定会话；普通「项目」列表中的 Bot 会话行亦展示轻量 Bot 图标徽章。
+- **聊天融合与右侧停靠工作台（`BotSessionBar` + `BotMemoryPanel`）**：`useProjectsState` 在深链与实时 `session_upserted` 合并中保留 `botId`；`ChatInterface` 在 Bot 会话顶部挂载 `BotSessionBar`（身份徽章、权限上限、停用/归档只读提示与一键恢复、配置弹窗与工作台切换），右侧并排停靠 `BotMemoryPanel`（窄屏自动切为遮罩抽屉），提供 L1 工作台编辑（`TextEncoder` 精确计算 2048 Bytes 进度条）与 L2/L3 记忆账本检索/层级与分类筛选/含已失效审计/来源会话跳转/标失效与原子重建索引；`useChatMessages` 与 `MessageComponent` 消费后端剥离的 `NormalizedMessage.botContextBadge`。
+- **安全护栏**：`BotFormModal` 默认审批档 `default`，开启 `bypassPermissions` 需显式勾选确认（说明 Worker 权限传导风险），修改 L0 角色说明或标失效记忆后明确提示已有会话需 `/clear` 或新开会话生效；`ProjectDeleteBotsWarning` 在 `SidebarModals` 的项目删除确认框中列出将被永久删除的 Bot 与记忆账本。

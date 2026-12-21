@@ -1,8 +1,10 @@
+import type { i18n as I18n } from 'i18next';
 import { clsx, type ClassValue } from 'clsx';
 import { defaultUrlTransform } from 'react-markdown';
 import { twMerge } from 'tailwind-merge';
 
-import type { ChatAttachment, Project, ProjectSession, QuickSettingsTab, SlashCommand } from '@/shared/types';
+import { ESCAPE_LAYER_SELECTOR, PLUGIN_TRANSLATION_KEYS } from '@/shared/constants';
+import type { ChatAttachment, Plugin, Project, ProjectSession, ProviderModelOption, QuickSettingsTab, SlashCommand } from '@/shared/types';
 
 //----------------- DEPLOYMENT MODE ------------
 
@@ -758,6 +760,21 @@ export function createClientRequestId(): string {
   return `submit-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+/** Generates a v4 UUID for ids that must keep the standard 36-char shape. */
+export function randomUuid(): string {
+  // Non-secure contexts (plain-HTTP LAN access) have no crypto.randomUUID.
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  // getRandomValues exists in every engine that has crypto, secure or not;
+  // keep the v4 shape so downloads' OPFS cleanup can still match temp names.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 // ---------------------------
 
 //----------------- CHAT ATTACHMENTS ------------
@@ -872,3 +889,183 @@ export const fileReferenceFromMarkdownHref = (href?: string): string | undefined
   return decodeFileHref(href);
 };
 
+//----------------- PLUGIN LOCALIZATION ------------
+
+/** Resolves the settings card text and workspace tab label from the same plugin translation. */
+export function getLocalizedPluginText(
+  plugin: Pick<Plugin, 'name' | 'displayName' | 'description'>,
+  i18n: Pick<I18n, 'resolvedLanguage' | 'language' | 'getFixedT'>,
+) {
+  const { displayName, description } = plugin;
+  const locale = i18n.resolvedLanguage ?? i18n.language;
+  if (locale === 'en' || !Object.prototype.hasOwnProperty.call(PLUGIN_TRANSLATION_KEYS, plugin.name)) {
+    return { name: displayName, description };
+  }
+
+  const translationKey = PLUGIN_TRANSLATION_KEYS[plugin.name as keyof typeof PLUGIN_TRANSLATION_KEYS];
+  const t = i18n.getFixedT(locale, 'settings', `pluginSettings.${translationKey}`);
+  return {
+    name: t('name', { defaultValue: displayName, fallbackLng: false }),
+    description: t('description', { defaultValue: description, fallbackLng: false }),
+  };
+}
+
+// ---------------------------
+
+//----------------- IMAGE VIEWER ------------
+
+const HOME_DIR_PATTERN = /^(?:~|(?:\/(?:Users|home)|[a-zA-Z]:\/[Uu]sers)\/[^/]+)(?:\/(.*))?$/;
+const WINDOWS_DRIVE_PATTERN = /^([a-zA-Z]:)(?:\/(.*))?$/;
+
+function abbreviateAnchoredSegments(anchor: string, segments: string[], foldFromLength: number): string {
+  if (segments.length === 0) {
+    if (anchor === '') return '/';
+    if (anchor === '~') return '~';
+    return anchor.endsWith(':') ? `${anchor}/` : anchor;
+  }
+  const prefix = anchor === '' ? '/' : `${anchor}/`;
+  if (segments.length < foldFromLength) {
+    return `${prefix}${segments.join('/')}`;
+  }
+  if (foldFromLength === 3) {
+    return `${anchor}/…/${segments.slice(-2).join('/')}`;
+  }
+  return `${prefix}${segments[0]}/…/${segments.slice(-2).join('/')}`;
+}
+
+/** Folds project-relative segments the way external paths fold: four or more render as `<first>/…/<last-2>`. */
+function abbreviateRelativeSegments(segments: string[]): string {
+  if (segments.length === 0) {
+    return '.';
+  }
+  if (segments.length < 4) {
+    return segments.join('/');
+  }
+  return `${segments[0]}/…/${segments.slice(-2).join('/')}`;
+}
+
+/**
+ * Formats a file path or remote URL for compact viewer headers while callers
+ * retain the full original value for `title` tooltips and clipboard copy.
+ * Paths inside `projectPath` render relative to the project, folding deep
+ * relative paths to `<first>/…/<last-2>`; external local paths collapse home
+ * prefixes to `~` and fold deep segments the same way; remote URLs drop
+ * protocol/query/hash and fold deep paths to `<host>/…/<last-2>`.
+ */
+export function formatViewerDisplayPath(filePath: string, projectPath?: string | null): string {
+  const trimmed = filePath.trim();
+  if (!trimmed) return '';
+
+  if (/^(https?:\/\/|\/\/)/i.test(trimmed)) {
+    try {
+      const url = new URL(trimmed.startsWith('//') ? `https:${trimmed}` : trimmed);
+      if (url.host) {
+        const segments = url.pathname.split('/').filter(Boolean);
+        return abbreviateAnchoredSegments(url.host, segments, 3);
+      }
+    } catch {
+      // Fall through to local path formatting if the string is not a valid URL.
+    }
+  }
+
+  const normalized = trimmed.replace(/\\/g, '/').replace(/\/+/g, '/');
+  const withoutTrailing = normalized.length > 1 && !/^[a-zA-Z]:\/$/.test(normalized)
+    ? normalized.replace(/\/+$/, '')
+    : normalized;
+  const isWindowsAbs = /^[a-zA-Z]:(?:\/|$)/.test(withoutTrailing);
+  const isPosixAbs = withoutTrailing.startsWith('/');
+  const isHomeRelative = withoutTrailing === '~' || withoutTrailing.startsWith('~/');
+
+  // Relative paths already belong to the active project.
+  if (!isWindowsAbs && !isPosixAbs && !isHomeRelative) {
+    const stripped = withoutTrailing.replace(/^(?:\.\/)+/, '');
+    return abbreviateRelativeSegments(stripped.split('/').filter(Boolean));
+  }
+
+  // Match the active project root before home-directory folding so project files under `/Users/...` stay relative.
+  if (projectPath) {
+    const normalizedProject = projectPath.trim().replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/+$/, '');
+    if (normalizedProject) {
+      const comparablePath = isWindowsAbs ? withoutTrailing.toLowerCase() : withoutTrailing;
+      const comparableProject = isWindowsAbs ? normalizedProject.toLowerCase() : normalizedProject;
+      if (comparablePath === comparableProject) return '.';
+      if (comparablePath.startsWith(`${comparableProject}/`)) {
+        return abbreviateRelativeSegments(
+          withoutTrailing.slice(normalizedProject.length + 1).split('/').filter(Boolean),
+        );
+      }
+    }
+  }
+
+  const homeMatch = withoutTrailing.match(HOME_DIR_PATTERN);
+  if (homeMatch) {
+    const segments = (homeMatch[1] ?? '').split('/').filter(Boolean);
+    return abbreviateAnchoredSegments('~', segments, 4);
+  }
+
+  const driveMatch = withoutTrailing.match(WINDOWS_DRIVE_PATTERN);
+  if (driveMatch) {
+    const segments = (driveMatch[2] ?? '').split('/').filter(Boolean);
+    return abbreviateAnchoredSegments(driveMatch[1], segments, 4);
+  }
+
+  const segments = withoutTrailing.slice(1).split('/').filter(Boolean);
+  return abbreviateAnchoredSegments('', segments, 4);
+}
+
+/** Resolves a safe user-facing path for image viewers, hiding signed media URLs and embedded data/blob URLs. */
+export function resolveImageDisplayPath(src: string, filePath?: string): string | undefined {
+  if (filePath) return filePath;
+  if (!/^(https?:\/\/|\/\/)/i.test(src)) return undefined;
+  try {
+    return new URL(src, window.location.href).pathname.startsWith('/api/media/') ? undefined : src;
+  } catch {
+    return undefined;
+  }
+}
+
+// ---------------------------
+
+//----------------- ESCAPE LAYERS ------------
+
+/** Returns true when `element` is the topmost Escape-dismissible layer, ignoring earlier siblings so self `aria-modal` never blocks itself. */
+export function isTopEscapeLayer(element: HTMLElement | null): boolean {
+  if (!element) return false;
+  for (const layer of document.querySelectorAll(ESCAPE_LAYER_SELECTOR)) {
+    if (layer === element) continue;
+    if (
+      element.contains(layer) ||
+      Boolean(element.compareDocumentPosition(layer) & Node.DOCUMENT_POSITION_FOLLOWING)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// ---------------------------
+
+// ---------------------------
+
+//----------------- PROVIDER MODEL LOOKUP ------------
+
+const ONE_MILLION_CONTEXT_SUFFIX = '[1m]';
+
+/**
+ * The catalog entry a saved model choice stands for: the exact id, or the base entry for a
+ * 1M alias such as `opus[1m]`. Claude Code dropped its separate 1M entries once its base
+ * aliases ran at 1M context (measured on 2.1.303: `opus` and `opus[1m]` both report a
+ * 1,000,000-token window), so an old saved choice maps onto its base model without loss.
+ * Used by chat's provider state (saved choices, effort tiers) and its model menu.
+ */
+export const findCatalogModelOption = (
+  options: readonly ProviderModelOption[],
+  model: string | null | undefined,
+): ProviderModelOption | null => {
+  if (!model) return null;
+  const exact = options.find((option) => option.value === model);
+  if (exact) return exact;
+  if (!model.endsWith(ONE_MILLION_CONTEXT_SUFFIX)) return null;
+  const base = model.slice(0, -ONE_MILLION_CONTEXT_SUFFIX.length);
+  return options.find((option) => option.value === base) ?? null;
+};

@@ -20,6 +20,8 @@
 export { ActionMenu } from '@/shared/ui/ActionMenu';
 export { Badge } from '@/shared/ui/Badge';
 export { Button, buttonVariants } from '@/shared/ui/Button';
+export { useConfirmDialog } from '@/shared/ui/ConfirmDialog';
+export type { ConfirmOptions } from '@/shared/ui/ConfirmDialog';
 export { Card, CardHeader, CardTitle, CardContent, CardFooter } from '@/shared/ui/Card';
 export { Collapsible, CollapsibleTrigger, CollapsibleContent } from '@/shared/ui/Collapsible';
 export { Command, CommandInput, CommandList, CommandEmpty, CommandGroup, CommandItem } from '@/shared/ui/Command';
@@ -32,4 +34,4 @@ export { ScrollArea } from '@/shared/ui/ScrollArea';
 export { Shimmer } from '@/shared/ui/Shimmer';
 export { Tooltip } from '@/shared/ui/Tooltip';
 export { ImageViewerSurface } from '@/shared/ui/ImageViewerSurface';
-export { UnifiedImageViewer } from '@/shared/ui/UnifiedImageViewer';
+export { ImageViewerModalShell, UnifiedImageViewer } from '@/shared/ui/UnifiedImageViewer';

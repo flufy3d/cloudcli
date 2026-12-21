@@ -2,6 +2,7 @@ import { type ReactNode, useState } from 'react';
 import { Activity, Archive, ChevronDown, ChevronRight, Folder, MessageSquare, RotateCcw, Search, Trash2 } from 'lucide-react';
 import type { TFunction } from 'i18next';
 
+import { SidebarBotsList } from '@/modules/bots';
 import { LLMProviderLogo, ScrollArea } from '@/shared/ui';
 import { APP_VERSION } from '@/shared/constants';
 import type { ArchivedProjectListItem, ArchivedSessionListItem, ConversationSearchResults, Project, RecentConversationListItem, SearchProgress, SessionWithProvider, SidebarProjectListProps, SidebarSearchMode, SystemUpdateStatus } from '@/shared/types';
@@ -148,6 +149,7 @@ type SidebarContentProps = {
   // Conversation result clicks pass back the DB projectId (or null when the
   // server couldn't resolve it). Consumers must handle the null case.
   onConversationResultClick: (projectId: string | null, sessionId: string, provider: string, messageTimestamp?: string | null, messageSnippet?: string | null) => void;
+  onOpenBotSession?: (project: Project, session: SessionWithProvider) => void;
   onRefresh: () => void;
   isRefreshing: boolean;
   onCreateProject: () => void;
@@ -195,6 +197,7 @@ export default function SidebarContent({
   onRestoreArchivedSession,
   onDeleteArchivedSession,
   onConversationResultClick,
+  onOpenBotSession,
   onRefresh,
   isRefreshing,
   onCreateProject,
@@ -426,6 +429,16 @@ export default function SidebarContent({
               )}
             </div>
           ) : null
+        ) : searchMode === 'bots' ? (
+          <SidebarBotsList
+            projects={projects}
+            selectedProject={projectListProps.selectedProject}
+            selectedSession={projectListProps.selectedSession}
+            searchFilter={searchFilter}
+            activeSessions={projectListProps.activeSessions}
+            onOpenBotSession={onOpenBotSession ?? (() => {})}
+            onProjectsRefresh={onRefresh}
+          />
         ) : searchMode === 'conversations' ? (
           <SidebarRecentConversations
             conversations={recentConversations}

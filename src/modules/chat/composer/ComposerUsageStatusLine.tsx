@@ -1,6 +1,8 @@
 import { memo } from 'react';
+import { useTranslation } from 'react-i18next';
 
 import { formatTokenCount, readTokenUsageTotals } from '@/modules/chat/composer/tokenUsage';
+import { formatByteSize, readCompactionSummaryBytes } from '@/modules/chat/utils/contextUsage';
 
 // Occupancy past these ratios turns the bar and numbers amber, then red; the
 // composer carried no usage thresholds before this line.
@@ -12,17 +14,34 @@ type ComposerUsageStatusLineProps = {
 };
 
 /**
- * Rendered by chat's ChatComposer as the mobile composer's persistent
- * context-usage status line: "198K / 1.0M" right-aligned above a full-width
+ * Rendered by chat's ChatComposer as the composer's persistent context-usage
+ * status line on every breakpoint (2026-12-21: the desktop numeric chip folded
+ * into this one shared line): "198K / 1.0M" right-aligned above a full-width
  * usage bar that doubles as the divider between the textarea and the footer
  * tools (ChatComposer drops the footer's border-t while this renders, so the
  * reading never adds a second rule). A passive reading: the full-width bar
  * sat right above the footer tools and a tap target there was constantly
  * mis-hit on phones, so the token breakdown moved to the footer's usage
  * button (ChatComposer).
+ *
+ * Right after a compaction the engine has no occupancy to report, but the
+ * summary that replaced the conversation has a size: the line then reads that
+ * size, without a bar, because a size has no window to be measured against.
  */
 function ComposerUsageStatusLine({ tokenBudget }: ComposerUsageStatusLineProps) {
+  const { t } = useTranslation('chat');
   const { usedTokens, contextWindow } = readTokenUsageTotals(tokenBudget);
+  const summaryBytes = readCompactionSummaryBytes(tokenBudget);
+  if (usedTokens <= 0 && summaryBytes > 0) {
+    return (
+      <div className="flex w-full justify-end px-3 pb-1.5">
+        <span className="shrink-0 text-[11px] tabular-nums leading-none text-muted-foreground">
+          {t('misc.compactedSummarySize', { size: formatByteSize(summaryBytes) })}
+        </span>
+      </div>
+    );
+  }
+
   // Without a known window there is nothing to measure against, so the line
   // vanishes instead of reading 0 / 0.
   if (contextWindow <= 0) {

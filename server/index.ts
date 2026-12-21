@@ -18,6 +18,7 @@ import {
     providerRuntimeService,
     sessionsAutoArchiveService,
     sessionsStorageCleanupService,
+    setSessionInvalidationHook,
     setSessionWorktreeHomeResolver,
     closeClaudeResidentSessions,
     closeCodexResidentSessions,
@@ -26,7 +27,13 @@ import {
     closeAntigravityAcpSessions,
     shutdownZCodeRuntime,
 } from '@/modules/providers/index.js';
-import { chatRunRegistry, createWebSocketServer } from '@/modules/websocket/index.js';
+import {
+    broadcastExecutionTasksChanged,
+    chatRunRegistry,
+    createWebSocketServer,
+    setBotSessionTurnHook,
+    setExecutionSessionHook,
+} from '@/modules/websocket/index.js';
 
 import { getConnectableHost } from '../shared/networkHosts.js';
 
@@ -42,10 +49,20 @@ import {
 } from './modules/auth/index.js';
 import { commandsRoutes } from './modules/commands/index.js';
 import { settingsRoutes } from './modules/settings/index.js';
-import { createAppBrandingService, createSystemModule } from './modules/system/index.js';
-import { createExecutionModule } from './modules/execution/index.js';
+import { createAppBrandingService, createSystemModule, keepAwakeService } from './modules/system/index.js';
+import {
+    createExecutionModule,
+    syncManagedMcpRegistration,
+} from './modules/execution/index.js';
 import { createAgentModule } from './modules/agent/index.js';
+import {
+    botsRoutes,
+    botsService,
+    createBotsRuntime,
+    setBotDeactivationHook,
+} from './modules/bots/index.js';
 import projectModuleRoutes from './modules/projects/projects.routes.js';
+import { setProjectDeleteLifecycleHook } from './modules/projects/index.js';
 import notificationRoutes from './modules/notifications/notifications.routes.js';
 import { userRoutes } from './modules/user/index.js';
 import {
@@ -67,6 +84,7 @@ import {
     scheduledJobsMcpRoutes,
     scheduledJobsRoutes,
     scheduledJobsSettingsService,
+    setScheduledJobBotHook,
 } from './modules/scheduled-jobs/index.js';
 import { assetsRoutes } from './modules/assets/index.js';
 import { mediaRoutes } from './modules/media/index.js';
@@ -285,8 +303,31 @@ app.get('/health', (req, res) => {
 // authentication.
 app.use('/api/tasks', parsePublicBody, taskBridgeRouter);
 
-// 本机执行使用显式配置的专用令牌，单独校验鉴权。
-app.use('/mcp/execution', parsePublicBody, createExecutionModule().router);
+// 多实例 Bot 运行态：按会话签发内存态不透明 Bearer 令牌、单 Bot 互斥与 `/mcp/bots` 工具面。
+const botsRuntime = createBotsRuntime({
+    isSessionBusy: (sessionId) => (
+        chatRunRegistry.isProcessing(sessionId)
+        || providerRuntimeService.hasSessionWork(sessionId)
+        || providerRuntimeService.hasBackgroundWork(sessionId)
+    ),
+    abortSessionRun: (provider, sessionId) => providerRuntimeService.abort(provider, sessionId),
+});
+setBotDeactivationHook((botId, reason) => botsRuntime.onBotDeactivated(botId, reason));
+setProjectDeleteLifecycleHook(botsService.createProjectDeleteLifecycleHook());
+setSessionInvalidationHook((sessionId, reason) => botsRuntime.onSessionInvalidated(sessionId, reason));
+setBotSessionTurnHook((input) => botsRuntime.prepareSessionTurn(input));
+setScheduledJobBotHook(botsRuntime.scheduledJobBotHook);
+app.use('/mcp/bots', parsePublicBody, botsRuntime.mcpRouter);
+
+// 本机执行使用显式配置的专用令牌或内存态会话令牌，单独校验鉴权。
+const executionModule = createExecutionModule({
+    isBotBusy: (sessionId) => botsRuntime.isSessionBotBusy(sessionId),
+    onTasksChanged: (coordinatorSessionId, taskId) => {
+        broadcastExecutionTasksChanged(coordinatorSessionId, taskId);
+    },
+});
+setExecutionSessionHook((sessionId, prompt) => executionModule.beforeInteractiveSend(sessionId, prompt));
+app.use('/mcp/execution', parsePublicBody, executionModule.router);
 
 // 图片票据只授权单个资源；签发入口仍受 API key 和登录检查保护。
 app.use('/api/media', parsePublicBody, mediaRoutes.signed);
@@ -307,6 +348,9 @@ app.use('/api/diagnostics', authenticateToken, parseAuthenticatedBody, diagnosti
 // Projects API Routes (protected)
 app.use('/api/projects', authenticateToken, parseAuthenticatedBody, projectModuleRoutes);
 
+// Multi-instance Bots REST API Routes (protected)
+app.use('/api/bots', authenticateToken, parseAuthenticatedBody, botsRoutes);
+
 // Chat attachment upload/serving (global ~/.cloudcli/assets store, protected)
 app.use('/api/assets', authenticateToken, parseAuthenticatedBody, assetsRoutes);
 
@@ -318,6 +362,10 @@ app.use('/api/worktrees', authenticateToken, parseAuthenticatedBody, worktreesRo
 
 // Commands API Routes (protected)
 app.use('/api/commands', authenticateToken, parseAuthenticatedBody, commandsRoutes);
+
+// Unified execution orchestration REST API & settings (protected)
+app.use('/api/executions', authenticateToken, parseAuthenticatedBody, executionModule.restRouter);
+app.use('/api/settings/execution', authenticateToken, parseAuthenticatedBody, executionModule.settingsRouter);
 
 // Settings API Routes (protected)
 app.use('/api/settings', authenticateToken, parseAuthenticatedBody, settingsRoutes);
@@ -492,6 +540,16 @@ async function startServer() {
         // Initialize authentication database
         await initializeDatabase();
 
+        // Drain any persisted Bot disk storage cleanups left over from an earlier
+        // project force-delete I/O failure before schedulers or sessions resume.
+        await botsRuntime.startup().catch((err) => {
+            console.warn('[Bots] Failed to drain pending Bot storage cleanups during startup:', getErrorMessage(err));
+        });
+
+        // Reads the saved "keep this computer awake while agents work" choice
+        // before any run can start.
+        keepAwakeService.initialize();
+
         // Configure Web Push (VAPID keys)
         configureWebPush();
 
@@ -558,16 +616,23 @@ async function startServer() {
                 console.error('[Plugins] Error during startup:', err.message);
             });
 
-            // Ensure managed MCP servers (like browser-use) are synced to all configured providers if enabled
-            await browserUseService.syncAgentMcpIfNeeded().catch((err) => {
-                console.warn('[Browser] Failed to sync agent MCP configuration during startup:', getErrorMessage(err));
-            });
+            const rawSyncFlag = process.env.CLOUDCLI_SYNC_MANAGED_MCP?.trim().toLowerCase();
+            // Worktree/git dev servers share the user's global engine MCP configs with the
+            // production instance, so skip startup reconciliation in git mode unless opted in.
+            const shouldSyncManagedMcp = rawSyncFlag === 'true' || rawSyncFlag === '1'
+                ? true
+                : rawSyncFlag === 'false' || rawSyncFlag === '0'
+                    ? false
+                    : installMode === 'npm';
 
-            // Reconcile the scheduled-tasks MCP bridge when the feature is on,
-            // so engines installed after the toggle still get it.
-            await scheduledJobsSettingsService.syncAgentMcpIfNeeded().catch((err) => {
-                console.warn('[ScheduledJobs] Failed to sync MCP configuration during startup:', getErrorMessage(err));
-            });
+            if (shouldSyncManagedMcp) {
+                // Ensure managed MCP servers (like browser-use) are synced to all configured providers if enabled
+                await browserUseService.syncAgentMcpIfNeeded().catch((err) => {
+                    console.warn('[Browser] Failed to sync agent MCP configuration during startup:', getErrorMessage(err));
+                });
+            } else {
+                console.info(`[MCP] 跳过启动对账（installMode=${installMode}，端口 ${SERVER_PORT}）；如需同步全局配置请设 CLOUDCLI_SYNC_MANAGED_MCP=true`);
+            }
 
             // Recover results, verify accepted Codex turns, and start the async task worker.
             const continuationWorker = await startTaskContinuationRuntime({
@@ -576,12 +641,37 @@ async function startServer() {
 
             activeContinuationWorker = continuationWorker;
 
+            // Migrate legacy execution records, run restart crash recovery, and start callback outbox dispatcher.
+            executionModule.start();
+
+            if (shouldSyncManagedMcp) {
+                // Reconcile the scheduled-tasks MCP bridge when the feature is on,
+                // so engines installed after the toggle still get it.
+                await scheduledJobsSettingsService.syncAgentMcpIfNeeded().catch((err) => {
+                    console.warn('[ScheduledJobs] Failed to sync MCP configuration during startup:', getErrorMessage(err));
+                });
+
+                // Reconcile the managed execution MCP bridge the same way, so
+                // engines installed after the toggle still get the config entry.
+                await syncManagedMcpRegistration().catch((err) => {
+                    console.warn('[Execution] Failed to sync managed MCP during startup:', getErrorMessage(err));
+                });
+            }
         });
 
         let activeContinuationWorker: { stop: () => void } | null = null;
 
         const shutdownRuntimeServices = async () => {
+            keepAwakeService.shutdown();
             activeContinuationWorker?.stop();
+            await executionModule.stop().catch((err) => {
+                console.error('[Execution] Error stopping execution module during shutdown:', getErrorMessage(err));
+            });
+            try {
+                botsRuntime.shutdown();
+            } catch (err) {
+                console.error('[Bots] Error shutting down Bot runtime during shutdown:', getErrorMessage(err));
+            }
             sessionsAutoArchiveService.stopScheduler();
             sessionsStorageCleanupService.stopScheduler();
             try {

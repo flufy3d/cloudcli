@@ -1,4 +1,27 @@
 {
+  "execution": {
+    "settings": "多代理编排",
+    "enable": "启用多代理编排",
+    "enableInfo": "对所有项目生效。升级后需重新开启编排和脚本。",
+    "security": "权限与工作树",
+    "permission": "Worker 继承总控权限。手动和外部任务默认使用标准审批。工作树不提供系统级隔离。",
+    "postCreate": "运行工作树初始化脚本",
+    "postInfo": "允许所有项目使用 postCreate，仅在信任仓库时开启。",
+    "concurrency": "并发与超时",
+    "global": "全局并发上限",
+    "timeout": "单轮超时（含审批）",
+    "timeoutMinutes": "{{minutes}} 分钟",
+    "timeoutHours": "{{hours}} 小时",
+    "timeoutDefault": "{{label}}（默认）",
+    "roles": "总控 + Worker",
+    "slots": "活跃 {{active}}/{{max}} · 排队 {{queued}}",
+    "missing": "未安装",
+    "invalid": "请输入 1 到 32 之间的整数",
+    "settingsError": "无法加载编排设置",
+    "loadError": "加载失败",
+    "saveError": "保存失败",
+    "loading": "加载编排设置中..."
+  },
   "title": "设置",
   "tabs": {
     "account": "账户",
@@ -134,6 +157,7 @@
     "voice": "语音",
     "browser": "浏览器",
     "scheduled": "定时任务",
+    "executions": "多代理编排",
     "notifications": "通知",
     "plugins": "插件",
     "diagnostics": "诊断",
@@ -302,6 +326,13 @@
       }
     }
   },
+  "keepAwake": {
+    "title": "智能体工作时保持运行 CloudCLI 的电脑唤醒",
+    "description": "在智能体工作期间（包括等待您回复或批准工具时），阻止运行 CloudCLI 的电脑自行进入睡眠，以免长时间运行被中断。合上笔记本电脑的盖子仍可能使其进入睡眠。",
+    "unsupported": "运行 CloudCLI 的电脑上不可用。在 Linux 上需要 systemd（systemd-inhibit）；不支持 WSL。",
+    "loadFailed": "无法加载此设置。",
+    "saveFailed": "无法保存此设置，请重试。"
+  },
   "appearanceSettings": {
     "darkMode": {
       "label": "深色模式",
@@ -358,6 +389,12 @@
       "section": "侧边栏",
       "label": "记住项目展开状态",
       "description": "允许同时展开多个项目，并在此浏览器中记住展开状态。"
+    },
+    "chatFont": {
+      "section": "聊天",
+      "label": "消息字体",
+      "description": "使用本机已安装的字体，例如「微软雅黑」。可用逗号追加后备字体，留空则使用默认。代码块仍保持等宽字体。",
+      "placeholder": "默认"
     }
   },
   "mcpForm": {
@@ -834,7 +871,10 @@
     },
     "managed": {
       "badge": "已托管",
-      "hint": "由 CloudCLI 管理。"
+      "hint": "由 CloudCLI 管理。",
+      "executionDescription": "编排任务工具：由 CloudCLI 注入，供总控会话派发、跟踪与合并 Worker 任务（Worker 会话不获得此组工具）。",
+      "scheduledTasksDescription": "定时任务工具：由 CloudCLI 注入，供智能体创建与管理定时任务。",
+      "toolsList": "包含工具：{{tools}}"
     },
     "help": {
       "title": "关于 Codex MCP",

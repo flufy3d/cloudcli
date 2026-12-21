@@ -265,7 +265,7 @@ test('first send creates the session in the project directory, applies mode and 
       ['POST', '/api/session/ses_new/model'],
       ['POST', '/api/session/ses_new/prompt'],
     ]);
-    assert.deepEqual(service.requests[0].body, { location: { directory: '/tmp/project-a' }, title: 'Greeting' });
+    assert.deepEqual(service.requests[0].body, { location: { directory: '/tmp/project-a' } });
     assert.deepEqual(service.requests[1].body, { agent: 'build' });
     assert.deepEqual(service.requests[2].body, {
       permissions: ['shell', 'edit', 'write', 'patch'].map((action) => ({ action, resource: '*', effect: 'ask' })),
@@ -842,3 +842,24 @@ test('a name the user chose is not replaced by the engine', async () => {
     });
   });
 });
+
+for (const confirmed of [true, false]) {
+  test(`worker abort requires terminal evidence (confirmed=${confirmed})`, async () => {
+    await withRuntime(async ({ service, runtime }) => {
+      const { writer, frames } = makeWriter();
+      const running = runtime.run('slow task', {
+        sessionId: 'app-1', projectPath: '/tmp/p', residentBetweenTurns: false, suppressNotifications: true,
+      }, writer, makeContext('ses_new'));
+      await service.waitForRequest((request) => request.path.endsWith('/prompt'));
+      runtime.abort('app-1');
+      await service.waitForRequest((request) => request.path.endsWith('/interrupt'));
+      if (confirmed) {
+        service.emit(session('session.execution.interrupted', { reason: 'user' }));
+        await running;
+        assert.ok(frames.some((frame) => frame.kind === 'complete' && frame.aborted));
+      } else {
+        await assert.rejects(running, /not confirmed/);
+      }
+    });
+  });
+}

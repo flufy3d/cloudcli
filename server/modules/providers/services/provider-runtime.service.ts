@@ -1,6 +1,7 @@
 import { providerRegistry } from '@/modules/providers/provider.registry.js';
 import { providerModelsService } from '@/modules/providers/services/provider-models.service.js';
 import { sessionsService } from '@/modules/providers/services/sessions.service.js';
+import { keepAwakeService } from '@/modules/system/index.js';
 import type { IProvider } from '@/shared/interfaces.js';
 import { errorMessage, permissionDecisionReceipt } from '@/shared/utils.js';
 import type {
@@ -31,6 +32,8 @@ type ProviderRuntimeServiceDependencies = {
     requestedModel?: string | null,
   ): Promise<string | undefined>;
   getProviderModels: typeof providerModelsService.getProviderModels;
+  /** Takes a keep-awake hold for one run; the returned function releases it. */
+  holdKeepAwake(): () => void;
 };
 
 const defaultDependencies: ProviderRuntimeServiceDependencies = {
@@ -41,6 +44,7 @@ const defaultDependencies: ProviderRuntimeServiceDependencies = {
   resolveResumeModel: (provider, sessionId, requestedModel) =>
     providerModelsService.resolveResumeModel(provider, sessionId, requestedModel),
   getProviderModels: (provider) => providerModelsService.getProviderModels(provider),
+  holdKeepAwake: () => keepAwakeService.acquire(),
 };
 
 /**
@@ -117,14 +121,24 @@ export function createProviderRuntimeService(
     },
   });
 
-  const run = (
+  const run = async (
     providerName: LLMProvider,
     command: string,
     options: AnyRecord,
     writer: ProviderRuntimeWriter,
   ): Promise<unknown> => {
     const provider = dependencies.resolveProvider(providerName);
-    return provider.runtime.run(command, options, writer, createRuntimeContext(provider));
+    // Every run passes through here: chat sends and edits, scheduled messages,
+    // the external agent API and commit-message generation. A runtime's
+    // promise settles once its work is over, whether it completed, failed or
+    // was aborted (Claude's only after the background work it waits for), so
+    // the computer is kept awake for exactly that long.
+    const releaseKeepAwake = dependencies.holdKeepAwake();
+    try {
+      return await provider.runtime.run(command, options, writer, createRuntimeContext(provider));
+    } finally {
+      releaseKeepAwake();
+    }
   };
 
   /**
@@ -193,13 +207,21 @@ export function createProviderRuntimeService(
     },
 
     /** execution 模块按注册表发现可派发引擎，安装探测失败时保留可追踪的诊断。 */
-    async listExecutionProviders(): Promise<{ provider: LLMProvider; installed: boolean; supportsTaskExecution: boolean }[]> {
+    async listExecutionProviders() {
       return Promise.all(dependencies.listProviders().map(async (provider) => {
         try {
-          return { provider: provider.id, installed: Boolean(provider.runtime && (await provider.auth.getStatus()).installed), supportsTaskExecution: provider.runtime.supportsTaskExecution === true };
+          return {
+            provider: provider.id,
+            // Capacity comes from the engine's own declaration (interface
+            // contract); no engine-id branching in the generic service.
+            maxConcurrency: provider.runtime.getExecutionMaxConcurrency?.() ?? null,
+            installed: Boolean(provider.runtime && (await provider.auth.getStatus()).installed),
+            supportsTaskExecution: provider.runtime.supportsTaskExecution === true,
+            supportsCoordinator: provider.runtime.supportsCoordinator === true,
+          };
         } catch (error) {
           console.warn(`[ProviderRuntime] ${provider.id} 安装探测失败`, error);
-          return { provider: provider.id, installed: false, supportsTaskExecution: false };
+          return { provider: provider.id, maxConcurrency: null, installed: false, supportsTaskExecution: false, supportsCoordinator: false };
         }
       }));
     },

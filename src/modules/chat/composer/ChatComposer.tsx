@@ -36,13 +36,12 @@ import {
 
 import CommandMenu from '@/modules/chat/composer/CommandMenu';
 import ActivityIndicator from '@/modules/chat/composer/ActivityIndicator';
+import ComposerOverflowMenu from '@/modules/chat/composer/ComposerOverflowMenu';
 import ComposerAttachment from '@/modules/chat/composer/ComposerAttachment';
 import AttachmentRejectionNotice from '@/modules/chat/composer/AttachmentRejectionNotice';
 import VoiceInputButton from '@/modules/chat/composer/VoiceInputButton';
 import PermissionRequestsBanner from '@/modules/chat/composer/PermissionRequestsBanner';
 import { useApprovalNoteStatuses } from '@/modules/chat/utils/approvalNoteStatusStore';
-import TokenUsageSummary from '@/modules/chat/composer/TokenUsageSummary';
-import { ContextUsageBar } from '@/modules/chat/composer/ContextUsageBar';
 import ComposerUsageStatusLine from '@/modules/chat/composer/ComposerUsageStatusLine';
 import QueuedMessageCard from '@/modules/chat/composer/QueuedMessageCard';
 import SteeredMessageCard from '@/modules/chat/composer/SteeredMessageCard';
@@ -50,9 +49,10 @@ import { AsyncQuestionBar } from '@/modules/chat/composer/AsyncQuestionBar';
 import type { OpenAsyncQuestion } from '@/modules/chat/utils/asyncQuestions';
 import { ScheduleMessagePopover } from '@/modules/chat/composer/ScheduleMessagePopover';
 import { ScheduledMessageList } from '@/modules/chat/composer/ScheduledMessageList';
+import { ExecutionTaskStrip } from '@/modules/executions';
 import BackgroundTaskIndicator from '@/modules/chat/composer/BackgroundTaskIndicator';
 import BackgroundSendDialog from '@/modules/chat/composer/BackgroundSendDialog';
-import ComposerModelMenu from '@/modules/chat/composer/ComposerModelMenu';
+import ComposerModelMenu from '@/shared/ui/ComposerModelMenu';
 import ComposerPermissionMenu from '@/modules/chat/composer/ComposerPermissionMenu';
 import ComposerSendMenu from '@/modules/chat/composer/ComposerSendMenu';
 import type { ComposerSendMenuChoice } from '@/modules/chat/composer/ComposerSendMenu';
@@ -80,6 +80,7 @@ type ChatComposerProps = {
   ) => void;
   handleGrantToolPermission: (suggestion: { entry: string; toolName: string }) => { success: boolean };
   sessionId?: string | null;
+  onNavigateToSession?: (sessionId: string) => void;
   onDismissPermissionRequest?: (requestId: string) => void;
   onInsertIntoComposer?: (text: string) => void;
   activity: SessionActivity | null;
@@ -100,6 +101,7 @@ type ChatComposerProps = {
   onSelectModel: (model: string) => void;
   modelsLoading: boolean;
   modelsError: boolean;
+  modelSaveFailed?: boolean;
   onReloadModels: () => void;
   tokenBudget: Record<string, unknown> | null;
   onShowTokenUsage: () => void;
@@ -227,6 +229,7 @@ function ChatComposer({
   handlePermissionDecision,
   handleGrantToolPermission,
   sessionId = null,
+  onNavigateToSession,
   onDismissPermissionRequest,
   onInsertIntoComposer,
   activity,
@@ -246,6 +249,7 @@ function ChatComposer({
   onSelectModel,
   modelsLoading,
   modelsError,
+  modelSaveFailed,
   onReloadModels,
   tokenBudget,
   onClearContext,
@@ -513,10 +517,25 @@ function ChatComposer({
   const approvalNoteStatuses = useApprovalNoteStatuses(sessionId);
   const showPermissionBanner = hasPendingPermissions || approvalNoteStatuses.length > 0;
   const hasActivityIndicator = Boolean(activity && !hasPendingPermissions);
-  // The mobile usage line's bar doubles as the composer divider, so the
-  // footer must drop its own border-t while the line renders (desktop never
-  // sees the line and keeps the border).
+  // The usage line's bar doubles as the composer divider on every breakpoint,
+  // so the footer must drop its own border-t while the line renders.
   const showUsageDivider = readTokenUsageTotals(tokenBudget).contextWindow > 0;
+  // The one usage-detail entry, shared by the tools row and the question-panel
+  // fallback (the panel replaces the input, but how to answer often depends on
+  // how much context is left, so the entry stays reachable below it).
+  // Lucide's Activity fills 20×19.6 of its 24×24 viewBox; scale down to 14px
+  // with absoluteStrokeWidth so its optical height and 4/3px physical stroke
+  // match the neighboring Plus and X icons.
+  const usageDetailButton = (
+    <PromptInputButton
+      tooltip={{ content: t('chat:misc.showTokenUsage') }}
+      onClick={onShowTokenUsage}
+      aria-label={t('chat:misc.showTokenUsage')}
+      className="[&_svg]:size-[14px]"
+    >
+      <ActivityIcon size={14} strokeWidth={4 / 3} absoluteStrokeWidth />
+    </PromptInputButton>
+  );
 
   const hasQueuedDraft = Boolean(queuedDraft);
   const hasDraftContent = Boolean(input.trim() || attachments.length > 0);
@@ -686,6 +705,10 @@ function ChatComposer({
         />
       )}
 
+      {!isFullscreen && sessionId && (
+        <ExecutionTaskStrip key={sessionId} coordinatorSessionId={sessionId} onSelectSession={onNavigateToSession} />
+      )}
+
       {!isFullscreen && pendingSteers.map((steer) => (
         <SteeredMessageCard key={steer.messageId} steer={steer} providerLabel={providerLabel} />
       ))}
@@ -716,7 +739,7 @@ function ChatComposer({
           how much context is left, so the token usage stays reachable below it. */}
       {hasQuestionPanel && (
         <div className="chat-content-width mx-auto flex justify-end">
-          <TokenUsageSummary usage={tokenBudget} onClick={onShowTokenUsage} />
+          {usageDetailButton}
         </div>
       )}
 
@@ -814,8 +837,6 @@ function ChatComposer({
           ].filter(Boolean).join(' ')}
           {...getRootProps()}
         >
-          <ContextUsageBar usage={tokenBudget} onClick={onShowTokenUsage} />
-
           {isDragActive && (
             <div className="absolute inset-0 z-50 flex items-center justify-center rounded-2xl border-2 border-dashed border-primary/50 bg-primary/15">
               <div className="rounded-xl border border-border/30 bg-card p-4 shadow-lg">
@@ -899,99 +920,117 @@ function ChatComposer({
             />
         </PromptInputBody>
 
-        {/* Mobile usage status line: numbers + a full-width bar that doubles
-            as the divider between the textarea and the footer tools, so the
-            reading no longer lives only behind the ＋ panel; desktop keeps
-            its chip in the tools row. Passive on purpose: a tap target
-            spanning the bar was constantly mis-hit on phones, so opening the
-            breakdown moved to the footer's usage button. */}
-        <div className="sm:hidden">
-          <ComposerUsageStatusLine tokenBudget={tokenBudget} />
-        </div>
+        {/* Usage status line: numbers + a full-width bar that doubles as the
+            divider between the textarea and the footer tools, so the footer
+            drops its border-t while this renders. Rendered on every breakpoint
+            (2026-12-21: the desktop numeric chip folded away). Passive on
+            purpose: a tap target spanning the bar was constantly mis-hit on
+            phones, so opening the breakdown moved to the footer's usage
+            button. */}
+        <ComposerUsageStatusLine tokenBudget={tokenBudget} />
 
         <PromptInputFooter
           className={
             cn(
               isFullscreen ? 'composer-fullscreen-footer shrink-0 border-t border-border/50 bg-background' : undefined,
-              showUsageDivider && 'border-t-0 sm:border-t',
+              showUsageDivider && 'border-t-0',
             )
           }
         >
           <PromptInputTools className="min-w-0">
-            {/* The ＋ overflow panel is gone: its usage row lives on as the
-                footer's usage button below, and its one remaining entry
-                (commands) now sits on the row itself, matching desktop. */}
+            {/* Mobile-only ＋ panel: the low-frequency tools (attachments,
+                commands, clear-context) collect behind it so the main row
+                stays lean. The usage button stays out on purpose — the user
+                reads it constantly — and so does clear input (2026-11-23).
+                Send-related actions live in the send-options menu beside the
+                submit. */}
+            <div className="sm:hidden">
+              <ComposerOverflowMenu
+                onOpenAttachmentPicker={openAttachmentPicker}
+                slashCommandsCount={slashCommandsCount}
+                onToggleCommandMenu={onToggleCommandMenu}
+                onClearContext={onClearContext}
+                isTurnRunning={isLoading}
+              />
+            </div>
 
-            <PromptInputButton
-              tooltip={{ content: t('input.attachFiles') }}
-              onClick={openAttachmentPicker}
-              aria-label={t('input.attachFiles')}
-            >
-              <PaperclipIcon />
-            </PromptInputButton>
+            {/* Desktop-only tools hide via a wrapper div, not the button's own
+                class: the Tooltip wraps each button in a `relative inline-block`
+                shell that stays in the flex row (zero-width, but it still takes
+                two gaps) when only the button inside is hidden. */}
+            <div className="hidden sm:inline-flex">
+              <PromptInputButton
+                tooltip={{ content: t('input.attachFiles') }}
+                onClick={openAttachmentPicker}
+                aria-label={t('input.attachFiles')}
+              >
+                <PaperclipIcon />
+              </PromptInputButton>
+            </div>
 
             {onVoiceTranscript && voiceAvailable && (
               <VoiceInputButton state={voiceState} onToggle={voiceToggle} errorMsg={voiceError} />
             )}
 
-            {/* Usage entry, like the paperclip: phones get an always-present
-                icon button (no hover to preview anything, and the panel holds
-                session totals even before the status line has a window to
-                measure); desktop keeps the numeric chip. */}
-            <div className="sm:hidden">
-              <PromptInputButton
-                tooltip={{ content: t('chat:misc.showTokenUsage') }}
-                onClick={onShowTokenUsage}
-                aria-label={t('chat:misc.showTokenUsage')}
-              >
-                <ActivityIcon />
-              </PromptInputButton>
-            </div>
-
-            <div className="hidden sm:block">
-              <TokenUsageSummary usage={tokenBudget} onClick={onShowTokenUsage} />
-            </div>
+            {/* Usage entry, like the paperclip: an always-present icon button
+                on every breakpoint (2026-12-21: the desktop numeric chip
+                folded into this same button). Touch has no hover to preview
+                anything, and the panel holds session totals even before the
+                status line has a window to measure. Not folded into the ＋
+                panel — it is read constantly. */}
+            {usageDetailButton}
 
             {onClearContext && (
-              <PromptInputButton
-                tooltip={{ content: t('misc.clearContext') }}
-                onClick={onClearContext}
-                // A running turn is still writing to the context being cleared.
-                disabled={isLoading}
-                aria-label={t('misc.clearContext')}
-              >
-                <EraserIcon />
-              </PromptInputButton>
+              <div className="hidden sm:inline-flex">
+                <PromptInputButton
+                  tooltip={{ content: t('misc.clearContext') }}
+                  onClick={onClearContext}
+                  // A running turn is still writing to the context being cleared.
+                  disabled={isLoading}
+                  aria-label={t('misc.clearContext')}
+                >
+                  <EraserIcon />
+                </PromptInputButton>
+              </div>
             )}
 
-            <PromptInputButton
-              tooltip={{ content: t('input.showAllCommands') }}
-              onClick={onToggleCommandMenu}
-              className="relative"
-            >
-              <SquareSlashIcon />
-              {slashCommandsCount > 0 && (
-                <span
-                  className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-primary text-[10px] font-bold text-primary-foreground"
-                >
-                  {slashCommandsCount}
-                </span>
-              )}
-            </PromptInputButton>
+            <div className="hidden sm:inline-flex">
+              <PromptInputButton
+                tooltip={{ content: t('input.showAllCommands') }}
+                onClick={onToggleCommandMenu}
+                className="relative"
+              >
+                <SquareSlashIcon />
+                {slashCommandsCount > 0 && (
+                  <span
+                    className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-primary text-[10px] font-bold text-primary-foreground"
+                  >
+                    {slashCommandsCount}
+                  </span>
+                )}
+              </PromptInputButton>
+            </div>
 
             {hasInput && (
               <PromptInputButton
                 tooltip={{ content: t('input.clearInput', { defaultValue: 'Clear input' }) }}
                 aria-label={t('input.clearInput', { defaultValue: 'Clear input' })}
                 onClick={handleClearComposerInput}
+                // Lucide's X has a 12×12 glyph inside its 24×24 viewBox; scale to
+                // 17px while keeping the same 4/3px physical stroke as standard 16px icons.
+                className="[&_svg]:size-[17px]"
               >
-                <XIcon />
+                <XIcon size={17} strokeWidth={4 / 3} absoluteStrokeWidth />
               </PromptInputButton>
             )}
 
           </PromptInputTools>
 
-          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          {/* min-w-0, not shrink-0: the model chip is the element that absorbs
+              a tight row (its label truncates), so trailing tool buttons never
+              overlap it on narrow screens. Permission and the send group keep
+              their own shrink-0. */}
+          <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
             <Tooltip
               content={
                 <div className="flex flex-col gap-0.5">
@@ -1024,6 +1063,7 @@ function ChatComposer({
             )}
 
             <ComposerModelMenu
+              scopeKey={`${provider}:${sessionId?.trim() || 'new'}`}
               effort={effort}
               effortOptions={availableEffortOptions}
               onSelectEffort={onSelectEffort}
@@ -1032,6 +1072,7 @@ function ChatComposer({
               onSelectModel={onSelectModel}
               modelsLoading={modelsLoading}
               modelsError={modelsError}
+              modelSaveFailed={modelSaveFailed}
               onReloadModels={onReloadModels}
             />
 

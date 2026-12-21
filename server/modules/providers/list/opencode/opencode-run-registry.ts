@@ -144,6 +144,8 @@ export type OpenCodeActiveRun = {
   /** Epoch ms right before the prompt was posted; `time.idle` at or after it means the run finished. */
   startedAt: number;
   aborted: boolean;
+  /** The engine itself reported this run's end; a settlement by timeout leaves it false. */
+  terminalSeen: boolean;
   /** Set once the prompt was accepted; only then can reconciliation judge the run. */
   promptAccepted: boolean;
   /**
@@ -261,6 +263,7 @@ export class OpenCodeRunRegistry {
       purpose,
       startedAt: Date.now(),
       aborted: false,
+      terminalSeen: false,
       promptAccepted: false,
       settled,
       settle,
@@ -886,6 +889,7 @@ export class OpenCodeRunRegistry {
       return;
     }
     if (terminal) {
+      run.terminalSeen = true;
       run.settle(terminal);
     }
   }

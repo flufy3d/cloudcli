@@ -141,6 +141,7 @@
     },
     "clickToChangeMode": "Cliquez pour changer le mode de permission (ou appuyez sur Tab dans la saisie)",
     "showAllCommands": "Afficher toutes les commandes",
+    "moreTools": "Plus d'options",
     "clearInput": "Effacer la saisie",
     "scrollToBottom": "Défiler vers le bas",
     "queue": {
@@ -250,6 +251,14 @@
     "forkFromHere": "Dupliquer à partir d’ici",
     "answeredBy": "Répondu par {{model}}"
   },
+  "quote": {
+    "reply": "Citer dans la réponse",
+    "replyInNewSession": "Citer dans une nouvelle session",
+    "copy": "Copier",
+    "menuLabel": "Actions sur le texte sélectionné",
+    "goToSource": "Aller au message cité",
+    "untitledSource": "session précédente"
+  },
   "composer": {
     "editing": {
       "title": "Remplacement d’un message précédent",
@@ -260,14 +269,6 @@
     "permissionHeading": "Comment approuver les actions de {{provider}} ?",
     "permissionCycleHint": "Appuyez sur Tab dans la zone de saisie pour changer de mode",
     "permissionTriggerLabel": "{{mode}} : {{heading}}"
-  },
-  "quote": {
-    "reply": "Citer dans la réponse",
-    "replyInNewSession": "Citer dans une nouvelle session",
-    "copy": "Copier",
-    "menuLabel": "Actions sur le texte sélectionné",
-    "goToSource": "Aller au message cité",
-    "untitledSource": "session précédente"
   },
   "misc": {
     "needsInput": "{{provider}} attend votre réponse",

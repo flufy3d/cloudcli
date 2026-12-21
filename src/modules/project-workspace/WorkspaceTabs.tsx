@@ -1,11 +1,12 @@
-import { MessageSquare, Terminal, Folder, GitBranch, Clock, MonitorPlay, type LucideIcon } from 'lucide-react';
+import { MessageSquare, Terminal, Folder, GitBranch, Clock, MonitorPlay, Workflow, type LucideIcon } from 'lucide-react';
 import { Fragment } from 'react';
 import type { Dispatch, KeyboardEvent, SetStateAction } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { Tooltip, PillBar, Pill } from '@/shared/ui';
 import type { AppTab } from '@/shared/types';
-import { usePlugins,PluginIcon } from '@/modules/plugins';
+import { getLocalizedPluginText } from '@/shared/utils';
+import { usePlugins, PluginIcon } from '@/modules/plugins';
 
 type WorkspaceTabsProps = {
   activeTab: AppTab;
@@ -13,6 +14,7 @@ type WorkspaceTabsProps = {
   shouldShowBrowserTab: boolean;
   /** The Scheduled tab only exists while the feature is enabled in settings. */
   shouldShowScheduledTab: boolean;
+  shouldShowExecutionTab?: boolean;
   /** Defaults to true so callers that predate the terminal-tab preference keep the tab. */
   shouldShowShellTab?: boolean;
 };
@@ -61,15 +63,23 @@ const SCHEDULED_TAB: BuiltInTab = {
   icon: Clock,
 };
 
+const EXECUTIONS_TAB: BuiltInTab = {
+  kind: 'builtin',
+  id: 'executions',
+  labelKey: 'tabs.executions',
+  icon: Workflow,
+};
+
 /** Rendered by WorkspaceHeader to show the built-in workspace tabs plus any enabled plugin tabs. */
 export default function WorkspaceTabs({
   activeTab,
   setActiveTab,
   shouldShowBrowserTab,
   shouldShowScheduledTab,
+  shouldShowExecutionTab,
   shouldShowShellTab = true,
 }: WorkspaceTabsProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation(['common', 'settings']);
   const { plugins } = usePlugins();
 
   const builtInTabs: BuiltInTab[] = [
@@ -77,6 +87,7 @@ export default function WorkspaceTabs({
     ...(shouldShowShellTab ? [SHELL_TAB] : []),
     ...(shouldShowBrowserTab ? [BROWSER_TAB] : []),
     ...(shouldShowScheduledTab ? [SCHEDULED_TAB] : []),
+    ...(shouldShowExecutionTab ? [EXECUTIONS_TAB] : []),
   ];
 
   const pluginTabs: PluginTab[] = plugins
@@ -84,7 +95,7 @@ export default function WorkspaceTabs({
     .map((p) => ({
       kind: 'plugin',
       id: `plugin:${p.name}` as AppTab,
-      label: p.displayName,
+      label: getLocalizedPluginText(p, i18n).name,
       pluginName: p.name,
       iconFile: p.icon,
     }));

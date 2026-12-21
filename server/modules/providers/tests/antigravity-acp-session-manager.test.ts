@@ -167,6 +167,7 @@ test('resume rides session/load and a failure preserves the original mapping', a
     const next = await ok.acquire('app-resume', { cwd: stubDir, resumeProviderSessionId: 'conv-42' });
     assert.equal(next, resumed);
     assert.equal(next.continuity, 'reused');
+    ok.release('app-resume', next);
   } finally {
     await ok.destroyAll();
   }

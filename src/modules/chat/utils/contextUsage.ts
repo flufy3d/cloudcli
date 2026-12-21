@@ -1,26 +1,16 @@
-/** One token-usage reading shared by the composer's occupancy surfaces. */
-export type ContextUsageReading = {
-  used: number;
-  total: number;
-  /** Fill ratio in whole percent (1–100), or null when there is no window to measure against. */
-  percent: number | null;
-  /** UTF-8 size of the compaction summary that replaced the conversation, right after a compact. */
-  summaryBytes: number;
-};
-
 const readNumber = (value: unknown) => {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : 0;
 };
 
 /**
- * Normalizes one raw `ProviderTokenUsageResult` payload into composer badge
- * state.
+ * Normalizes one raw `ProviderTokenUsageResult` payload into the composer's
+ * token budget.
  *
  * A just-compacted session carries no occupancy — the numbers in that payload
  * describe the context the user discarded — so it is replaced by the summary's
  * size when the engine reported one, and by nothing at all otherwise. Every
- * path that feeds the badge (history pages, the `/token-usage` refresh, the
+ * path that feeds the composer (history pages, the `/token-usage` refresh, the
  * `/cost` result, the realtime `token_budget` frame) goes through here so none
  * of them can pin a stale or meaningless "0".
  */
@@ -39,32 +29,12 @@ export function toTokenBudget(usage: unknown): Record<string, unknown> | null {
 }
 
 /**
- * Normalizes one `ProviderTokenUsageResult` payload for the composer.
- *
- * The engine's own `percentage` wins when it reports one (Claude does);
- * otherwise the ratio is `used / total`. `percent` is null when the provider
- * reports no context window, because a ratio without a window is meaningless.
- *
- * Shared by `TokenUsageSummary` (token chip) and `ContextUsageBar` (top-edge
- * progress line, `sm` up) so the two can never disagree about occupancy.
+ * UTF-8 size of the summary that replaced the conversation right after a
+ * compaction; 0 whenever the budget carries none. Used by
+ * `ComposerUsageStatusLine`, which shows it until the next turn reports tokens.
  */
-export function readContextUsage(usage: Record<string, unknown> | null): ContextUsageReading {
-  if (!usage) {
-    return { used: 0, total: 0, percent: null, summaryBytes: 0 };
-  }
-
-  const total = readNumber(usage.total);
-  const used = readNumber(usage.used)
-    || readNumber(usage.inputTokens) + readNumber(usage.outputTokens);
-  const reported = readNumber(usage.percentage);
-
-  const percent = reported > 0
-    ? Math.min(100, Math.max(1, Math.round(reported)))
-    : total > 0 && used > 0
-      ? Math.min(100, Math.max(1, Math.round((used / total) * 100)))
-      : null;
-
-  return { used, total, percent, summaryBytes: readNumber(usage.summaryBytes) };
+export function readCompactionSummaryBytes(usage: Record<string, unknown> | null): number {
+  return readNumber(usage?.summaryBytes);
 }
 
 /**

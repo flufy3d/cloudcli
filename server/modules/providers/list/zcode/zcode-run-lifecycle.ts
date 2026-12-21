@@ -251,6 +251,19 @@ const DEFAULT_DENY_REASON = 'Denied by user';
 const TOOL_RESULT_RETRACT_REASON = 'The engine resolved this call without waiting for an answer.';
 
 /**
+ * How many sessions the persistent session-channel target table retains.
+ * Matches the runtime's mode-cache bound so a long-lived server never grows
+ * the table unbounded while keeping active sessions warm for out-of-run
+ * engine turns and background agent interactions.
+ */
+const SESSION_TARGET_CACHE_LIMIT = 500;
+
+type PermissionTarget = {
+  writer: ProviderRuntimeWriter;
+  appSessionId: string | null;
+};
+
+/**
  * Lifecycle tunables, injectable for tests.
  */
 export type ZCodeRunLifecycleOptions = {
@@ -268,7 +281,10 @@ export class ZCodeRunLifecycle {
   private readonly runs = new Map<string, RunHandle>();
   /** Live runs by ZCode-native session id — what the permission bridge and engine events resolve against. */
   private readonly runsByEngineSession = new Map<string, RunHandle>();
-  private readonly idleTargets = new Map<string, { writer: ProviderRuntimeWriter; appSessionId: string | null }>();
+  /** Persistent session-channel targets (via publishSessionEvent), outliving single runs and subagent watchers. */
+  private readonly sessionTargets = new Map<string, PermissionTarget>();
+  /** Fallback watcher targets for callers without a session event publisher (e.g. unit tests). */
+  private readonly idleTargets = new Map<string, PermissionTarget>();
 
   /**
    * One resolver per in-flight protocol request id: the engine re-announces a
@@ -325,26 +341,57 @@ export class ZCodeRunLifecycle {
   }
 
   /**
-   * Where an engine session's approval and question cards go: the run on it,
-   * else the watcher keeping its background agents (see `adoptIdleTarget`).
-   * Also where a followed subagent's live steps are sent.
+   * Where an engine session's approval and question cards go: the active run
+   * on it, else its persistent session event channel (survives run completion
+   * and subagent watcher stand-down for engine-initiated follow-up turns),
+   * else the idle watcher fallback when no session publisher was wired.
    */
-  private requestTargetFor(engineSessionId: string): { writer: ProviderRuntimeWriter; appSessionId: string | null } | undefined {
-    return this.runsByEngineSession.get(engineSessionId) ?? this.idleTargets.get(engineSessionId);
+  private requestTargetFor(engineSessionId: string): PermissionTarget | undefined {
+    return this.runsByEngineSession.get(engineSessionId)
+      ?? this.sessionTargets.get(engineSessionId)
+      ?? this.idleTargets.get(engineSessionId);
+  }
+
+  /**
+   * Registers the session's persistent event-channel target so interactions
+   * issued outside any active run (background agents, engine-initiated report
+   * turns after background work finishes) still reach every subscribed client
+   * and enter the replay buffer. Bounded LRU so a long-lived server never
+   * leaks entries.
+   */
+  registerSessionTarget(engineSessionId: string, target: PermissionTarget): void {
+    this.sessionTargets.delete(engineSessionId);
+    this.sessionTargets.set(engineSessionId, target);
+    while (this.sessionTargets.size > SESSION_TARGET_CACHE_LIMIT) {
+      const oldest = this.sessionTargets.keys().next();
+      if (oldest.done) {
+        break;
+      }
+      this.sessionTargets.delete(oldest.value);
+    }
+  }
+
+  /**
+   * Drops one session's persistent channel target (on `session.closed`), or
+   * every target when called without a session id (engine process death).
+   */
+  releaseSessionTarget(engineSessionId?: string): void {
+    if (engineSessionId === undefined) {
+      this.sessionTargets.clear();
+      return;
+    }
+    this.sessionTargets.delete(engineSessionId);
   }
 
   /**
    * Lets requests for an engine session reach `writer` while no run is active
-   * on it. A background agent keeps working after its turn ended and can still
-   * ask for approval (the engine files the request under the parent session);
-   * without a target such a request is denied on the spot. The lifecycle
-   * watcher registers its writer here while it waits on the session's agents.
+   * on it and no persistent session channel target was registered.
    */
-  adoptIdleTarget(engineSessionId: string, target: { writer: ProviderRuntimeWriter; appSessionId: string | null }): void {
+  adoptIdleTarget(engineSessionId: string, target: PermissionTarget): void {
     this.idleTargets.set(engineSessionId, target);
   }
 
-  /** Stops routing an idle session's requests; a run takes over, or its agents are done. */
+  /** Stops routing an idle session's watcher fallback; a run takes over, or its agents are done. */
   releaseIdleTarget(engineSessionId: string): void {
     this.idleTargets.delete(engineSessionId);
   }
@@ -416,6 +463,34 @@ export class ZCodeRunLifecycle {
    */
   requestAbort(handle: RunHandle): void {
     handle.abortRequested = true;
+    // A delivered stop ends the turn with the engine's approval and question
+    // interactions still parked. Nothing will ever announce them again, so
+    // they would hold `hasSessionWork` (and the session's worker-task stop
+    // confirmation) until the pending TTL lapses while the cards themselves
+    // are dead. Answer them deny — the same settle the engine's own sweep
+    // uses — and retract the cards like a user decision does.
+    this.denyPendingPermissionsFor(handle.sessionId, handle.appSessionId);
+  }
+
+  /**
+   * Denies and retracts every pending interaction filed on one session. The
+   * engine id and the app-facing id are both matched because the permission
+   * bridge keys its writer by the engine id while the gateway tracks cards by
+   * the app session id. Called when a run's stop was delivered. A late
+   * re-announcement of the same requestId replays the recorded deny from the
+   * answered cache, so an engine that asks again after the stop gets the same
+   * consistent answer instead of a second card; a genuinely new attempt
+   * carries a fresh requestId and surfaces as its own card.
+   */
+  private denyPendingPermissionsFor(engineSessionId: string, appSessionId: string | null | undefined): void {
+    this.sweepExpiredPermissions();
+    for (const [requestId, details] of [...this.pendingPermissionDetails]) {
+      if (details.sessionId !== engineSessionId && details.appSessionId !== appSessionId) {
+        continue;
+      }
+      this.answerPendingPermission(requestId, { result: { decision: 'deny', reason: 'The run was stopped before a decision was made' } });
+      this.retractPendingPermission(requestId, details);
+    }
   }
 
   /**
@@ -774,6 +849,46 @@ export class ZCodeRunLifecycle {
         continue;
       }
       this.answerPendingPermission(requestId, { result: { decision: 'deny', reason: 'The agent that asked has stopped.' } });
+      this.retractPendingPermission(requestId, details);
+    }
+  }
+
+  /**
+   * Fast-path check for the global session-event observer so ordinary engine
+   * traffic skips retraction inspection when the session has no pending cards.
+   */
+  hasPendingPermissionsForSession(engineSessionId: string): boolean {
+    for (const details of this.pendingPermissionDetails.values()) {
+      if (details.sessionId === engineSessionId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Denies and retracts every pending card on one engine session (e.g. when
+   * the session closes or loses its engine connection). Must run before the
+   * session's target is released so `permission_cancelled` reaches clients.
+   */
+  retractSessionPermissions(engineSessionId: string, reason: string): void {
+    for (const [requestId, details] of [...this.pendingPermissionDetails]) {
+      if (details.sessionId !== engineSessionId) {
+        continue;
+      }
+      this.answerPendingPermission(requestId, { result: { decision: 'deny', reason } });
+      this.retractPendingPermission(requestId, details);
+    }
+  }
+
+  /**
+   * Denies and retracts every pending card across all sessions (engine
+   * process crash). Must run before session targets are cleared so connected
+   * clients drop every orphaned card.
+   */
+  retractAllPermissions(reason: string): void {
+    for (const [requestId, details] of [...this.pendingPermissionDetails]) {
+      this.answerPendingPermission(requestId, { result: { decision: 'deny', reason } });
       this.retractPendingPermission(requestId, details);
     }
   }

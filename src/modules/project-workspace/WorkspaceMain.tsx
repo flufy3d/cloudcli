@@ -6,6 +6,7 @@ import { StandaloneShell } from '@/modules/standalone-shell';
 import { GitPanel } from '@/modules/git-panel';
 import { PluginTabContent } from '@/modules/plugins';
 import { BrowserUsePanel, useBrowserUseEnabled } from '@/modules/browser-use';
+import { ExecutionsPanel, useExecutionEnabled } from '@/modules/executions';
 import { ScheduledJobsPanel, useScheduledJobsEnabled } from '@/modules/scheduled-jobs';
 import { usePaletteOpsRegister } from '@/modules/command-palette';
 import type { AppTab, DirectoryRevealRequest, Project, ProjectSession, SessionEstablishedContext, SessionNavigationOptions, SettingsMainTab } from '@/shared/types';
@@ -80,6 +81,7 @@ function WorkspaceMain({
   const { markSessionProcessing, markSessionIdle } = useSessionProtectionActions();
 
   const browserUseEnabled = useBrowserUseEnabled();
+  const executionEnabled = useExecutionEnabled();
   const scheduledJobsEnabled = useScheduledJobsEnabled();
   const { showTerminalTab } = useUiPreferences();
 
@@ -90,6 +92,8 @@ function WorkspaceMain({
   const shouldShowBrowserTab = browserUseEnabled;
   const shouldShowShellTab = showTerminalTab;
 
+  // The editor hook owns its own discard-unsaved-changes dialog; render it
+  // next to the large-file guard dialog below.
   const {
     editingFile,
     editorWidth,
@@ -101,6 +105,7 @@ function WorkspaceMain({
     handleToggleEditorExpand,
     handleResizeStart,
     handleUnsavedChangesChange,
+    dialog: sidebarDialog,
   } = useEditorSidebar({
     selectedProject,
     isMobile,
@@ -126,6 +131,10 @@ function WorkspaceMain({
       setActiveTab('chat');
     }
   }, [shouldShowShellTab, activeTab, setActiveTab]);
+
+  useEffect(() => {
+    if (!executionEnabled && activeTab === 'executions') setActiveTab('chat');
+  }, [executionEnabled, activeTab, setActiveTab]);
 
   useEffect(() => {
     if (!scheduledJobsEnabled && activeTab === 'scheduled') {
@@ -173,6 +182,7 @@ function WorkspaceMain({
         selectedProject={selectedProject}
         selectedSession={selectedSession}
         shouldShowBrowserTab={shouldShowBrowserTab}
+        shouldShowExecutionTab={executionEnabled}
         shouldShowScheduledTab={scheduledJobsEnabled}
         shouldShowShellTab={shouldShowShellTab}
         isMobile={isMobile}
@@ -257,6 +267,16 @@ function WorkspaceMain({
             </div>
           )}
 
+          {executionEnabled && activeTab === 'executions' && (
+            <div className="h-full overflow-hidden">
+              <ExecutionsPanel
+                key={selectedProject.fullPath}
+                projectPath={selectedProject.fullPath}
+                onSelectSession={(targetSessionId) => onNavigateToSession(targetSessionId)}
+              />
+            </div>
+          )}
+
           {activeTab.startsWith('plugin:') && (
             <div className="h-full overflow-hidden">
               <PluginTabContent
@@ -279,12 +299,13 @@ function WorkspaceMain({
           onCloseEditor={handleCloseEditor}
           onToggleEditorExpand={handleToggleEditorExpand}
           onUnsavedChangesChange={handleUnsavedChangesChange}
-          projectPath={selectedProject.path}
+          projectPath={selectedProject.path || selectedProject.fullPath}
           fillSpace={activeTab === 'files'}
         />
       </div>
 
       {guardDialog}
+      {sidebarDialog}
     </div>
   );
 }

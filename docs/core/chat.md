@@ -1,6 +1,6 @@
 # 聊天链路（Chat Pipeline）
 
-> 基准：2.9.0 / 2026-10-17
+> 基准：2.36.0 / 2026-12-21
 > **核心文档**：改动 `server/modules/websocket/**` 或 `src/modules/chat/**` 时**必须同步更新本文**。
 > 普通 bug 修复不动架构的不需要更新（提交时走 `--no-verify`，见 `AGENTS.md`）。
 
@@ -13,12 +13,12 @@
 | 步骤 | 位置 |
 | --- | --- |
 | 会话先创建（REST） | `POST /api/providers/sessions` → `sessionsService.createAppSession` → `sessionsDb`；app session id 是服务端生成的 `randomUUID`，URL/帧/store 全用它 |
-| `chat.send` 入口 | `server/modules/websocket/services/chat-websocket.service.ts` 的 `handleChatSend`：`resolveSendTarget`（会话行以 DB 为准，不信任客户端）→ 会话已有 run 时先试 `injectIntoRunningTurn`（runtime `injectInput`，见下）→ `dispatchRun`（附件过滤只放行 `~/.cloudcli/assets` 直接子文件、记录 model/effort） |
+| `chat.send` 入口 | `server/modules/websocket/services/chat-websocket.service.ts` 的 `handleChatSend`：`resolveSendTarget`（会话行以 DB 为准，不信任客户端）→ 会话已有 run 时先试 `injectIntoRunningTurn`（runtime `injectInput`，见下）→ `dispatchRun`（附件过滤只放行 `~/.cloudcli/assets` 直接子文件、记录 model/effort；`beforeRun` 准入前先做缺目录诊断 `describeMissingWorkingDirectory`——仅 ENOENT/ENOTDIR，报「文件夹不存在于本机」并发 `notifyRunFailed`，排程轮同路径受益） |
 | 运行登记 | `chat-run-registry.service.ts`：`startRun` / `replayEvents` / `completeRunIfCurrent`；**run 属于服务端不属于 socket**——断线存活、多端同看、无观察者也能跑；每个 run 有稳定 `runId`，Agent API 的 `GET /api/agent/runs/:runId/events?after=seq` 用会话 `seq` 水位续读；完成后事件缓冲保留约 5 分钟供补发，过期后只有持久化历史/结果可用 |
-| 定时任务入口 | `scheduled-jobs` 模块的调度器到点调 `runDetachedChatTurn`（与一次性定时消息同一条无附着通道）：`reuse` 任务跑在绑定会话、`new` 任务先 `createAppSession` 再跑；`reuse` 设了 `rotateAfterDays` 时，绑定会话满龄（按会话 `created_at`）的那次先新建会话、改绑任务、归档旧会话再跑；新会话沿用旧会话的 `model`/`effort`，否则会静默回落到引擎当前的默认模型；`new` 任务（以及没有模型选择的复用会话）在起跑前按“任务最近一次运行的会话 → 同项目同 provider 的最近会话 → provider 目录默认”解析并写入 `model`/`effort`，`options.model` 可显式覆盖，目录默认解析失败只记 warn 不拦截起跑（该次按引擎默认模型跑）——侧边栏只留一个活会话，历史载入成本不随时间无限增长（压缩不缩短 transcript），在跑中的会话不轮换；会话忙时记 `skipped`，**永不打断**在跑回合（一次性消息的 interrupt 语义只属于用户手选的时刻）。任务分 cron 循环与 `runAt` 仅一次两种：仅一次的认领事务里直接置 `enabled=0`，跑完读作已完成，composer 卡片随该会话 run 结束时的重新拉取而消失。agent 侧同一能力经受管 MCP `cloudcli-scheduled-tasks` 暴露（`cron` / `runAt` 二选一），默认绑定调用它的会话；整个功能由 Settings 的全局开关驱动，关闭后任务不触发、Tab 与 composer 任务入口隐藏 |
+| 定时任务入口 | `scheduled-jobs` 模块的调度器到点调 `runDetachedChatTurn`（与一次性定时消息同一条无附着通道）：`reuse` 任务跑在绑定会话、`new` 任务先 `createAppSession` 再跑；`reuse` 设了 `rotateAfterDays` 时，绑定会话满龄（按会话 `created_at`）的那次先新建会话、改绑任务、归档旧会话再跑；新会话沿用旧会话的 `model`/`effort`，否则会静默回落到引擎当前的默认模型，同时继承绑定会话行的 `permission_mode`（编排派发的 worker 会话因此不回落默认档）；换绑时经 `setScheduledJobRotationHook` 通知消费方（server 入口代注册，`ScheduledJobRotationEvent` 带 `job`/`previousSessionId`/`newSessionId`，钩子异常只记日志、不失败轮转与本次触发）；`new` 任务（以及没有模型选择的复用会话）在起跑前按“任务最近一次运行的会话 → 同项目同 provider 的最近会话 → provider 目录默认”解析并写入 `model`/`effort`，`options.model` 可显式覆盖，目录默认解析失败只记 warn 不拦截起跑（该次按引擎默认模型跑）——侧边栏只留一个活会话，历史载入成本不随时间无限增长（压缩不缩短 transcript），在跑中的会话不轮换；会话忙时记 `skipped`，**永不打断**在跑回合（一次性消息的 interrupt 语义只属于用户手选的时刻）。任务分 cron 循环与 `runAt` 仅一次两种：仅一次的认领事务里直接置 `enabled=0`，跑完读作已完成，composer 卡片随该会话 run 结束时的重新拉取而消失。`scheduled_job_runs.launched_at` 区分「已领取未启动（`NULL`）」与「引擎已接管（非空）」：停用任务/暂停或归档 Bot/归档项目只撤销未启动记录为 `skipped`；项目强删（`force=true`）期间经 `isProjectForceDeleting` 同步封锁该项目的新任务认领（不推进 `next_run_at` 也不消耗一次性 `runAt`）、手动触发与待发车校验（强删失败时自动恢复）；`dispatchRun` 在调 `runtime.run` 前零异步间隙同步执行 `onBeforeEngineLaunch` 消费可撤销启动许可（`consumeLaunchPermit` 事务校验并盖戳 `launched_at`）并复核 `isProjectForceDeleting`，终态写入经 `finishRunIfRunning` 仅在 `status='running'` 时生效，杜绝唤醒记忆加载与强删磁盘清理窗口内的引擎误调用或覆盖 `skipped`。绑定了 `bot_id` 的任务由组合根经 `setScheduledJobBotHook` 接线：起跑前及唤醒记忆加载后均复查 Bot/项目活跃（一次性任务按 `runId` 许可放行而不被 `claimDue` 置 `enabled=0` 误杀），按 `botId` 持单飞锁，轮转/新建采用失败即中止原子初始化（先落库验证 `sessions.bot_id` 与受 Bot 权限上限钳制的配置再切换绑定，失败清理残余会话并标 `failed`，绝不降级为普通会话）。agent 侧同一能力经受管 MCP `cloudcli-scheduled-tasks` 暴露（`cron` / `runAt` 二选一），默认绑定调用它的会话；整个功能由 Settings 的全局开关驱动，关闭后任务不触发、Tab 与 composer 任务入口隐藏。轮询 pass 只同步执行「领取+起跑」（`claimInFlight` 仅防领取重入），回合后台化跟踪（`activeRunPromises`，settle 即广播 `scheduled_jobs_changed`），单个慢/挂起回合不再阻塞后续轮询的领取；无人值守回合（定时与手动立即运行）带审批卡超时（默认 2 分钟，`CLOUDCLI_SCHEDULED_APPROVAL_TIMEOUT_MS` 可覆盖），超时经 `resolveToolApproval` 自动拒绝以释放会话与 Bot 锁 |
 
 | 统一分发 | `server/modules/providers/services/provider-runtime.service.ts` → `IProviderRuntime.run(command, options, writer, context)` |
-| 出站写入 | `chat-session-writer.service.ts`（`ChatSessionWriter`）：**先过线上契约闸门**（`server/shared/normalized-message-contract.ts`：信封坏了整条丢、协议未声明的字段剥掉并点名记录，见 [providers.md](./providers.md)），再吞掉 `session_created`、把 provider 原生 id 重映射为 app session id、给每事件打**单调 `seq`**、扇出给所有 watching socket |
+| 出站写入 | `chat-session-writer.service.ts`（`ChatSessionWriter`）：**先过线上契约闸门**（`server/shared/normalized-message-contract.ts`：信封坏了整条丢、协议未声明的字段剥掉并点名记录，见 [providers.md](./providers.md)），再吞掉 `session_created`、把 provider 原生 id 重映射为 app session id、给每事件打**单调 `seq`**、扇出给所有 watching socket；可选 `onPermissionLifecycle` 观察者在 `permission_request`/`permission_cancelled` 出站时回调，供无人值守定时回合挂审批超时定时器（provider 无关） |
 | 终态 | 每次运行**恰好一个 `complete`**（成功/失败/中止都是）；`error` 是信息性行，不终止 run |
 
 ### 非抢断式异步任务接续与定时消息对比
@@ -89,8 +89,12 @@ flowchart TD
 
 ### 模型选择与分组呈现（ComposerModelMenu）
 
-- 输入框底部的模型菜单按 `ProviderModelOption` 呈现；当选项带有 `group` 字段时，前端以 `ComposerMenuHeading` 划分展示区块。同名模型的区分靠每行的 `description`（如 OpenCode Zen / Go 网关、zcode 引擎目录的 `providerLabel`），折叠行与每个选项都显示。目前 zcode 的模型目录取自引擎（`settings.model.available`），不带 `group`。
-- 选项标识与展示解耦：底层 `value` 允许包含 Provider 前缀（例如 `account:bigmodel-individual-coding-plan/GLM-5.3-Flash`）以保障后端唯一路由；触发器与折叠标题通过友好前缀截断与 `label` 解析，保证用户可见区域始终展示人类可读的友好名称，绝不泄露底层内部原始 ID。
+`src/shared/ui/ComposerModelMenu.tsx` 目前只被聊天输入框使用（项目编排面板的手动派发表单已移除）。调用方传入作用域键（`scopeKey`）、模型和推理强度选项并管理选择状态；组件按视口宽度（`640px`）单实例切换移动端贴底 Bottom Sheet（模态抽屉各关闭路径归还触发器焦点）与桌面端 `380px` Popover（点选与 `Escape` 归还焦点，点击外部不抢夺输入焦点；上方空间不足且下方更充裕时自动向下翻转，短空间回退为整层纵向滚动以防模型列表被压缩为 `0px`）。
+
+- 聊天中点选模型立即更新勾选、推理选项和发送用的模型。同一会话按点击顺序保存，只有最后一次选择能清除待保存状态；保存失败时显示提示并恢复最近确认的模型，保留独立的推理强度选择。已有会话保存成功后才更新新会话默认值。
+- 模型区首屏直出：当 `ProviderModelOption` 带有 `group` 字段时按 `ComposerMenuHeading` 分组渲染；无分组且超过 4 项的扁平列表首屏展示前 3 项（及当前命中的尾部项），其余折叠至“更多模型”。同名模型靠每行的 `description` 区分（如 OpenCode Zen / Go 网关、zcode 引擎目录的 `providerLabel`）。
+- 推理强度与执行模式动态解耦：组件将模型声明的 `effortOptions` 动态投影为单行推理深度分段条与底部执行模式开关卡片（`ultra` / `ultracode` / `persistent` / `thinking`，无模式项时隐藏），对外仍透传单一 `effort` 字符串；关闭执行模式时按 `scopeKey + model` 隔离的“当前作用域记忆深度 → 模型默认深度 → `default`”安全回退，避免跨会话或跨模型串用深度。
+- 选项标识与展示解耦：底层 `value` 允许包含 Provider 前缀（例如 `account:bigmodel-individual-coding-plan/GLM-5.3-Flash`）以保障后端唯一路由；触发器与列表项通过前缀剥离与简称缩写，确保用户可见区域始终展示友好名称，绝不泄露内部原始 ID。
 
 ### 子 agent 卡片只认 `Agent`
 
@@ -117,7 +121,7 @@ flowchart TD
 - 引擎运行时发 `permission_request` 帧 → 前端 `src/modules/chat/context/PermissionContext.tsx` → 用户应答 `chat.permission-response` → `chat-websocket.service.ts` `handlePermissionResponse` → `providerRuntimeService.resolveToolApproval` 广播到各引擎的 `permissions` 网关（`server/shared/types.ts` `ProviderRuntimePermissionGateway`）。
 - `chat.subscribe` 应答（`chat_subscribed`）携带处理中状态与挂起权限，多标签/重连后权限卡不丢（历史教训：挂起列表裸字符串契约破裂产生"僵尸权限卡"，已由形状校验 + `toolCallId` 缓存键收口）；已应答或撤回的请求通过 `permission_resolved` / `permission_cancelled` 实时及重放撤销，防止旧卡片死灰复燃。
 - **挂起询问的兜底重读**：provider 的事件流可能丢事件（opencode 的引擎事件流明确"volatile"：消费慢就断流，断流期间的事件永久丢失），丢掉的 `permission.asked` / `form.created` 不会出现在任何回放里，模型就会等一张 UI 永远看不到的卡。因此 `chat.subscribe` 对**仍在处理中**的会话额外调 `reconcilePendingInteractions`（runtime 可选切面 `ProviderRuntimePermissionGateway.reconcilePending?`，经 `provider-runtime.service.ts` 广播到各引擎），由引擎（opencode：`GET /api/session/:id/form` + `/permission`）重读自己内存里的挂起集合，把多出来的卡补发成 `permission_request` 帧；按 requestId 幂等，所以事件流每次重连后对每个活跃 run 也会跑一遍。打开会话即可回答，不再只有"中断"一条路。
-- 引擎侧：claude 走 SDK 的 `canUseTool` 回调；zcode 走引擎权限桥 + 四档权限模式映射（`chat.send` 的 `options.permissionMode` → 引擎 set_mode）；codex 走 app-server 的反向 JSON-RPC 请求（`item/{commandExecution,fileChange,permissions}/requestApproval`），该请求在被应答前整个 turn 都是阻塞的，因此**必须**应答——run 结束时仍挂着的一律发 `permission_cancelled` 并按拒绝收尾。能力有无由矩阵的 `supportsPermissionRequests` 表达。
+- 引擎侧：claude 走 SDK 的 `canUseTool` 回调；zcode 走引擎权限桥 + 四档权限模式映射（`chat.send` 的 `options.permissionMode` → 引擎 set_mode；客户端未携带时服务端回填会话行存储的 `permission_mode`——编排派发的 worker 会话在 `createAppSession` 时由执行内核写入，手动续聊因此不回落默认档）；codex 走 app-server 的反向 JSON-RPC 请求（`item/{commandExecution,fileChange,permissions}/requestApproval`），该请求在被应答前整个 turn 都是阻塞的，因此**必须**应答——run 结束时仍挂着的一律发 `permission_cancelled` 并按拒绝收尾。能力有无由矩阵的 `supportsPermissionRequests` 表达。
 - 批准记忆（`rememberEntry`）各引擎语义不同：claude 往 `allowedTools` 追加一条规则，codex 改答 `acceptForSession`（由引擎自己记住本会话）。
 - **谁来复核由引擎配置决定，适配器不覆盖**：codex 的 `approvals_reviewer`（`user` / `auto_review` / `guardian_subagent`）决定请求是否在到达客户端前就被自动裁决；在 `thread/start` 里写死这个值等于悄悄推翻用户自己的设置。
 
@@ -188,7 +192,7 @@ flowchart LR
 - **`src/modules/chat/utils/sessionTimelineStore.ts`**（`SessionTimelineStore`）：不 import React。每会话一个三区互斥 slot（Zone 1 `serverMessages` / Zone 2 `liveOverlay` / Zone 3 `ephemeralNotices` + 分页元数据 + 流式分段缓冲 + 重连 resume seq）。`applyServerEvent` 是时间线状态的唯一入口：内部路由表 `SERVER_EVENT_ROUTES` 一行定义一个 kind 的 flush 门/动作，并产出副作用指令；交互发送走 `beginOptimisticTurn`，本地提示与错误走 `appendEphemeralNotice`。
 - **`src/modules/chat/hooks/useSessionStore.ts`**：React 适配器，每次应用挂载建一个 store，`notify` 触发重渲染——**非 React → React 的唯一提交边界**。
 - **渲染层对引擎无感**：`MessageComponent` 等共用渲染组件**不得**按引擎名分支。引擎的私有包装在各自适配器归一化掉（例如 Codex 的 `<proposed_plan>` 由适配器拆成与 Claude 一致的 `ExitPlanMode` 计划卡，实时/会话读取/持久化三条路都做），详见 [providers.md](./providers.md)。
-- **工具卡片**：`ToolRenderer` 通过工具名查询显示配置，实时与历史工具行共用同一入口。Antigravity 的 `update_steps` 在显示配置里把步骤标题和状态转换为 Checklist 清单项，兼容数组和 JSON 数组字符串。参数无法解析时保留原始输入和结果。
+- **工具卡片**：`ToolRenderer` 通过工具名查询显示配置，实时与历史工具行共用同一入口。Antigravity 的 `update_steps` 在显示配置里把步骤标题和状态转换为 Checklist 清单项，兼容数组和 JSON 数组字符串，并支持 `pending`/`in_progress`/`done`/`completed`/`failed`/`skipped` 状态。参数无法解析时保留原始输入和结果。
 - **渲染层**：空态/加载态由 ChatInterface 直接渲染（无消息时 Pane 不挂载）；`ChatMessagesPane` 只承载 transcript——它把状态层给的 `transcriptItems` 交给 virtua 虚拟化渲染，自己不再决定显示哪些行。`ChatMessage` 是纯视图模型：`type` 为 `user|assistant|error` 三值联合，assistant 子形态靠 `isToolUse`/`isThinking` 等 is* 旗标区分，由 convertRow 每次从 NormalizedMessage 重建，不落盘（JSON 导出是唯一序列化面）。
 
 ### 两条硬不变量（store 与渲染器的契约，方法实现必须保持）
@@ -246,7 +250,7 @@ flowchart LR
 
 **读数带会话归属。** `useChatSessionState` 把读数存成 `{ sessionId, budget }`，只有 `sessionId` 等于当前查看会话时才交给渲染。实时帧、历史页的 `tokenUsage`、切换会话时的 `/token-usage` 补拉三条写入路径都走这个归属：用户在慢链路上切走后，上一个会话迟到的响应仍落进它自己的 slot，但不会顶掉新会话的读数，也不会让新会话显示旧数字。空读数（无窗口且无用量）不会保留任何跨会话的旧值。
 
-展示位置：桌面主栏显示完整 chip（点击进详情），输入框顶沿另有细进度条 `ContextUsageBar`；手机主栏在输入框与底部工具行之间常驻一条用量状态行（`ComposerUsageStatusLine`）：通栏进度条兼作输入框分隔线（渲染该行时去掉 footer 的 border-t，sm+ 恢复桌面 chip 布局），右对齐数字（如 198K / 1.0M），70% 起变琥珀、90% 起变红。状态行纯展示，明细入口是工具行的用量图标按钮；顶沿细条在手机上不画，每个视口只有一条进度条。原先的移动端「＋」面板已删除。
+展示位置：所有断点共用一条用量状态行（`ComposerUsageStatusLine`），常驻于输入框与底部工具行之间：通栏进度条兼作输入框分隔线（渲染该行时 footer 在所有断点去掉 border-t），右对齐数字（如 198K / 1.0M），70% 起变琥珀、90% 起变红；刚压缩完、引擎还报不出占用时改为显示压缩摘要的大小（`summaryBytes`），不画进度条。进入 token 明细（/cost）的入口在所有断点统一为工具行里的常驻图标按钮（ActivityIcon）；2026-12-21 起桌面数字 chip（`TokenUsageSummary`）已移除。移动端「＋」面板收纳附件、命令与清空上下文这几个低频工具，用量入口始终留在工具行。
 
 按钮值只在「切换会话」「一轮结束」「页面回到前台」时刷新：手机休眠或标签页后台化期间收不到 `token_budget`，回到前台由 `useChatSessionState` 的 `visibilitychange` 监听补拉一次；WebSocket 重连走既有的历史尾页刷新，历史页同样带回上下文快照。`/cost` 的返回只覆盖上下文三项，不会把累计量写进按钮。
 
@@ -277,6 +281,9 @@ flowchart LR
 ## 本机执行 MCP 的会话
 
 execution 模块复用聊天运行登记和应用会话映射，外部派发的会话可在界面查看并处理审批。
+`CLIENT_RESERVED_RUNTIME_OPTIONS` 拦截客户端传入的 `cwd`、`projectPath`、`residentBetweenTurns`、`suppressNotifications`、`sessionMcpServers`、`botSystemPrompt`、`botRunSource`、`botRunToken` 与 `onBeforeEngineLaunch`；普通聊天从会话行取 `worktree_path ?? project_path`。Worker 手动续聊由执行内核返回任务的 `cwd` 和生效权限，强制原生续跑，忽略客户端的工具授权覆盖。原生会话同步保留任务主项目和工作树根。
+`runDetachedChatTurn` 支持可选 `residentBetweenTurns`（worker 传 `false` 避免挤占交互常驻池）、`suppressNotifications`（屏蔽常规完工/失败推送，但不屏蔽 `permission_request` 推送）、`botRunSource` / `botRunToken`（编排回调与定时任务走 Bot 单飞锁与按次唤醒上下文）与 `onBeforeEngineLaunch`（所有前置异步准备完成后、引擎接管前的同步启动许可消费）；`unattendedApprovalTimeoutMs`（无人值守回合的审批卡超时，超时自动拒绝并释放会话/Bot 锁）。
+`setExecutionSessionHook` 由 `server/index.ts` 组合根注入，用户手动进入 Worker 会话续聊时由执行内核接管为 `manual_chat` run 并持按 `taskId` 的互斥锁；`setBotSessionTurnHook` 同样由组合根注入，使绑定 `bot_id` 的会话在入跑前完成单 Bot 互斥占位、权限上限钳制（同步钳制顶层 `skipPermissions` 与 `toolsSettings.skipPermissions`，防止旧偏好绕过默认审批）、L0（Claude/Codex 首次冻结至 `sessions.bot_l0_snapshot` 经 `botSystemPrompt` 原生透传，`/clear` 后刷新；ZCode/Antigravity 首轮走信封）或唤醒上下文组装与会话级 `cloudcli-bot` MCP 注入，`ChatSessionWriter.send` 在出站时同步剥离实时回显用户行中的 `[CloudCLI Bot Context]` 信封为 `botContextBadge`；前端 `ChatInterface` 在 `selectedSession.botId` 非空时于消息区顶部挂载 `BotSessionBar`（身份徽章、权限上限、停用/归档只读提示与一键恢复、配置弹窗）并在右侧并排停靠 `BotMemoryPanel`（L1 工作台 2KB 字节条编辑 + L2/L3 记忆账本检索/标失效/重建索引，窄屏切抽屉），`useChatMessages` 与 `MessageComponent` 透传并渲染用户行上的 `botContextBadge`（区分 `interactive` 与 `wakeup` 模式）；任务状态变化经 `broadcastExecutionTasksChanged` 推送轻量 `execution_tasks_changed` 帧通知前端刷新（`SessionTimelineStore` 作为非时间线信号放行）；`ChatComposer` 在总控会话输入框上方挂载 `ExecutionTaskStrip`；`session_upserted` 与项目会话列表携带可选 `orchestrationParentSessionId` 与 `botId` 以支持侧栏跨引擎子会话折叠及 Bot 归属识别。
 执行模块等待引擎回合结束与后台工作收尾后，才向 `chatRunRegistry` 发送最终 complete；
 MCP 客户端连接断开不关闭会话。运行记录与查询游标由 execution 模块保存，规则见 providers.md「本机执行 MCP」。
 
@@ -296,3 +303,8 @@ MCP 客户端连接断开不关闭会话。运行记录与查询游标由 execut
 `contextCleared` 标记的分隔行（前端 MessageComponent 渲染为「上下文已清空」分隔条）。同步器在**项目准入之前**
 检查 superseded 并补记转录路径（`recordSupersededTranscriptPath`），所以先清空、后被索引的文件也能回读。
 `/clear` 内建命令与 composer 橡皮擦按钮都走同一条客户端链：确认 → 调 API → 清 token 计数 → 重载历史。
+
+总控任务条通过聊天页已有会话导航打开 Worker 审批。任务条和面板分别按会话和项目重新挂载，防止上一范围内尚未完成的操作刷新当前列表。
+
+手动 Worker 续聊绑定当前聊天轮次，`task_cancel` 只向该轮次发出停止请求。网关保留引擎终帧的退出结果，手动续聊的结算同时检查运行结果和后台活动。
+终帧同时携带 `aborted: true` 和零退出码时，网关将该回合记为取消。

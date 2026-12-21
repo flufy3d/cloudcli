@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
-import { DownloadContext } from '@/shared/context/DownloadContext';
+import { DownloadContext } from '@/modules/downloads';
 import type * as sharedApi from '@/shared/api';
 import type * as sharedUtils from '@/shared/utils';
 import type { SignedMediaRequest } from '@/shared/types';
@@ -137,4 +137,79 @@ it('hands the project source to the workspace host without fetching a Blob', asy
   fireEvent.click(await screen.findByRole('button', { name: '下载' }));
   expect(start).toHaveBeenCalledWith({ kind: 'project', projectId: 'editor-p', path: '/repo/film.mp4' }, 'film.mp4');
   expect(fetchMock).not.toHaveBeenCalled();
+});
+
+it('closes non-sidebar media modals on backdrop click and top-layer Escape', async () => {
+  const onClose = vi.fn();
+  render(<CodeEditorMediaPreview file={{ name: 'film.mp4', path: '/repo/film.mp4', projectId: 'editor-p' }}
+    kind="video" projectId="editor-p" isSidebar={false} isFullscreen={false} onClose={onClose} onToggleFullscreen={() => {}}
+    labels={labels} />);
+
+  const dialog = await screen.findByRole('dialog', { name: 'film.mp4' });
+  expect(dialog.getAttribute('aria-modal')).toBe('true');
+
+  const higherModal = document.createElement('div');
+  higherModal.setAttribute('aria-modal', 'true');
+  document.body.appendChild(higherModal);
+  try {
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+  } finally {
+    higherModal.remove();
+  }
+
+  fireEvent.click(dialog);
+  expect(onClose).toHaveBeenCalledTimes(1);
+
+  fireEvent.keyDown(window, { key: 'Escape' });
+  expect(onClose).toHaveBeenCalledTimes(2);
+});
+
+it('displays relative project paths and abbreviated external paths in media headers while copying the full path', async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+  const { rerender } = render(
+    <CodeEditorMediaPreview
+      file={{ name: 'film.mp4', path: '/Users/azrael/workspaces/cloudcli/assets/demo/film.mp4', projectId: 'editor-p' }}
+      kind="video"
+      projectId="editor-p"
+      projectPath="/Users/azrael/workspaces/cloudcli"
+      isSidebar
+      isFullscreen={false}
+      onClose={() => {}}
+      onToggleFullscreen={() => {}}
+      labels={labels}
+    />,
+  );
+  const relativeEl = await screen.findByText('assets/demo/film.mp4');
+  expect(relativeEl.getAttribute('title')).toBe('/Users/azrael/workspaces/cloudcli/assets/demo/film.mp4');
+  fireEvent.click(screen.getByRole('button', { name: '复制路径' }));
+  await waitFor(() =>
+    expect(writeText).toHaveBeenCalledWith('/Users/azrael/workspaces/cloudcli/assets/demo/film.mp4'),
+  );
+
+  rerender(
+    <CodeEditorMediaPreview
+      file={{
+        name: 'clip.mp4',
+        path: '/Users/azrael/.gemini/antigravity/brain/d0310275/clip.mp4',
+        projectId: 'editor-p',
+        isReadOnlyExternal: true,
+      }}
+      kind="video"
+      projectId="editor-p"
+      projectPath="/Users/azrael/workspaces/cloudcli"
+      isSidebar
+      isFullscreen={false}
+      onClose={() => {}}
+      onToggleFullscreen={() => {}}
+      labels={labels}
+    />,
+  );
+  const externalEl = await screen.findByText('~/.gemini/…/d0310275/clip.mp4');
+  expect(externalEl.getAttribute('title')).toBe('/Users/azrael/.gemini/antigravity/brain/d0310275/clip.mp4');
+  fireEvent.click(screen.getByRole('button', { name: '复制路径' }));
+  await waitFor(() =>
+    expect(writeText).toHaveBeenCalledWith('/Users/azrael/.gemini/antigravity/brain/d0310275/clip.mp4'),
+  );
 });

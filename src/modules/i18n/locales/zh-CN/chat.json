@@ -251,6 +251,7 @@
     },
     "clickToChangeMode": "点击更改权限模式（或在输入框中按 Tab）",
     "showAllCommands": "显示所有命令",
+    "moreTools": "更多功能",
     "clearInput": "清空输入",
     "expandEditor": "全屏编辑",
     "collapseEditor": "退出全屏",
@@ -429,6 +430,14 @@
     "forkFromHere": "从此处派生",
     "answeredBy": "由 {{model}} 回答"
   },
+  "quote": {
+    "reply": "在回复中引用",
+    "replyInNewSession": "在新会话中引用",
+    "copy": "复制",
+    "menuLabel": "所选文本操作",
+    "goToSource": "跳转到被引用的消息",
+    "untitledSource": "之前的会话"
+  },
   "composer": {
     "editing": {
       "title": "正在替换先前的消息",
@@ -441,7 +450,7 @@
       "hint": "发送消息将排队，任务完成后自动发送",
       "hintShort": "发送将排队",
       "hintTurn": "发送消息将排队，本轮结束后发送",
-      "hintTurnShort": "本轮结束后发送",
+      "hintTurnShort": "现在发送将排队",
       "abort": "中止后台任务",
       "abortButton": "中止",
       "hintContinue": "可直接发送，后台任务继续运行",
@@ -454,7 +463,44 @@
     "model": "模型",
     "effortDefault": "默认",
     "loadingModels": "正在加载模型…",
+    "loadModelsFailed": "加载模型失败 — 点击重试",
     "modelMenu": "选择模型和推理强度",
+    "showMoreModels": "更多模型 ({{count}})",
+    "hideMoreModels": "收起更多模型",
+    "closeModelMenu": "关闭模型选择器",
+    "effortOverridden": "当前由执行模式接管，关闭后恢复原档位",
+    "effortTier": {
+      "default": "默认",
+      "none": "关闭",
+      "minimal": "极简",
+      "low": "Low",
+      "medium": "Med",
+      "high": "High",
+      "xhigh": "Xhigh",
+      "max": "Max"
+    },
+    "effortDesc": {
+      "default": "使用模型默认推理配置",
+      "none": "不进行额外推理，直接输出结果",
+      "minimal": "极简思考开销，优先保证低延迟",
+      "low": "响应最快，适合简单问答与微调",
+      "medium": "平衡速度与推理深度，适合日常开发任务",
+      "high": "更深入分析，适合跨文件重构与排障",
+      "xhigh": "高强度推理，适合复杂架构与棘手问题",
+      "max": "最大思考预算，耗时与开销显著上升"
+    },
+    "modeTitle": {
+      "ultra": "Ultra",
+      "ultracode": "Ultracode",
+      "persistent": "Persistent",
+      "thinking": "Thinking"
+    },
+    "modeDesc": {
+      "ultra": "自动任务委派",
+      "ultracode": "高强度推理与动态工作流编排",
+      "persistent": "长时持续运行",
+      "thinking": "开启显式思考链"
+    },
     "commands": {
       "help": "显示 Claude Code 的帮助文档",
       "models": "查看当前服务商可用的模型",
@@ -472,14 +518,6 @@
     "dismiss": "移除",
     "unsupported": "该引擎不支持旁路提问。",
     "noSession": "旁路提问需要一个已有的会话；这个会话还没有开始。"
-  },
-  "quote": {
-    "reply": "在回复中引用",
-    "replyInNewSession": "在新会话中引用",
-    "copy": "复制",
-    "menuLabel": "所选文本操作",
-    "goToSource": "跳转到被引用的消息",
-    "untitledSource": "之前的会话"
   },
   "export": {
     "trigger": "导出对话",
@@ -703,5 +741,9 @@
     "send": "回答",
     "skip": "跳过",
     "answered": "已回答"
+  },
+  "botContextBadge": {
+    "interactive": "Bot 角色上下文 · {{name}}",
+    "wakeup": "Bot 自动唤醒 · {{name}}"
   }
 }

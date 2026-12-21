@@ -10,6 +10,7 @@ import {
   notifyPermissionRequired,
   rememberSessionReplyPreview,
 } from '@/modules/notifications/index.js';
+import { stripBotContextEnvelope } from '@/shared/bot-context-envelope.js';
 import { enforceNormalizedMessageContract } from '@/shared/normalized-message-contract.js';
 import {
   createCompleteMessage,
@@ -84,6 +85,16 @@ type ChatSessionWriterOptions = {
     toolName?: string;
     requestId: string;
     sessionName?: string | null;
+  }) => void;
+  /**
+   * Optional lifecycle observer for approval/question frames emitted on this
+   * run (used by unattended scheduled runs to bound approval wait time across
+   * all providers without modifying engine-specific bridges).
+   */
+  onPermissionLifecycle?: (event: {
+    kind: 'requested' | 'cancelled';
+    requestId: string;
+    toolName?: string;
   }) => void;
 };
 
@@ -180,6 +191,17 @@ export class ChatSessionWriter {
 
     const message = checked.message;
 
+    // Strip server-injected `[CloudCLI Bot Context]` envelopes from live echoed
+    // user prompts here so realtime frames match REST history (`prepareTranscriptMessages`)
+    // uniformly across all engines without per-provider frontend branches.
+    if (message.kind === 'text' && message.role === 'user' && typeof message.content === 'string') {
+      const stripped = stripBotContextEnvelope(message.content);
+      if (stripped) {
+        message.content = stripped.strippedText;
+        message.botContextBadge = stripped.badge;
+      }
+    }
+
     if (message.kind === 'session_created') {
       const announcedId =
         typeof message.newSessionId === 'string' && message.newSessionId
@@ -225,6 +247,16 @@ export class ChatSessionWriter {
           toolName: outbound.toolName,
           requestId: outbound.requestId,
           sessionName: this.options.sessionName ?? null,
+        });
+        this.options.onPermissionLifecycle?.({
+          kind: 'requested',
+          requestId: outbound.requestId,
+          toolName: outbound.toolName,
+        });
+      } else if (outbound.kind === 'permission_cancelled' && outbound.requestId) {
+        this.options.onPermissionLifecycle?.({
+          kind: 'cancelled',
+          requestId: outbound.requestId,
         });
       }
     }
