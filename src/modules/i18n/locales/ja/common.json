@@ -29,8 +29,6 @@
     "heading": "連携タスク",
     "pending": "確認待ち",
     "empty": "タスクなし",
-    "confirmed": "停止確認済み",
-    "unconfirmed": "停止未確認",
     "view": "会話を表示",
     "merge": "マージ",
     "cleanup": "削除",
@@ -348,26 +346,19 @@
   },
   "versionUpdate": {
     "title": "アップデートのお知らせ",
+    "upToDate": "最新バージョンです",
     "buttons": {
       "close": "閉じる",
       "later": "後で"
     },
     "ariaLabels": {
-      "closeModal": "バージョンアップグレードモーダルを閉じる",
+      "closeModal": "閉じる",
       "showSidebar": "サイドバーを表示",
       "settings": "設定",
       "updateAvailable": "アップデートあり",
       "closeSidebar": "サイドバーを閉じる",
       "resizeSidebar": "サイドバーの幅を変更"
-    },
-    "startingUpdate": "更新を開始しています...",
-    "updateStartedRestarting": "更新を開始しました。反映のためサーバーを再起動しているようです。",
-    "unexpectedResponse": "更新エンドポイントが想定外の応答（HTTP {{status}}）を返しました。下のコマンドで手動で更新してください。",
-    "connectionInterrupted": "サーバーとの接続が中断されました。更新の反映のため再起動中と思われます。",
-    "unknownError": "不明なエラー",
-    "refreshNow": "ウィンドウを更新しています...",
-    "refreshIn_one": "{{count}} 秒後にウィンドウを更新します。更新が反映されない場合は、環境を再起動してください。",
-    "refreshIn_other": "{{count}} 秒後にウィンドウを更新します。更新が反映されない場合は、環境を再起動してください。"
+    }
   },
   "commandPalette": {
     "title": "コマンドパレット",

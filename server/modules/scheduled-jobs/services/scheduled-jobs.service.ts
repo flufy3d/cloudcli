@@ -12,7 +12,7 @@ import type {
   ScheduledJobUpdate,
 } from '@/modules/database/index.js';
 import { isProjectForceDeleting } from '@/modules/projects/index.js';
-import { providerRuntimeService } from '@/modules/providers/index.js';
+import { providerCapabilitiesService, providerRuntimeService } from '@/modules/providers/index.js';
 import { broadcastScheduledJobsChanged } from '@/modules/websocket/index.js';
 import type { BotRow, LLMProvider } from '@/shared/types.js';
 import { AppError, normalizeProjectPath } from '@/shared/utils.js';
@@ -86,7 +86,31 @@ function normalizeOptions(value: unknown): Record<string, unknown> {
       statusCode: 400,
     });
   }
-  return value as Record<string, unknown>;
+  return { ...(value as Record<string, unknown>) };
+}
+
+/**
+ * Ensures `options.permissionMode` is supported by the target provider. Only falls back
+ * to the provider's default permission mode when the stored mode is not accepted by the
+ * target engine (for example rebinding a Claude `auto` job to a Codex session).
+ */
+function sanitizePermissionModeForProvider(
+  options: Record<string, unknown>,
+  provider: LLMProvider,
+): Record<string, unknown> {
+  const rawMode = typeof options.permissionMode === 'string' ? options.permissionMode.trim() : '';
+  if (!rawMode) {
+    return options;
+  }
+  const supported = providerCapabilitiesService.getProviderCapabilities(provider).permissionModes;
+  if (supported.length === 0 || supported.includes(rawMode)) {
+    return options;
+  }
+  const fallback = supported.includes('default') ? 'default' : supported[0];
+  return {
+    ...options,
+    permissionMode: fallback,
+  };
 }
 
 function readRequiredText(value: unknown, field: string, maxLength: number): string {
@@ -398,35 +422,13 @@ export const scheduledJobsService = {
     let botId: string | null = null;
     let rotateAfterDays: number | null = null;
 
-    if (sessionMode === 'reuse') {
-      sessionId = readRequiredText(input.sessionId, 'sessionId', 200);
-      const bound = resolveReuseSession(sessionId);
-      if (requestedBotId && bound.botId !== requestedBotId) {
-        throw new AppError('The specified botId does not match the bound session.', {
-          code: 'INVALID_SCHEDULED_JOB',
-          statusCode: 400,
-        });
-      }
-      if (bound.botId) {
-        assertBotAcceptsEnabledScheduledJob(bound.botId);
-      }
-      provider = bound.provider;
-      projectPath = bound.projectPath;
-      botId = bound.botId;
-      rotateAfterDays = input.rotateAfterDays === undefined ? null : readRotateAfterDays(input.rotateAfterDays);
-    } else {
-      if (input.rotateAfterDays !== undefined && input.rotateAfterDays !== null) {
-        throw new AppError('Only a job that reuses a session can rotate it.', {
-          code: 'INVALID_SCHEDULED_JOB',
-          statusCode: 400,
-        });
-      }
+    const resolveUnboundTarget = (): { provider: LLMProvider; projectPath: string; botId: string | null } => {
       if (requestedBotId) {
         const bot = assertBotAcceptsEnabledScheduledJob(requestedBotId);
         const rawProvider = typeof input.provider === 'string' && input.provider.trim()
           ? input.provider.trim()
           : bot.default_provider;
-        provider = assertKnownProvider(rawProvider);
+        const resolvedProvider = assertKnownProvider(rawProvider);
         const rawProjectPath = typeof input.projectPath === 'string' && input.projectPath.trim()
           ? normalizeProjectPath(input.projectPath.trim())
           : bot.project_path;
@@ -436,12 +438,56 @@ export const scheduledJobsService = {
             statusCode: 400,
           });
         }
-        projectPath = bot.project_path;
-        botId = bot.bot_id;
-      } else {
-        provider = assertKnownProvider(readRequiredText(input.provider, 'provider', 40));
-        projectPath = readRequiredText(input.projectPath, 'projectPath', 2000);
+        return {
+          provider: resolvedProvider,
+          projectPath: bot.project_path,
+          botId: bot.bot_id,
+        };
       }
+      return {
+        provider: assertKnownProvider(readRequiredText(input.provider, 'provider', 40)),
+        projectPath: readRequiredText(input.projectPath, 'projectPath', 2000),
+        botId: null,
+      };
+    };
+
+    if (sessionMode === 'reuse') {
+      const hasSessionId = input.sessionId !== undefined
+        && input.sessionId !== null
+        && !(typeof input.sessionId === 'string' && input.sessionId.trim() === '');
+      if (hasSessionId) {
+        sessionId = readRequiredText(input.sessionId, 'sessionId', 200);
+        const bound = resolveReuseSession(sessionId);
+        if (requestedBotId && bound.botId !== requestedBotId) {
+          throw new AppError('The specified botId does not match the bound session.', {
+            code: 'INVALID_SCHEDULED_JOB',
+            statusCode: 400,
+          });
+        }
+        if (bound.botId) {
+          assertBotAcceptsEnabledScheduledJob(bound.botId);
+        }
+        provider = bound.provider;
+        projectPath = bound.projectPath;
+        botId = bound.botId;
+      } else {
+        const target = resolveUnboundTarget();
+        provider = target.provider;
+        projectPath = target.projectPath;
+        botId = target.botId;
+      }
+      rotateAfterDays = input.rotateAfterDays === undefined ? null : readRotateAfterDays(input.rotateAfterDays);
+    } else {
+      if (input.rotateAfterDays !== undefined && input.rotateAfterDays !== null) {
+        throw new AppError('Only a job that reuses a session can rotate it.', {
+          code: 'INVALID_SCHEDULED_JOB',
+          statusCode: 400,
+        });
+      }
+      const target = resolveUnboundTarget();
+      provider = target.provider;
+      projectPath = target.projectPath;
+      botId = target.botId;
     }
 
     if (isProjectForceDeleting(projectPath)) {
@@ -460,7 +506,7 @@ export const scheduledJobsService = {
       sessionMode,
       rotateAfterDays,
       prompt,
-      options: normalizeOptions(input.options),
+      options: sanitizePermissionModeForProvider(normalizeOptions(input.options), provider),
       cronExpression,
       timezone,
       runAt,
@@ -482,6 +528,7 @@ export const scheduledJobsService = {
    */
   update(userId: number, id: string, patch: {
     name?: unknown;
+    provider?: unknown;
     prompt?: unknown;
     options?: unknown;
     cronExpression?: unknown;
@@ -556,8 +603,12 @@ export const scheduledJobsService = {
     }
 
     // Provider, workspace, and Bot binding follow a bound session, exactly like at creation.
+    let reboundSessionId: string | null = null;
+    let boundProvider: LLMProvider | null = null;
     const rebind = (sessionId: string) => {
       const bound = resolveReuseSession(sessionId);
+      reboundSessionId = sessionId;
+      boundProvider = bound.provider;
       update.sessionId = sessionId;
       update.provider = bound.provider;
       update.projectPath = bound.projectPath;
@@ -571,20 +622,61 @@ export const scheduledJobsService = {
         update.sessionId = null;
         // Every run already gets a fresh session; there is nothing to rotate.
         update.rotateAfterDays = null;
+      } else if (patch.sessionId === null || (typeof patch.sessionId === 'string' && patch.sessionId.trim() === '')) {
+        // Explicit unbind: next run will create and bind a fresh session automatically.
+        update.sessionId = null;
+      } else if (patch.sessionId !== undefined) {
+        rebind(readRequiredText(patch.sessionId, 'sessionId', 200));
+      } else if (existing.session_id) {
+        rebind(existing.session_id);
       } else {
-        const sessionId = patch.sessionId !== undefined
-          ? readRequiredText(patch.sessionId, 'sessionId', 200)
-          : existing.session_id;
-        if (!sessionId) {
-          throw new AppError('A reused job needs a session.', {
+        update.sessionId = null;
+      }
+    } else if (patch.sessionId !== undefined && existing.session_mode === 'reuse') {
+      if (patch.sessionId === null || (typeof patch.sessionId === 'string' && patch.sessionId.trim() === '')) {
+        update.sessionId = null;
+      } else {
+        rebind(readRequiredText(patch.sessionId, 'sessionId', 200));
+      }
+    }
+
+    const finalSessionMode = update.sessionMode ?? existing.session_mode;
+    const finalSessionId = update.sessionId !== undefined ? update.sessionId : existing.session_id;
+    const isBoundReuse = finalSessionMode === 'reuse' && finalSessionId !== null;
+
+    if (patch.provider !== undefined) {
+      const requestedProvider = assertKnownProvider(readRequiredText(patch.provider, 'provider', 40));
+      if (isBoundReuse) {
+        const effectiveBoundProvider = boundProvider ?? (existing.provider as LLMProvider);
+        if (requestedProvider !== effectiveBoundProvider) {
+          throw new AppError('Provider cannot be changed while bound to an existing session.', {
             code: 'INVALID_SCHEDULED_JOB',
             statusCode: 400,
           });
         }
-        rebind(sessionId);
+      } else {
+        update.provider = requestedProvider;
       }
-    } else if (patch.sessionId !== undefined && existing.session_mode === 'reuse') {
-      rebind(readRequiredText(patch.sessionId, 'sessionId', 200));
+    }
+
+    const finalProvider = (update.provider ?? existing.provider) as LLMProvider;
+    const providerChanged = finalProvider !== existing.provider;
+    if (reboundSessionId !== null || update.options !== undefined || providerChanged) {
+      const mergedOptions: Record<string, unknown> = {
+        ...((update.options as Record<string, unknown> | undefined) ?? readOptions(existing.options)),
+      };
+      // Rebinding to an existing session clears stale task-level model/effort so
+      // the target session keeps its own model selection instead of being overwritten.
+      // Switching engines directly without supplying new options likewise drops the
+      // previous engine's model/effort so they do not leak into the new engine.
+      if (
+        (reboundSessionId !== null && (reboundSessionId !== existing.session_id || providerChanged))
+        || (providerChanged && patch.options === undefined)
+      ) {
+        delete mergedOptions.model;
+        delete mergedOptions.effort;
+      }
+      update.options = sanitizePermissionModeForProvider(mergedOptions, finalProvider);
     }
 
     if (patch.rotateAfterDays !== undefined) {

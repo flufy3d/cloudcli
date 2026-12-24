@@ -20,6 +20,19 @@ import type {
 } from '@/shared/types.js';
 import { AppError, asyncHandler, createApiSuccessResponse } from '@/shared/utils.js';
 
+import { manageFollowups, withFollowupCounts } from './bot-followups.service.js';
+import {
+  getBotConsolidationSettingsView,
+  resetBotConsolidationSettings,
+  updateBotConsolidationSettings,
+} from './bot-consolidation-settings.service.js';
+import {
+  fetchBotEmbeddingModels,
+  getBotEmbeddingSettingsView,
+  resetBotEmbeddingSettings,
+  testBotEmbeddingConnection,
+  updateBotEmbeddingSettings,
+} from './bot-embedding-settings.service.js';
 import type { BotMemoryManager } from './bot-memory-manager.service.js';
 import { botMemoryManager } from './bot-memory-manager.service.js';
 import { botsService } from './bots.service.js';
@@ -72,6 +85,38 @@ const openSessionBodySchema = z.object({
 
 const invalidateMemoryBodySchema = z.object({
   opId: z.string().min(1).max(200).optional(),
+}).strict();
+
+const updateEmbeddingSettingsBodySchema = z.object({
+  enabled: z.boolean(),
+  endpointUrl: z.string().max(2048),
+  model: z.string().max(256),
+  apiKey: z.string().max(2048).optional(),
+  clearApiKey: z.boolean().optional(),
+  timeoutMs: z.number().finite().min(1_000).max(60_000).optional(),
+  minVectorCosine: z.number().finite().min(0).max(1).optional(),
+}).strict();
+
+const testEmbeddingBodySchema = z.object({
+  endpointUrl: z.string().min(1).max(2048),
+  model: z.string().min(1).max(256),
+  apiKey: z.string().max(2048).optional(),
+  useStoredApiKey: z.boolean().optional(),
+  timeoutMs: z.number().finite().min(1_000).max(60_000).optional(),
+}).strict();
+
+const fetchEmbeddingModelsBodySchema = z.object({
+  endpointUrl: z.string().min(1).max(2048),
+  apiKey: z.string().max(2048).optional(),
+  useStoredApiKey: z.boolean().optional(),
+  timeoutMs: z.number().finite().min(1_000).max(60_000).optional(),
+}).strict();
+
+const updateConsolidationSettingsBodySchema = z.object({
+  mode: z.enum(['bot_default', 'custom']),
+  provider: z.enum(['claude', 'codex', 'zcode', 'antigravity']).nullable().optional(),
+  model: z.string().trim().max(200).nullable().optional(),
+  effort: z.string().trim().max(64).nullable().optional(),
 }).strict();
 
 function parseBody<T>(schema: z.ZodType<T>, rawBody: unknown): T {
@@ -196,6 +241,14 @@ export function createBotsRouter(options: {
 } = {}): express.Router {
   const memoryManager = options.memoryManager ?? botMemoryManager;
   const router = express.Router();
+  const ownerId = (req: Request) => Number((req as Request & { user?: { id?: number } }).user?.id);
+
+  router.post('/:botId/followups', asyncHandler(async (req: Request, res: Response) => {
+    const owner = ownerId(req);
+    if (!Number.isSafeInteger(owner) || owner <= 0) throw new AppError('需要登录', { code: 'UNAUTHORIZED', statusCode: 401 });
+    const bot = readRequiredParam(req.params.botId, 'botId');
+    res.json(createApiSuccessResponse(manageFollowups({ bot, owner }, req.body)));
+  }));
 
   router.get(
     '/',
@@ -206,7 +259,7 @@ export function createBotsRouter(options: {
         rawProjectPath || undefined,
         { includeArchived },
       );
-      res.json(createApiSuccessResponse({ bots }));
+      res.json(createApiSuccessResponse({ bots: withFollowupCounts(bots, ownerId(req)) }));
     }),
   );
 
@@ -223,11 +276,86 @@ export function createBotsRouter(options: {
     }),
   );
 
+  // Static `/settings/embedding*` routes MUST precede `/:botId`.
+  router.get(
+    '/settings/embedding',
+    asyncHandler(async (_req: Request, res: Response) => {
+      const settings = getBotEmbeddingSettingsView();
+      res.json(createApiSuccessResponse({ settings }));
+    }),
+  );
+
+  router.put(
+    '/settings/embedding',
+    asyncHandler(async (req: Request, res: Response) => {
+      const body = parseBody(updateEmbeddingSettingsBodySchema, req.body);
+      const settings = updateBotEmbeddingSettings(body);
+      res.json(createApiSuccessResponse({ settings }));
+    }),
+  );
+
+  router.delete(
+    '/settings/embedding',
+    asyncHandler(async (_req: Request, res: Response) => {
+      const settings = resetBotEmbeddingSettings();
+      res.json(createApiSuccessResponse({ settings }));
+    }),
+  );
+
+  router.post(
+    '/settings/embedding/test',
+    asyncHandler(async (req: Request, res: Response) => {
+      const body = parseBody(testEmbeddingBodySchema, req.body);
+      const result = await testBotEmbeddingConnection(body);
+      res.json(createApiSuccessResponse({ result }));
+    }),
+  );
+
+  router.post(
+    '/settings/embedding/models',
+    asyncHandler(async (req: Request, res: Response) => {
+      const body = parseBody(fetchEmbeddingModelsBodySchema, req.body);
+      const result = await fetchBotEmbeddingModels(body);
+      res.json(createApiSuccessResponse(result));
+    }),
+  );
+
+  // Static `/settings/consolidation` routes MUST precede `/:botId`.
+  router.get(
+    '/settings/consolidation',
+    asyncHandler(async (_req: Request, res: Response) => {
+      const settings = getBotConsolidationSettingsView();
+      res.json(createApiSuccessResponse({ settings }));
+    }),
+  );
+
+  router.put(
+    '/settings/consolidation',
+    asyncHandler(async (req: Request, res: Response) => {
+      const body = parseBody(updateConsolidationSettingsBodySchema, req.body);
+      const settings = updateBotConsolidationSettings({
+        mode: body.mode,
+        provider: (body.provider ?? null) as BotCoordinatorProvider | null,
+        model: body.model ?? null,
+        effort: body.effort ?? null,
+      });
+      res.json(createApiSuccessResponse({ settings }));
+    }),
+  );
+
+  router.delete(
+    '/settings/consolidation',
+    asyncHandler(async (_req: Request, res: Response) => {
+      const settings = resetBotConsolidationSettings();
+      res.json(createApiSuccessResponse({ settings }));
+    }),
+  );
+
   router.get(
     '/:botId',
     asyncHandler(async (req: Request, res: Response) => {
       const botId = readRequiredParam(req.params.botId, 'botId');
-      const bot = botsService.getBotSummaryById(botId);
+      const [bot] = withFollowupCounts([botsService.getBotSummaryById(botId)], ownerId(req));
       res.json(createApiSuccessResponse({ bot }));
     }),
   );
@@ -274,6 +402,16 @@ export function createBotsRouter(options: {
       const { disabledJobCount } = await botsService.archiveBot(botId);
       const bot = botsService.getBotSummaryById(botId);
       res.json(createApiSuccessResponse({ bot, disabledJobCount }));
+    }),
+  );
+
+  router.delete(
+    '/:botId',
+    asyncHandler(async (req: Request, res: Response) => {
+      const botId = readRequiredParam(req.params.botId, 'botId');
+      const cleanWorkspaceMeta = parseBooleanQuery(req.query.cleanWorkspaceMeta, 'cleanWorkspaceMeta');
+      const result = await botsService.deleteBot(botId, { cleanWorkspaceMeta }, memoryManager);
+      res.json(createApiSuccessResponse(result));
     }),
   );
 

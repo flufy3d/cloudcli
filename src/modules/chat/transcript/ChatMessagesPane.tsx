@@ -5,6 +5,7 @@ import { Virtualizer } from 'virtua';
 import type { VirtualizerHandle } from 'virtua';
 
 import type { AsyncQuestion, ChatMessage, Project, ProjectSession, LLMProvider, QuoteReference } from '@/shared/types';
+import { buildTurnBotMemoryBadges } from '@/modules/chat/utils/botMemoryToolBadge';
 import { getIntrinsicMessageKey } from '@/modules/chat/utils/messageKeys';
 import { isToolGroupItem } from '@/modules/chat/utils/toolGrouping';
 import type { MessageListItem } from '@/modules/chat/utils/toolGrouping';
@@ -328,6 +329,11 @@ function ChatMessagesPane({
     return { previousMessages, turnAnchors };
   }, [transcriptItems]);
 
+  const turnBotMemoryBadges = useMemo(
+    () => buildTurnBotMemoryBadges(transcriptItems),
+    [transcriptItems],
+  );
+
   const renderRow = useCallback((item: MessageListItem, index: number) => {
     const rowKey = isToolGroupItem(item)
       ? `tool-group-${getMessageKey(item.messages[0])}`
@@ -351,6 +357,7 @@ function ChatMessagesPane({
             showThinking={showThinking}
             selectedProject={selectedProject}
             provider={provider}
+            botMemoryEntries={turnBotMemoryBadges.get(index)}
           />
         ) : (
           <MessageComponent
@@ -375,6 +382,7 @@ function ChatMessagesPane({
             asyncQuestionAnswers={asyncQuestionAnswers}
             answeringAsyncQuestionIds={answeringAsyncQuestionIds}
             onAnswerAsyncQuestion={onAnswerAsyncQuestion}
+            botMemoryEntries={turnBotMemoryBadges.get(index)}
           />
         )}
       </div>
@@ -397,6 +405,7 @@ function ChatMessagesPane({
     showRawParameters,
     showThinking,
     transcriptItems,
+    turnBotMemoryBadges,
     asyncQuestionAnswers,
     answeringAsyncQuestionIds,
     onAnswerAsyncQuestion,

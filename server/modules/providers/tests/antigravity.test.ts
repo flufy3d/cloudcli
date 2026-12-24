@@ -13,6 +13,7 @@ import test, { mock } from 'node:test';
 import Database from 'better-sqlite3';
 
 import { closeConnection, initializeDatabase, sessionTurnFailuresDb, sessionsDb } from '@/modules/database/index.js';
+import { normalizeMcpToolResult } from '@/shared/index.js';
 import type { ProviderModelOption } from '@/shared/types.js';
 
 import { AntigravityProviderAuth } from '../list/antigravity/antigravity-auth.provider.js';
@@ -39,15 +40,14 @@ import { AntigravitySessionSynchronizer } from '../list/antigravity/antigravity-
 import { AntigravitySkillsProvider } from '../list/antigravity/antigravity-skills.provider.js';
 import { readCanonicalAntigravityTranscript } from '../list/antigravity/antigravity-transcript.provider.js';
 import { antigravityBackgroundWork } from '../list/antigravity/antigravity-subagent.js';
-import { AntigravitySessionsProvider } from '../list/antigravity/antigravity-sessions.provider.js';
+import {
+  AntigravitySessionsProvider,
+  cleanAntigravityMessageContent,
+} from '../list/antigravity/antigravity-sessions.provider.js';
 import { providerRegistry } from '../provider.registry.js';
 import { providerCapabilitiesService } from '../services/provider-capabilities.service.js';
 
 import { createWorkspaceFixture } from './workspace-fixture.js';
-
-// This file exercises the print runtime; pin the fallback explicitly so the
-// ACP default flip does not reroute these runs (docs/design/agyACP运行时.md).
-process.env.CLOUDCLI_ANTIGRAVITY_ACP = '0';
 
 /**
  * Sets environment variable `name` to `value` and returns a restore function
@@ -1083,6 +1083,33 @@ test('canonical Antigravity transcript reader restores causal order when a resul
   }
 });
 
+test('Antigravity history hides complete and truncated Bot envelopes', async () => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-bot-'));
+  const sessionId = 'hist-bot';
+  const transcriptDir = path.join(tempRoot, 'brain', sessionId, '.system_generated', 'logs');
+  const header = '<USER_REQUEST>\n[CloudCLI Bot Context botId=b1 botName=Faye mode=interactive]\nBot instructions';
+  const restoreDataDir = withEnvValue('CLOUDCLI_ANTIGRAVITY_DATA_DIR', tempRoot);
+  try {
+    await fs.mkdir(transcriptDir, { recursive: true });
+    await fs.writeFile(path.join(transcriptDir, 'transcript.jsonl'), [
+      { content: header + '\n[/CloudCLI Bot Context]\n\n巡检\n</USER_REQUEST>' },
+      { content: header, truncated_fields: ['content'] },
+      { content: '[CloudCLI Bot Context] 手写笔记' },
+    ].map((row, index) => JSON.stringify({ step_index: index, type: 'USER_INPUT', ...row })).join('\n'));
+    const { messages } = await new AntigravitySessionsProvider().fetchHistory(sessionId, {});
+    assert.deepEqual(messages.map((row) => row.content), ['巡检', '[CloudCLI Bot Context] 手写笔记']);
+    assert.deepEqual(messages[0]?.botContextBadge, {
+      botId: 'b1',
+      botName: 'Faye',
+      mode: 'interactive',
+      contextBody: 'Bot instructions',
+    });
+  } finally {
+    restoreDataDir();
+    await fs.rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
 test('AntigravitySessionsProvider fetchHistory pairs an out-of-order tool result with its own call', async () => {
   const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-out-of-order-'));
   const sessionId = 'hist-out-of-order';
@@ -1876,6 +1903,22 @@ test('AntigravitySessionSynchronizer indexes only top-level summaries and archiv
       0,
       'an unrelated provider session with the same provider-native id must stay active',
     );
+
+    summariesDb.prepare(`
+      INSERT INTO conversation_summaries
+        (conversation_id, title, workspace_uris, last_modified_time, status, parent_conversation_id, nesting_depth)
+      VALUES (?, ?, ?, ?, 'ACTIVE', '', 0)
+    `).run('another-conv', 'Other', JSON.stringify([`file://${workspaceDir}`]), new Date().toISOString());
+    // Start a full rescan and clear while the old row awaits worktree placement.
+    summariesDb.prepare("UPDATE conversation_summaries SET last_modified_time = ? WHERE conversation_id = 'fixture-conv-1'")
+      .run(new Date(Date.now() + 5000).toISOString());
+    const scanning = synchronizer.synchronize();
+    assert.equal(sessionsDb.clearProviderSessionContext(synced.session_id), true);
+    await scanning;
+    await synchronizer.synchronizeFileWithLifecycle(getAntigravitySummariesDbPath());
+    assert.equal(sessionsDb.getSessionById(synced.session_id)?.provider_session_id, null);
+    assert.ok(!sessionsDb.getSessionByProviderSessionId('fixture-conv-1'));
+    assert.ok(sessionsDb.getSessionByProviderSessionId('another-conv'));
   } finally {
     summariesDb.close();
     closeConnection();
@@ -2497,6 +2540,73 @@ test('an Antigravity checkpoint is a compaction: the shared row and its summary,
     const [done] = live('DONE');
     assert.equal(done.id, rows[0].id);
     assert.equal(done.content, 'Compacted');
+  } finally {
+    restoreDataDir();
+    await fs.rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('AntigravitySessionsProvider strips Created At / Completed At header from paired tool_result so MCP JSON parses cleanly', async () => {
+  const payload = {
+    status: 'proposed',
+    proposalId: 'prop-hist-1',
+    botId: 'bot-afei',
+    botName: '阿菲',
+    soulPrompt: '你是主动型个人助理。',
+    summary: '主动跟进待办与阻塞项',
+    suggestedGoals: ['盯紧待办'],
+    suggestedWakeupNote: '核对待办',
+  };
+  const rawWithHeader = `Created At: 2026-12-22T21:51:21+08:00\nCompleted At: 2026-12-22T21:51:21+08:00\n${JSON.stringify(payload)}`;
+
+  // tool_result strips the runner timestamp header; assistant mode keeps it so
+  // orphan-result detection (`looksLikeToolResultPayload`) stays intact.
+  assert.equal(cleanAntigravityMessageContent(rawWithHeader, 'tool_result'), JSON.stringify(payload));
+  assert.match(cleanAntigravityMessageContent(rawWithHeader, 'assistant'), /^Created At:/);
+
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-mcp-proposal-hist-'));
+  const sessionId = 'mcp-proposal-hist';
+  const transcriptDir = path.join(tempRoot, 'brain', sessionId, '.system_generated', 'logs');
+  await fs.mkdir(transcriptDir, { recursive: true });
+  await fs.writeFile(path.join(transcriptDir, 'transcript.jsonl'), [
+    JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-22T13:50:00Z', content: '<USER_REQUEST>\n更新人设\n</USER_REQUEST>' }),
+    JSON.stringify({
+      step_index: 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: '2026-12-22T13:51:00Z',
+      tool_calls: [{
+        name: 'call_mcp_tool',
+        args: {
+          ServerName: 'cloudcli-bot',
+          ToolName: 'bot_profile_propose',
+          Arguments: { soulPrompt: payload.soulPrompt, summary: payload.summary },
+        },
+      }],
+    }),
+    JSON.stringify({
+      step_index: 2,
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: '2026-12-22T13:51:21Z',
+      content: rawWithHeader,
+    }),
+  ].join('\n') + '\n');
+
+  const restoreDataDir = withEnvValue('CLOUDCLI_ANTIGRAVITY_DATA_DIR', tempRoot);
+  try {
+    const sessions = new AntigravitySessionsProvider();
+    const { messages } = await sessions.fetchHistory(sessionId, {});
+    const proposalCall = messages.find((msg) => msg.kind === 'tool_use' && msg.toolName === 'call_mcp_tool');
+    assert.ok(proposalCall?.toolResult, 'call_mcp_tool must pair with its result row');
+    assert.equal(proposalCall.toolResult.content, JSON.stringify(payload));
+
+    const normalized = normalizeMcpToolResult(proposalCall.toolResult.content, {
+      isError: proposalCall.toolResult.isError,
+    });
+    assert.deepEqual(normalized.toolUseResult, payload);
   } finally {
     restoreDataDir();
     await fs.rm(tempRoot, { recursive: true, force: true });

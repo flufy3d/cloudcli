@@ -567,16 +567,17 @@ CREATE INDEX IF NOT EXISTS idx_execution_callbacks_coord_status ON execution_cal
 `;
 
 /**
- * Project-scoped multi-instance Bot control-plane definitions and L0/L1 state.
+ * Exclusive workspace-scoped Bot control-plane definitions (`1 workspace ↔ 0..1 Bot`).
  *
  * Scoped to `project_path` (like `sessions`) rather than `user_id` so credential resets
- * never cascade-delete project Bots. `permission_mode` defaults to `'default'` to keep
- * approvals enabled unless explicitly elevated per Bot.
+ * never cascade-delete project Bots. `permission_mode` defaults to `'acceptEdits'` so Bots
+ * auto-accept file edits out of the box while keeping command approvals active unless elevated.
+ * `soul_prompt` and `working_state_json` mirror the workspace's `AGENTS.md` and `.bot/STATE.md`.
  */
 export const BOTS_TABLE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS bots (
     bot_id TEXT PRIMARY KEY NOT NULL,
-    project_path TEXT NOT NULL,
+    project_path TEXT NOT NULL UNIQUE,
     slug TEXT NOT NULL,
     name TEXT NOT NULL,
     avatar TEXT,
@@ -585,35 +586,84 @@ CREATE TABLE IF NOT EXISTS bots (
     default_provider TEXT NOT NULL DEFAULT 'zcode',
     default_model TEXT,
     default_effort TEXT,
-    -- Default preserves approval ('default'); unattended elevated permission modes must be
+    -- Defaults to auto-accepting file edits ('acceptEdits'); unattended elevated permission modes must be
     -- explicitly granted per Bot and validated against ProviderCapabilities.permissionModes.
-    permission_mode TEXT NOT NULL DEFAULT 'default',
-    -- L0: core persona, boundaries, and SOP (max 8192 characters)
+    permission_mode TEXT NOT NULL DEFAULT 'acceptEdits',
+    -- Mirror of workspace AGENTS.md persona block (max 8192 characters)
     soul_prompt TEXT NOT NULL DEFAULT '',
-    -- L1: fixed-size short-term working state JSON (strictly capped at 2048 UTF-8 bytes)
+    -- Mirror of workspace .bot/STATE.md short-term workbench JSON (strictly capped at 2048 UTF-8 bytes)
     working_state_json TEXT NOT NULL DEFAULT '{"activeGoals":[],"blockers":[],"nextWakeupNote":""}',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE(project_path, slug),
     FOREIGN KEY (project_path) REFERENCES projects(project_path) ON DELETE CASCADE ON UPDATE CASCADE
 );
 `;
 
-/**
- * Durable manifest of Bot disk directories pending physical cleanup after a project force-delete.
- *
- * Written before the project and cascading `bots` rows are removed so disk I/O failures or
- * crashes never strand unrecoverable orphan ledgers; `botsService.drainPendingStorageCleanups()`
- * retries every remaining entry idempotently.
- */
-export const BOT_STORAGE_CLEANUP_QUEUE_TABLE_SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS bot_storage_cleanup_queue (
-    bot_id TEXT PRIMARY KEY NOT NULL,
-    project_path TEXT NOT NULL,
-    last_error TEXT,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+/** Applied after the Bots migration to existing and fresh databases. */
+export const BOT_FOLLOWUPS_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS bot_followup_settings (
+  bot TEXT NOT NULL REFERENCES bots(bot_id) ON DELETE CASCADE,
+  owner INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  enabled INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(bot,owner)
 );
+CREATE TABLE IF NOT EXISTS bot_followup_plans (
+  bot TEXT NOT NULL, owner INTEGER NOT NULL, zone TEXT NOT NULL DEFAULT '',
+  due INTEGER, generation INTEGER NOT NULL DEFAULT 1, lease INTEGER NOT NULL DEFAULT 0,
+  context TEXT NOT NULL DEFAULT '', session TEXT, failures INTEGER NOT NULL DEFAULT 0,
+  day TEXT NOT NULL DEFAULT '', runs INTEGER NOT NULL DEFAULT 0, last_run INTEGER,
+  PRIMARY KEY(bot,owner),
+  FOREIGN KEY(bot,owner) REFERENCES bot_followup_settings(bot,owner) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_bot_followup_plans_due ON bot_followup_plans(due) WHERE due IS NOT NULL;
+INSERT OR IGNORE INTO bot_followup_plans(bot,owner,due)
+  SELECT bot,owner,0 FROM bot_followup_settings WHERE enabled=1;
+CREATE TRIGGER IF NOT EXISTS queue_changed_workbench AFTER UPDATE OF working_state_json ON bots
+WHEN NEW.working_state_json <> OLD.working_state_json BEGIN
+  UPDATE bot_followup_plans SET due=0,generation=generation+1,failures=0
+    WHERE bot=NEW.bot_id AND owner IN (SELECT owner FROM bot_followup_settings WHERE bot=NEW.bot_id AND enabled=1);
+END;
+CREATE TRIGGER IF NOT EXISTS suspend_bot_planning AFTER UPDATE OF enabled ON bot_followup_settings
+WHEN NEW.enabled=0 BEGIN
+  UPDATE bot_followup_plans SET due=NULL,context='',session=NULL,generation=generation+1,lease=0
+    WHERE bot=NEW.bot AND owner=NEW.owner;
+END;
+CREATE TABLE IF NOT EXISTS bot_followups (
+  id TEXT PRIMARY KEY, bot TEXT NOT NULL, owner INTEGER NOT NULL,
+  source TEXT, goal TEXT NOT NULL, kind TEXT NOT NULL, zone TEXT NOT NULL,
+  due INTEGER, anchor INTEGER, stop INTEGER, minutes INTEGER NOT NULL, state TEXT NOT NULL,
+  version INTEGER DEFAULT 1, failures INTEGER DEFAULT 0, reminders INTEGER DEFAULT 0,
+  lease INTEGER DEFAULT 0, sample TEXT, reason TEXT DEFAULT '',
+  FOREIGN KEY(bot,owner) REFERENCES bot_followup_settings(bot,owner) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_bot_followups_due ON bot_followups(due) WHERE due IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_bot_followups_owner ON bot_followups(bot,owner);
+CREATE TABLE IF NOT EXISTS bot_followup_events (
+  seq INTEGER PRIMARY KEY, item TEXT NOT NULL REFERENCES bot_followups(id) ON DELETE CASCADE,
+  version INTEGER NOT NULL, planned INTEGER, at INTEGER NOT NULL, message TEXT NOT NULL,
+  next INTEGER, speaker TEXT, unread INTEGER DEFAULT 0, delivery TEXT NOT NULL, retry INTEGER, attempts INTEGER DEFAULT 0,
+  UNIQUE(item,version)
+);
+CREATE INDEX IF NOT EXISTS idx_bot_followup_retry ON bot_followup_events(retry) WHERE retry IS NOT NULL;
+CREATE TRIGGER IF NOT EXISTS suspend_project_followups AFTER UPDATE OF isArchived ON projects
+WHEN NEW.isArchived=1 BEGIN
+  UPDATE bot_followup_settings SET enabled=0 WHERE bot IN (SELECT bot_id FROM bots WHERE project_path=NEW.project_path);
+END;
+CREATE TRIGGER IF NOT EXISTS suspend_user_followups AFTER UPDATE OF is_active ON users
+WHEN NEW.is_active=0 BEGIN
+  UPDATE bot_followup_settings SET enabled=0 WHERE owner=NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS suspend_bot_followups AFTER UPDATE OF status ON bots
+WHEN NEW.status <> 'active' BEGIN
+  UPDATE bot_followup_settings SET enabled=0 WHERE bot=NEW.bot_id;
+END;
+CREATE TRIGGER IF NOT EXISTS pause_bot_followups AFTER UPDATE OF enabled ON bot_followup_settings
+WHEN NEW.enabled=0 BEGIN
+  UPDATE bot_followups SET state='paused',reason='已停用，请确认后恢复',version=version+1,lease=0
+    WHERE bot=NEW.bot AND owner=NEW.owner AND state IN ('active','waiting');
+  UPDATE bot_followup_events SET retry=NULL,delivery='cancelled'
+    WHERE retry IS NOT NULL AND item IN (SELECT id FROM bot_followups WHERE bot=NEW.bot AND owner=NEW.owner);
+END;
 `;
 
 export const INIT_SCHEMA_SQL = `

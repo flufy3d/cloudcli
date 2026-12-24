@@ -10,6 +10,11 @@ import {
   pickFilePath,
   pickWriteContent,
 } from '@/modules/chat/tools/toolTaxonomy';
+import {
+  getManagedMcpToolTitle,
+  parseNamespacedMcpToolName,
+  unwrapAntigravityMcpCall,
+} from '@/modules/chat/tools/configs/managedMcpTools';
 import { parseToolPayload } from '@/modules/chat/utils/messageTransforms';
 import type { TodoItem } from '@/shared/types';
 
@@ -64,7 +69,8 @@ export type ToolDisplayConfig = {
  */
 const DESCRIPTIVE_INPUT_KEYS = [
   'command', 'cmd', 'file_path', 'path', 'filePath', 'pattern', 'query', 'url',
-  'prompt', 'description', 'name', 'selector', 'text', 'skill', 'id',
+  'prompt', 'content', 'title', 'message', 'reason', 'description', 'name',
+  'selector', 'text', 'skill', 'taskId', 'id',
 ] as const;
 
 /** Builds a one-line summary of an unmapped tool's input. */
@@ -111,7 +117,10 @@ const UNIFIED_TOOL_LABELS: Record<string, string> = {
   AskUserQuestion: 'Question',
 };
 
-export function formatToolDisplayName(toolName: string): string {
+export function formatToolDisplayName(
+  toolName: string,
+  translate?: (key: string, options?: Record<string, unknown>) => string,
+): string {
   // An engine alias (agy `write_file`, opencode `edit`) renders through its
   // canonical config, so its header names that card too.
   const canonical = canonicalToolName(toolName);
@@ -123,11 +132,16 @@ export function formatToolDisplayName(toolName: string): string {
     return canonical;
   }
 
-  const mcpMatch = /^mcp__([^_]+(?:_[^_]+)*)__(.+)$/.exec(toolName);
-  if (!mcpMatch) {
+  const managedTitle = getManagedMcpToolTitle(toolName, translate);
+  if (managedTitle) {
+    return managedTitle;
+  }
+
+  const mcpParsed = parseNamespacedMcpToolName(toolName);
+  if (!mcpParsed) {
     return toolName;
   }
-  return mcpMatch[2];
+  return mcpParsed.tool;
 }
 
 /**
@@ -170,13 +184,14 @@ function containsJsonNumber(value: unknown): boolean {
   return value !== null && typeof value === 'object' && Object.values(value).some(containsJsonNumber);
 }
 
-// The Codex SDK wraps text blocks in an object. Keep the raw output whenever
-// unwrapping would hide non-text blocks, annotations, or separate structured data.
+// Defense-in-depth fallback for legacy/cached MCP text block wrappers; live and
+// history paths are normalized on the server by `server/shared/mcp-tool-result.ts`.
 function readWrappedMcpText(value: unknown): string | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return undefined;
   }
-  const { content, structured_content, ...otherFields } = value as Record<string, unknown>;
+  const { content, structured_content, structuredContent, ...otherFields } = value as Record<string, unknown>;
+  const structured = structuredContent ?? structured_content;
   if (Object.values(otherFields).some((field) => field != null) || !Array.isArray(content) || content.length === 0) {
     return undefined;
   }
@@ -186,14 +201,17 @@ function readWrappedMcpText(value: unknown): string | undefined {
   }
 
   const text = content.map((block: any) => block.text).join('\n');
-  if (structured_content != null) {
+  if (structured != null) {
+    if (text.trim() === JSON.stringify(structured)) {
+      return text || undefined;
+    }
     try {
       const parsedText: unknown = JSON.parse(text);
       // JSON.parse can round distinct integers and decimals to the same Number.
-      if (containsJsonNumber(parsedText) || containsJsonNumber(structured_content)) {
+      if (containsJsonNumber(parsedText) || containsJsonNumber(structured)) {
         return undefined;
       }
-      if (JSON.stringify(parsedText, sortJsonKeys) !== JSON.stringify(structured_content, sortJsonKeys)) {
+      if (JSON.stringify(parsedText, sortJsonKeys) !== JSON.stringify(structured, sortJsonKeys)) {
         return undefined;
       }
     } catch {
@@ -224,7 +242,7 @@ export function extractToolResultText(toolResult: any, toolName?: string): strin
         if (textParts.length > 0) {
           content = textParts.join('\n');
         }
-      } else if (toolName?.startsWith('mcp__')) {
+      } else if (toolName?.startsWith('mcp__') || toolName === 'call_mcp_tool') {
         content = readWrappedMcpText(parsed) ?? content;
       }
     } catch {
@@ -741,20 +759,53 @@ export const TOOL_CONFIGS: Record<string, ToolDisplayConfig> = {
 
   call_mcp_tool: {
     input: {
-      type: 'one-line',
+      type: 'collapsible',
       label: 'MCP',
-      getValue: (input) => `${input.ServerName || ''}/${input.ToolName || ''}`,
-      getSecondary: (input) => input.toolAction || input.toolSummary,
-      action: 'none',
-      colorScheme: {
-        primary: 'text-gray-700 dark:text-gray-300',
-        border: 'border-cyan-400 dark:border-cyan-500',
-        icon: 'text-cyan-500 dark:text-cyan-400'
-      }
+      title: (input) => {
+        const record = input && typeof input === 'object' ? (input as Record<string, unknown>) : null;
+        const explicitSummary = typeof record?.toolAction === 'string' && record.toolAction.trim()
+          ? record.toolAction.trim()
+          : typeof record?.toolSummary === 'string' && record.toolSummary.trim()
+            ? record.toolSummary.trim()
+            : '';
+        if (explicitSummary) {
+          return explicitSummary;
+        }
+        const unwrapped = unwrapAntigravityMcpCall('call_mcp_tool', input);
+        if (unwrapped) {
+          if (unwrapped.args !== undefined) {
+            const argsSummary = summarizeToolInput(unwrapped.args);
+            if (argsSummary !== 'Parameters') {
+              return argsSummary;
+            }
+          }
+          const qualified = [unwrapped.server, unwrapped.tool].filter(Boolean).join('/');
+          if (qualified) {
+            return qualified;
+          }
+        }
+        return summarizeToolInput(input);
+      },
+      defaultOpen: false,
+      contentType: 'text',
+      getContentProps: (input) => {
+        const unwrapped = unwrapAntigravityMcpCall('call_mcp_tool', input);
+        const payload = unwrapped && unwrapped.args !== undefined ? unwrapped.args : (input ?? {});
+        return {
+          content: typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2),
+          format: 'code',
+        };
+      },
     },
     result: {
-      hideOnSuccess: true
-    }
+      type: 'collapsible',
+      title: 'Output',
+      contentType: 'text',
+      getContentProps: (result, context) => ({
+        content: extractToolResultText(result, context?.toolName),
+        format: 'plain',
+      }),
+    },
   },
 
   // ============================================================================

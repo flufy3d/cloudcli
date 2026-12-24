@@ -29,8 +29,6 @@
     "heading": "编排任务",
     "pending": "待核对回投",
     "empty": "当前项目暂无执行任务记录",
-    "confirmed": "已确认停机",
-    "unconfirmed": "未确认停机",
     "view": "查看会话",
     "merge": "合并",
     "cleanup": "清理",
@@ -451,21 +449,13 @@
       "rebuildAndRestart": "构建并重启"
     },
     "ariaLabels": {
-      "closeModal": "关闭版本升级模态框",
+      "closeModal": "关闭",
       "showSidebar": "显示侧边栏",
       "settings": "设置",
       "updateAvailable": "有可用更新",
       "closeSidebar": "关闭侧边栏",
       "resizeSidebar": "调整侧边栏宽度"
-    },
-    "startingUpdate": "正在启动更新...",
-    "updateStartedRestarting": "更新已启动，服务器似乎正在重启以应用更新。",
-    "unexpectedResponse": "更新接口返回了异常响应（HTTP {{status}}）。请使用下方命令手动更新。",
-    "connectionInterrupted": "与服务器的连接已中断，服务器可能正在重启以应用更新。",
-    "unknownError": "未知错误",
-    "refreshNow": "正在刷新窗口...",
-    "refreshIn_one": "窗口将在 {{count}} 秒后刷新。如果更新未生效，请重启运行环境。",
-    "refreshIn_other": "窗口将在 {{count}} 秒后刷新。如果更新未生效，请重启运行环境。"
+    }
   },
   "folderBrowser": {
     "title": "选择文件夹",
@@ -508,6 +498,7 @@
     "startNewChat": "发起新对话",
     "selectProjectFirst": "请先选择项目",
     "openSettings": "打开设置",
+    "openTasksHub": "打开任务中心",
     "toggleTheme": "切换主题",
     "navChat": "前往聊天",
     "navFiles": "前往文件",

@@ -1,20 +1,10 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import {
-    BOT_MCP_SERVER_NAME,
-    botsService,
-    createBotAuthService,
-    createBotMemoryManager,
-    createBotRunRegistry,
-    createBotsRuntime,
-    setBotDeactivationHook,
-} from '@/modules/bots/index.js';
-import type { BotsRuntime } from '@/modules/bots/index.js';
 import {
     closeConnection,
     getConnection,
@@ -48,7 +38,19 @@ import {
 } from '@/modules/websocket/index.js';
 import type { ProviderRuntimeGateway } from '@/modules/websocket/index.js';
 import { prepareTranscriptMessages } from '@/shared/message-unification.js';
-import type { AnyRecord, LLMProvider, NormalizedMessage, SessionDynamicMcpServer } from '@/shared/types.js';
+import type { AnyRecord, LLMProvider, NormalizedMessage, ProviderRuntimeWriter, SessionDynamicMcpServer } from '@/shared/types.js';
+
+import { createBotAuthService } from '../bot-auth.service.js';
+import { buildInteractiveAutoRecallCommand } from '../bot-context.service.js';
+import { followupTurns } from '../bot-followups.service.js';
+import { createBotMemoryManager } from '../bot-memory-manager.service.js';
+import { createBotRunRegistry } from '../bot-run-registry.service.js';
+import { botWorkspaceStore, getBotLedgerPath, getBotMemoryFilePath } from '../bot-workspace.store.js';
+import { BOT_MCP_SERVER_NAME } from '../bots-mcp-forward.js';
+import { createBotsRuntime } from '../bots-runtime.service.js';
+import type { BotsRuntime } from '../bots-runtime.service.js';
+import { botsService, setBotDeactivationHook } from '../bots.service.js';
+import { createQmdExternalMemoryProvider } from '../qmd-external-memory.provider.js';
 
 type RecordedRun = {
     provider: LLMProvider;
@@ -58,7 +60,6 @@ type RecordedRun = {
 
 type RuntimeTestEnv = {
     tempDir: string;
-    botsDir: string;
     projectPath: string;
     projectId: string;
     userId: number;
@@ -81,16 +82,21 @@ function createDeferred<T = void>(): {
 function createFakeRuntime(
     runs: RecordedRun[],
     options: {
-        onRun?: (provider: LLMProvider, command: string, runtimeOptions: AnyRecord) => Promise<unknown>;
+        onRun?: (
+            provider: LLMProvider,
+            command: string,
+            runtimeOptions: AnyRecord,
+            writer: ProviderRuntimeWriter,
+        ) => Promise<unknown>;
         onAbort?: (provider: LLMProvider, sessionId: string) => Promise<boolean>;
     } = {},
 ): ProviderRuntimeGateway {
     return {
         hasRuntime: () => true,
-        run: async (provider, command, runtimeOptions) => {
+        run: async (provider, command, runtimeOptions, writer) => {
             runs.push({ provider, command, options: runtimeOptions });
             if (options.onRun) {
-                return options.onRun(provider, command, runtimeOptions);
+                return options.onRun(provider, command, runtimeOptions, writer);
             }
             return { terminalStatus: 'completed' };
         },
@@ -109,20 +115,20 @@ function createFakeRuntime(
     };
 }
 
+// These tests exercise local recall in an isolated node:test process.
+delete process.env.CLOUDCLI_BOT_EMBEDDING_URL;
+
 async function withIsolatedRuntimeEnv(
     runTest: (env: RuntimeTestEnv) => Promise<void>,
 ): Promise<void> {
     const previousDatabasePath = process.env.DATABASE_PATH;
-    const previousBotsDir = process.env.CLOUDCLI_BOTS_DIR;
     const tempDir = await mkdtemp(path.join(tmpdir(), 'cloudcli-bots-rt-'));
     const databasePath = path.join(tempDir, 'auth.db');
-    const botsDir = path.join(tempDir, 'bots');
     const projectPath = path.join(tempDir, 'workspace');
     await mkdir(projectPath, { recursive: true });
 
     closeConnection();
     process.env.DATABASE_PATH = databasePath;
-    process.env.CLOUDCLI_BOTS_DIR = botsDir;
     await initializeDatabase();
 
     const user = userDb.createUser('bot-runtime-tester', 'hash-placeholder');
@@ -132,7 +138,6 @@ async function withIsolatedRuntimeEnv(
     try {
         await runTest({
             tempDir,
-            botsDir,
             projectPath: createdProject.project.project_path,
             projectId: createdProject.project.project_id,
             userId: Number(user.id),
@@ -151,26 +156,21 @@ async function withIsolatedRuntimeEnv(
         } else {
             process.env.DATABASE_PATH = previousDatabasePath;
         }
-        if (previousBotsDir === undefined) {
-            delete process.env.CLOUDCLI_BOTS_DIR;
-        } else {
-            process.env.CLOUDCLI_BOTS_DIR = previousBotsDir;
-        }
         await rm(tempDir, { recursive: true, force: true });
     }
 }
 
 function wireBotsRuntime(
-    botsDir: string,
     overrides: Partial<Parameters<typeof createBotsRuntime>[0]> = {},
 ): BotsRuntime {
-    const memoryManager = overrides.memoryManager ?? createBotMemoryManager({ baseDir: botsDir });
+    const memoryManager = overrides.memoryManager ?? createBotMemoryManager({ externalProviders: [] });
     const runtime = createBotsRuntime({
         isSessionBusy: (sessionId) => chatRunRegistry.isProcessing(sessionId),
         abortSessionRun: async () => true,
         authService: createBotAuthService(),
         runRegistry: createBotRunRegistry(),
         memoryManager,
+        titleGenerator: null,
         ...overrides,
     });
     setBotDeactivationHook((botId, reason) => runtime.onBotDeactivated(botId, reason));
@@ -181,61 +181,41 @@ function wireBotsRuntime(
     return runtime;
 }
 
-test('startup drains persisted bot_storage_cleanup_queue after an earlier force-delete I/O failure', async () => {
-    await withIsolatedRuntimeEnv(async ({ projectPath, projectId, botsDir }) => {
-        const memory = createBotMemoryManager({ baseDir: botsDir });
-        const bot = botsService.createBot({
-            projectPath,
-            slug: 'cleanup-bot',
-            name: '清理回归 Bot',
-        });
-
-        await memory.retain({
-            botId: bot.botId,
-            tier: 'episodic',
-            category: 'observation',
-            content: 'ledger on disk before force delete',
-        });
-        const botDir = path.join(botsDir, bot.botId);
-        assert.equal(existsSync(botDir), true);
-
-        // Simulate transient disk I/O failure during force delete.
-        const failingMemory = {
-            ...memory,
-            purgeBotMemory: async () => {
-                throw new Error('EBUSY: simulated disk lock');
+test('queued Bot turns preserve the resident token only for the same user without granting followup access', async () => {
+    await withIsolatedRuntimeEnv(async ({ projectPath, userId }) => {
+        const bots = wireBotsRuntime();
+        const bot = botsService.createBot({ projectPath, slug: 'queue', name: 'Queue', defaultProvider: 'zcode' });
+        const sessionId = 'sess-zcode-queue';
+        sessionsDb.createAppSession(sessionId, 'zcode', projectPath, 'Queue');
+        sessionsDb.setSessionBotId(sessionId, bot.botId);
+        const auth = bots.authService;
+        const original = auth.issueSessionToken(bot.botId, sessionId, userId);
+        const runtime = createFakeRuntime([], {
+            onRun: async (_provider, _command, options) => {
+                assert.equal(followupTurns.has(sessionId), false);
+                const servers = options.sessionMcpServers as SessionDynamicMcpServer[];
+                const bridge = servers.find(server => server.name === BOT_MCP_SERVER_NAME);
+                assert.ok(bridge?.type === 'stdio');
+                const token = bridge.env?.CLOUDCLI_BOT_MCP_TOKEN;
+                assert.ok(auth.resolveToken(`Bearer ${token}`));
+                const run = chatRunRegistry.getRun(sessionId);
+                assert.ok(run);
+                run.writer.sendComplete({ exitCode: 0 });
+                return { terminalStatus: 'completed' };
             },
-        };
-        setProjectDeleteLifecycleHook(botsService.createProjectDeleteLifecycleHook(failingMemory));
-
-        await assert.rejects(
-            () => deleteOrArchiveProject(projectId, true),
-            (error: unknown) => (error as { code?: string }).code === 'BOT_STORAGE_CLEANUP_PENDING',
-        );
-
-        assert.equal(botsService.getBotById(bot.botId), null);
-        assert.equal(existsSync(botDir), true);
-        const pendingBefore = botsService.listPendingStorageCleanups();
-        assert.equal(pendingBefore.length, 1);
-        assert.equal(pendingBefore[0].bot_id, bot.botId);
-        assert.match(pendingBefore[0].last_error ?? '', /EBUSY/);
-
-        // On next server startup, `botsRuntime.startup()` drains the queue idempotently.
-        const botsRuntime = createBotsRuntime({
-            isSessionBusy: () => false,
-            abortSessionRun: async () => true,
-            memoryManager: memory,
         });
-        const firstDrain = await botsRuntime.startup();
-        assert.deepEqual(firstDrain.cleanedBotIds, [bot.botId]);
-        assert.deepEqual(firstDrain.failed, []);
-        assert.equal(existsSync(botDir), false);
-        assert.equal(botsService.listPendingStorageCleanups().length, 0);
+        try {
+            const queued = await runDetachedChatTurn({ sessionId, userId, content: '继续' }, { runtime });
+            assert.equal(queued.terminalStatus, 'completed');
+            assert.ok(auth.resolveToken(`Bearer ${original.token}`));
+            assert.equal(auth.issueSessionToken(bot.botId, sessionId, userId).generation, original.generation);
 
-        const secondDrain = await botsRuntime.startup();
-        assert.deepEqual(secondDrain.cleanedBotIds, []);
-        assert.deepEqual(secondDrain.failed, []);
-        botsRuntime.shutdown();
+            const other = await runDetachedChatTurn({ sessionId, userId: userId + 1, content: '切换用户' }, { runtime });
+            assert.equal(other.terminalStatus, 'completed');
+            assert.equal(auth.resolveToken(`Bearer ${original.token}`), null);
+        } finally {
+            bots.shutdown();
+        }
     });
 });
 
@@ -335,15 +315,18 @@ test('botRunRegistry serializes same-botId runs in FIFO order while allowing dis
 });
 
 test('AC-2: manual turn and new-mode scheduled job on the same Bot execute single-flight while another Bot runs concurrently', async () => {
-    await withIsolatedRuntimeEnv(async ({ projectPath, userId, botsDir }) => {
-        const botsRuntime = wireBotsRuntime(botsDir);
+    await withIsolatedRuntimeEnv(async ({ tempDir, projectPath, userId }) => {
+        const botsRuntime = wireBotsRuntime();
+        const projectPathB = path.join(tempDir, 'workspace-patrol');
+        await mkdir(projectPathB, { recursive: true });
+        projectsDb.createProjectPath(projectPathB, 'Patrol Workspace');
         const botA = botsService.createBot({
             projectPath,
             slug: 'release-check',
             name: '发布检查',
         });
         const botB = botsService.createBot({
-            projectPath,
+            projectPath: projectPathB,
             slug: 'test-patrol',
             name: '测试巡检',
         });
@@ -376,7 +359,7 @@ test('AC-2: manual turn and new-mode scheduled job on the same Bot execute singl
             userId,
             name: 'Bot B patrol',
             provider: 'zcode',
-            projectPath,
+            projectPath: projectPathB,
             sessionId: null,
             sessionMode: 'new',
             rotateAfterDays: null,
@@ -453,14 +436,18 @@ test('AC-2: manual turn and new-mode scheduled job on the same Bot execute singl
 });
 
 test('AC-3 dual paths: archived Bot blocks claimed recurring and one-off jobs (and aborts active runs), while active Bot one-off job runs after claimDue disables it', async () => {
-    await withIsolatedRuntimeEnv(async ({ projectPath, userId, botsDir }) => {
+    await withIsolatedRuntimeEnv(async ({ tempDir, projectPath, userId }) => {
         const abortedSessions: Array<{ provider: LLMProvider; sessionId: string }> = [];
-        const botsRuntime = wireBotsRuntime(botsDir, {
+        const botsRuntime = wireBotsRuntime({
             abortSessionRun: async (provider, sessionId) => {
                 abortedSessions.push({ provider, sessionId });
                 return true;
             },
         });
+
+        const activeProjectPath = path.join(tempDir, 'workspace-active-once');
+        await mkdir(activeProjectPath, { recursive: true });
+        projectsDb.createProjectPath(activeProjectPath, 'Active Once Workspace');
 
         const botArchived = botsService.createBot({
             projectPath,
@@ -468,7 +455,7 @@ test('AC-3 dual paths: archived Bot blocks claimed recurring and one-off jobs (a
             name: '将被归档的 Bot',
         });
         const botActive = botsService.createBot({
-            projectPath,
+            projectPath: activeProjectPath,
             slug: 'active-once-bot',
             name: '活跃一次性任务 Bot',
         });
@@ -576,9 +563,9 @@ test('AC-3 dual paths: archived Bot blocks claimed recurring and one-off jobs (a
 });
 
 test('AC-4: rotation or new-session initialization failure cleans up residual session, marks run failed, and never degrades to plain session', async () => {
-    await withIsolatedRuntimeEnv(async ({ projectPath, userId, botsDir }) => {
+    await withIsolatedRuntimeEnv(async ({ projectPath, userId }) => {
         const createdIds: string[] = [];
-        const botsRuntime = wireBotsRuntime(botsDir, {
+        const botsRuntime = wireBotsRuntime({
             createAppSession: (provider, targetProjectPath, initialPrompt) => {
                 const sessionId = `residual-bot-session-${createdIds.length + 1}`;
                 createdIds.push(sessionId);
@@ -660,8 +647,11 @@ test('AC-4: rotation or new-session initialization failure cleans up residual se
 });
 
 test('E2E vertical loop: two ZCode Bots stay isolated across interactive first turn, envelope stripping, permission clamping, and scheduled rotation', async () => {
-    await withIsolatedRuntimeEnv(async ({ projectPath, userId, botsDir }) => {
-        const botsRuntime = wireBotsRuntime(botsDir);
+    await withIsolatedRuntimeEnv(async ({ tempDir, projectPath, userId }) => {
+        const botsRuntime = wireBotsRuntime();
+        const patrolProjectPath = path.join(tempDir, 'workspace-zcode-patrol');
+        await mkdir(patrolProjectPath, { recursive: true });
+        projectsDb.createProjectPath(patrolProjectPath, 'ZCode Patrol Workspace');
 
         const releaseBot = botsService.createBot({
             projectPath,
@@ -679,7 +669,7 @@ test('E2E vertical loop: two ZCode Bots stay isolated across interactive first t
             },
         });
         const patrolBot = botsService.createBot({
-            projectPath,
+            projectPath: patrolProjectPath,
             slug: 'test-patrol',
             name: '测试巡检',
             defaultProvider: 'zcode',
@@ -725,7 +715,8 @@ test('E2E vertical loop: two ZCode Bots stay isolated across interactive first t
         assert.equal(runs[0].command, '普通会话你好');
         assert.equal(runs[0].options.sessionMcpServers, undefined);
 
-        // 2. Interactive first turn on ZCode Bot injects L0-only envelope (no mutable L1/L2) + cloudcli-bot MCP + clamps permission & skipPermissions.
+        // 2. Interactive first turn on ZCode Bot injects L0 + isolated warm memory snapshot + cloudcli-bot MCP
+        // and honours the user's live composer permission choice (e.g. bypassPermissions).
         await runDetachedChatTurn(
             {
                 sessionId: releaseSession,
@@ -737,15 +728,18 @@ test('E2E vertical loop: two ZCode Bots stay isolated across interactive first t
         );
         assert.equal(runs.length, 2);
         const firstBotRun = runs[1];
-        assert.equal(firstBotRun.options.permissionMode, 'default', 'must clamp requested bypassPermissions to Bot ceiling');
-        assert.equal(firstBotRun.options.skipPermissions, false, 'must clamp skipPermissions to match effective Bot permission ceiling');
+        assert.equal(firstBotRun.options.permissionMode, 'bypassPermissions', 'interactive turn must honour user composer permissionMode');
+        assert.equal(firstBotRun.options.skipPermissions, true, 'interactive turn must align skipPermissions with composer permissionMode');
         const injectedMcp = firstBotRun.options.sessionMcpServers as SessionDynamicMcpServer[] | undefined;
         assert.ok(Array.isArray(injectedMcp) && injectedMcp.length === 1);
         assert.equal(injectedMcp[0].name, BOT_MCP_SERVER_NAME);
         assert.match(firstBotRun.command, /\[CloudCLI Bot Context /);
-        assert.match(firstBotRun.command, /你是发布检查 Bot/);
-        assert.equal(firstBotRun.command.includes('RELEASE_BLOCKER_ONLY'), false, 'interactive first turn must not bake mutable L1');
-        assert.equal(firstBotRun.command.includes('RELEASE_MEMORY_FACT'), false, 'interactive first turn must not bake mutable L2/L3');
+        assert.doesNotMatch(firstBotRun.command, /你是发布检查 Bot/);
+        assert.match(firstBotRun.command, /AGENTS\.md/);
+        assert.equal(firstBotRun.command.includes('RELEASE_BLOCKER_ONLY'), true, 'interactive first turn includes own Bot warm workbench');
+        assert.equal(firstBotRun.command.includes('RELEASE_MEMORY_FACT'), true, 'interactive first turn includes own Bot core memory');
+        assert.equal(firstBotRun.command.includes('PATROL_SECRET_BLOCKER'), false, 'interactive first turn must stay strictly isolated from other Bots');
+        assert.equal(firstBotRun.command.includes('PATROL_MEMORY_FACT'), false, 'interactive first turn must never leak other Bots memories');
 
         // Transcript unification strips envelope into structured badge, preserving clean user text.
         const unifiedMessages: NormalizedMessage[] = [
@@ -761,11 +755,10 @@ test('E2E vertical loop: two ZCode Bots stay isolated across interactive first t
         ];
         prepareTranscriptMessages(unifiedMessages);
         assert.equal(unifiedMessages[0].content, '请开始核对本次发布');
-        assert.deepEqual(unifiedMessages[0].botContextBadge, {
-            botId: releaseBot.botId,
-            botName: '发布检查',
-            mode: 'interactive',
-        });
+        assert.equal(unifiedMessages[0].botContextBadge?.botId, releaseBot.botId);
+        assert.equal(unifiedMessages[0].botContextBadge?.botName, '发布检查');
+        assert.equal(unifiedMessages[0].botContextBadge?.mode, 'interactive');
+        assert.match(unifiedMessages[0].botContextBadge?.contextBody ?? '', /RELEASE_MEMORY_FACT/);
 
         // Live echoed user message through ChatSessionWriter also strips envelope uniformly.
         const liveCaptured: NormalizedMessage[] = [];
@@ -794,11 +787,10 @@ test('E2E vertical loop: two ZCode Bots stay isolated across interactive first t
         chatRunRegistry.completeRunIfCurrent(liveRun, { exitCode: 0, reason: 'engine_completed' });
         const liveEcho = liveCaptured.find((frame) => frame.id === 'live-user-msg-1');
         assert.equal(liveEcho?.content, '请开始核对本次发布');
-        assert.deepEqual(liveEcho?.botContextBadge, {
-            botId: releaseBot.botId,
-            botName: '发布检查',
-            mode: 'interactive',
-        });
+        assert.equal(liveEcho?.botContextBadge?.botId, releaseBot.botId);
+        assert.equal(liveEcho?.botContextBadge?.botName, '发布检查');
+        assert.equal(liveEcho?.botContextBadge?.mode, 'interactive');
+        assert.match(liveEcho?.botContextBadge?.contextBody ?? '', /RELEASE_BLOCKER_ONLY/);
 
         // Creating a reuse scheduled job via scheduledJobsService inherits session.bot_id.
         const serviceCreatedJob = scheduledJobsService.create({
@@ -849,6 +841,8 @@ test('E2E vertical loop: two ZCode Bots stay isolated across interactive first t
 
         assert.equal(runs.length, 3);
         const wakeupRun = runs[2];
+        assert.equal(wakeupRun.options.permissionMode, 'default', 'scheduled wakeup must remain clamped to Bot ceiling');
+        assert.equal(wakeupRun.options.skipPermissions, false, 'scheduled wakeup must clamp skipPermissions to Bot ceiling');
         assert.match(wakeupRun.command, /mode=wakeup\]/);
         assert.match(wakeupRun.command, /RELEASE_BLOCKER_ONLY/);
         assert.match(wakeupRun.command, /RELEASE_MEMORY_FACT/);
@@ -860,8 +854,8 @@ test('E2E vertical loop: two ZCode Bots stay isolated across interactive first t
 });
 
 test('edge cases: manual run on disabled job, archived reuse session recovery, and auto-archive token revocation', async () => {
-    await withIsolatedRuntimeEnv(async ({ projectPath, userId, botsDir }) => {
-        const botsRuntime = wireBotsRuntime(botsDir);
+    await withIsolatedRuntimeEnv(async ({ projectPath, userId }) => {
+        const botsRuntime = wireBotsRuntime();
         const bot = botsService.createBot({
             projectPath,
             slug: 'edge-bot',
@@ -938,8 +932,8 @@ test('edge cases: manual run on disabled job, archived reuse session recovery, a
 });
 
 test('AC-3 async barrier: archiving Bot during wakeup memory recall invokes engine 0 times and preserves skipped status', async () => {
-    await withIsolatedRuntimeEnv(async ({ projectPath, userId, botsDir }) => {
-        const baseMemory = createBotMemoryManager({ baseDir: botsDir });
+    await withIsolatedRuntimeEnv(async ({ projectPath, userId }) => {
+        const baseMemory = createBotMemoryManager({ externalProviders: [] });
         const recallEntered = createDeferred();
         const releaseRecall = createDeferred();
         let blockedOnce = false;
@@ -955,7 +949,7 @@ test('AC-3 async barrier: archiving Bot during wakeup memory recall invokes engi
             },
         };
 
-        const botsRuntime = wireBotsRuntime(botsDir, { memoryManager: gatedMemory });
+        const botsRuntime = wireBotsRuntime({ memoryManager: gatedMemory });
         const bot = botsService.createBot({
             projectPath,
             slug: 'barrier-archive-bot',
@@ -1014,8 +1008,8 @@ test('AC-3 async barrier: archiving Bot during wakeup memory recall invokes engi
 });
 
 test('AC-3 async barrier: manually disabling scheduled job during wakeup memory recall invokes engine 0 times and preserves skipped status (while already-launched runs finish normally)', async () => {
-    await withIsolatedRuntimeEnv(async ({ projectPath, userId, botsDir }) => {
-        const baseMemory = createBotMemoryManager({ baseDir: botsDir });
+    await withIsolatedRuntimeEnv(async ({ projectPath, userId }) => {
+        const baseMemory = createBotMemoryManager({ externalProviders: [] });
         const recallEntered = createDeferred();
         const releaseRecall = createDeferred();
         let gateRecall = true;
@@ -1031,7 +1025,7 @@ test('AC-3 async barrier: manually disabling scheduled job during wakeup memory 
             },
         };
 
-        const botsRuntime = wireBotsRuntime(botsDir, { memoryManager: gatedMemory });
+        const botsRuntime = wireBotsRuntime({ memoryManager: gatedMemory });
         const bot = botsService.createBot({
             projectPath,
             slug: 'barrier-disable-bot',
@@ -1119,8 +1113,8 @@ test('AC-3 async barrier: manually disabling scheduled job during wakeup memory 
 });
 
 test('project force-delete barrier blocks scheduled claims, in-flight pre-launch runs, manual runs, bot creation, and turns during async disk cleanup, then purges ledger after commit', async () => {
-    await withIsolatedRuntimeEnv(async ({ tempDir, projectId, projectPath, userId, botsDir }) => {
-        const baseMemory = createBotMemoryManager({ baseDir: botsDir });
+    await withIsolatedRuntimeEnv(async ({ tempDir, projectId, projectPath, userId }) => {
+        const baseMemory = createBotMemoryManager({ externalProviders: [] });
         const recallEntered = createDeferred();
         const releaseRecall = createDeferred();
         let gateRecall = true;
@@ -1137,7 +1131,7 @@ test('project force-delete barrier blocks scheduled claims, in-flight pre-launch
         };
 
         const abortedSessions: Array<{ provider: LLMProvider; sessionId: string }> = [];
-        const botsRuntime = wireBotsRuntime(botsDir, {
+        const botsRuntime = wireBotsRuntime({
             memoryManager: gatedMemory,
             abortSessionRun: async (provider, sessionId) => {
                 abortedSessions.push({ provider, sessionId });
@@ -1170,30 +1164,20 @@ test('project force-delete barrier blocks scheduled claims, in-flight pre-launch
             content: 'FORCE_DELETE_LEDGER_FACT: 提交后必须清理磁盘账本',
             importance: 5,
         });
-        const targetBotDir = path.join(botsDir, targetBot.botId);
-        assert.equal(existsSync(path.join(targetBotDir, 'ledger.jsonl')), true);
+        const targetLedgerPath = getBotLedgerPath(projectPath);
+        assert.equal(existsSync(targetLedgerPath), true);
 
-        // Simulate an already-running session on targetBot before force-delete begins.
+        // Simulate an already-active session token on targetBot before force-delete begins.
         const preExistingSessionId = 'sess-force-del-inflight';
         sessionsDb.createAppSession(preExistingSessionId, 'zcode', projectPath, 'Pre-existing Bot Session');
         sessionsDb.setSessionBotId(preExistingSessionId, targetBot.botId);
         const issuedToken = botsRuntime.authService.issueSessionToken(targetBot.botId, preExistingSessionId);
-        const preExistingLease = botsRuntime.runRegistry.tryAcquire(targetBot.botId, {
-            sessionId: preExistingSessionId,
-            source: 'interactive',
-        });
-        assert.ok(preExistingLease);
 
         // Plain session in the target project to verify non-Bot turns are also blocked during force-delete.
         const plainSessionId = 'sess-force-del-plain';
         sessionsDb.createAppSession(plainSessionId, 'zcode', projectPath, 'Plain Session');
 
         // 1) A Bot job claimed BEFORE force-delete begins and paused in wakeup memory recall.
-        const preClaimedBot = botsService.createBot({
-            projectPath,
-            slug: 'pre-claimed-bot',
-            name: '提前领取 Bot',
-        });
         const now = new Date();
         const dueAt = new Date(now.getTime() - 10_000);
         const preClaimedJob = scheduledJobsDb.create({
@@ -1210,7 +1194,7 @@ test('project force-delete barrier blocks scheduled claims, in-flight pre-launch
             timezone: 'Asia/Shanghai',
             runAt: null,
             nextRunAt: dueAt,
-            botId: preClaimedBot.botId,
+            botId: targetBot.botId,
         });
 
         const preClaimed = scheduledJobsService.claimDue(now);
@@ -1311,11 +1295,9 @@ test('project force-delete barrier blocks scheduled claims, in-flight pre-launch
             const preClaimedSessionId = scheduledJobsDb.getRunById(preClaimedRunId)?.session_id;
             assert.ok(preClaimedSessionId);
             assert.deepEqual(abortedSessions, [
-                { provider: 'zcode', sessionId: preExistingSessionId },
                 { provider: 'zcode', sessionId: preClaimedSessionId },
             ]);
-            assert.equal(existsSync(path.join(targetBotDir, 'ledger.jsonl')), true);
-            preExistingLease.release();
+            assert.equal(existsSync(targetLedgerPath), true);
 
             // Unblock the pre-claimed job while force-delete is still waiting on disk cleanup:
             // it must be blocked before engine takeover with 0 engine invocations.
@@ -1362,12 +1344,10 @@ test('project force-delete barrier blocks scheduled claims, in-flight pre-launch
         assert.equal(isProjectForceDeleting(projectPath), false);
         assert.equal(projectsDb.getProjectById(projectId), null);
         assert.equal(botsService.getBotById(targetBot.botId), null);
-        assert.equal(botsService.getBotById(preClaimedBot.botId), null);
         assert.equal(scheduledJobsDb.getById(userId, preClaimedJob.id), null);
         assert.equal(scheduledJobsDb.getById(userId, dueBotRecurringJob.id), null);
         assert.equal(scheduledJobsDb.getById(userId, dueBotOnceJob.id), null);
-        assert.equal(existsSync(targetBotDir), false);
-        assert.deepEqual(botsService.listPendingStorageCleanups(), []);
+        assert.equal(existsSync(targetLedgerPath), true);
         assert.equal(runs.length, 1, 'deleted project must have zero engine invocations throughout force-delete');
 
         botsRuntime.shutdown();
@@ -1375,19 +1355,14 @@ test('project force-delete barrier blocks scheduled claims, in-flight pre-launch
 });
 
 test('project force-delete failure during disk cleanup releases barrier, preserves Bot ledger, and restores recurring & one-off scheduled jobs', async () => {
-    await withIsolatedRuntimeEnv(async ({ projectId, projectPath, userId, botsDir }) => {
-        const memory = createBotMemoryManager({ baseDir: botsDir });
-        const botsRuntime = wireBotsRuntime(botsDir, { memoryManager: memory });
+    await withIsolatedRuntimeEnv(async ({ projectId, projectPath, userId }) => {
+        const memory = createBotMemoryManager({ externalProviders: [] });
+        const botsRuntime = wireBotsRuntime({ memoryManager: memory });
 
         const bot = botsService.createBot({
             projectPath,
             slug: 'recover-bot',
             name: '强删失败恢复 Bot',
-        });
-        const oneOffBot = botsService.createBot({
-            projectPath,
-            slug: 'recover-once-bot',
-            name: '强删失败恢复一次性 Bot',
         });
         await memory.retain({
             botId: bot.botId,
@@ -1429,7 +1404,7 @@ test('project force-delete failure during disk cleanup releases barrier, preserv
             timezone: 'Asia/Shanghai',
             runAt: dueAt,
             nextRunAt: dueAt,
-            botId: oneOffBot.botId,
+            botId: null,
         });
 
         const cleanupEntered = createDeferred();
@@ -1474,8 +1449,7 @@ test('project force-delete failure during disk cleanup releases barrier, preserv
         assert.equal(isProjectForceDeleting(projectPath), false);
         assert.ok(projectsDb.getProjectById(projectId));
         assert.ok(botsService.getBotById(bot.botId));
-        assert.equal(existsSync(path.join(botsDir, bot.botId, 'ledger.jsonl')), true);
-        assert.deepEqual(botsService.listPendingStorageCleanups(), []);
+        assert.equal(existsSync(getBotLedgerPath(projectPath)), true);
 
         const recalled = await memory.recall({
             botId: bot.botId,
@@ -1495,8 +1469,14 @@ test('project force-delete failure during disk cleanup releases barrier, preserv
 });
 
 test('Batch 2b multi-engine routing: Claude & Codex carry native L0 botSystemPrompt without prompt envelope while Antigravity uses first-turn envelope, and token stays stable across turns', async () => {
-    await withIsolatedRuntimeEnv(async ({ projectPath, userId, botsDir }) => {
-        const botsRuntime = wireBotsRuntime(botsDir);
+    await withIsolatedRuntimeEnv(async ({ tempDir, projectPath, userId }) => {
+        const botsRuntime = wireBotsRuntime();
+        const codexProjectPath = path.join(tempDir, 'workspace-codex');
+        const agyProjectPath = path.join(tempDir, 'workspace-agy');
+        await mkdir(codexProjectPath, { recursive: true });
+        await mkdir(agyProjectPath, { recursive: true });
+        projectsDb.createProjectPath(codexProjectPath, 'Codex Workspace');
+        projectsDb.createProjectPath(agyProjectPath, 'AGY Workspace');
 
         const claudeBot = botsService.createBot({
             projectPath,
@@ -1511,14 +1491,14 @@ test('Batch 2b multi-engine routing: Claude & Codex carry native L0 botSystemPro
             },
         });
         const codexBot = botsService.createBot({
-            projectPath,
+            projectPath: codexProjectPath,
             slug: 'codex-bot',
             name: 'Codex 助手',
             defaultProvider: 'codex',
             soulPrompt: 'CODEX_L0_SOUL: 负责单测与重构。',
         });
         const agyBot = botsService.createBot({
-            projectPath,
+            projectPath: agyProjectPath,
             slug: 'agy-bot',
             name: 'Antigravity 助手',
             defaultProvider: 'antigravity',
@@ -1549,7 +1529,7 @@ test('Batch 2b multi-engine routing: Claude & Codex carry native L0 botSystemPro
         const runs: RecordedRun[] = [];
         const fakeRuntime = createFakeRuntime(runs);
 
-        // 1) Claude interactive turns 1 & 2: raw command (no envelope), native L0 botSystemPrompt (no mutable L1/L2), stable MCP token.
+        // 1) Claude interactive turns 1 & 2: Turn 1 injects a warm memory snapshot envelope while keeping L0 botSystemPrompt strictly free of mutable L1/L2; Turn 2 sends raw command.
         await runDetachedChatTurn(
             { sessionId: claudeSession, userId, content: '请评审模块边界' },
             { runtime: fakeRuntime },
@@ -1559,8 +1539,11 @@ test('Batch 2b multi-engine routing: Claude & Codex carry native L0 botSystemPro
             { runtime: fakeRuntime },
         );
 
-        assert.equal(runs[0].command, '请评审模块边界');
-        assert.match(String(runs[0].options.botSystemPrompt ?? ''), /CLAUDE_L0_SOUL/);
+        assert.match(runs[0].command, /\[CloudCLI Bot Context .*mode=interactive\]/);
+        assert.match(runs[0].command, /MUTABLE_L1_GOAL_SHOULD_NOT_BE_IN_L0/);
+        assert.match(runs[0].command, /CLAUDE_MEMORY_FACT/);
+        assert.match(runs[0].command, /请评审模块边界$/);
+        assert.doesNotMatch(String(runs[0].options.botSystemPrompt ?? ''), /CLAUDE_L0_SOUL/);
         assert.equal(String(runs[0].options.botSystemPrompt ?? '').includes('MUTABLE_L1_GOAL_SHOULD_NOT_BE_IN_L0'), false);
         assert.equal(String(runs[0].options.botSystemPrompt ?? '').includes('CLAUDE_MEMORY_FACT'), false);
         assert.equal(runs[1].command, '补充看下依赖方向');
@@ -1585,6 +1568,7 @@ test('Batch 2b multi-engine routing: Claude & Codex carry native L0 botSystemPro
         );
         assert.equal(runs[2].options.botSystemPrompt, runs[0].options.botSystemPrompt);
         assert.match(runs[2].command, /mode=wakeup\]/);
+        assert.match(runs[2].command, /CLAUDE_L0_SOUL/);
         assert.match(runs[2].command, /MUTABLE_L1_GOAL_SHOULD_NOT_BE_IN_L0/);
         assert.match(runs[2].command, /CLAUDE_MEMORY_FACT/);
 
@@ -1594,7 +1578,7 @@ test('Batch 2b multi-engine routing: Claude & Codex carry native L0 botSystemPro
             { runtime: fakeRuntime },
         );
         assert.equal(runs[3].command, '整理测试覆盖率');
-        assert.match(String(runs[3].options.botSystemPrompt ?? ''), /CODEX_L0_SOUL/);
+        assert.doesNotMatch(String(runs[3].options.botSystemPrompt ?? ''), /CODEX_L0_SOUL/);
         assert.equal((runs[3].options.sessionMcpServers as SessionDynamicMcpServer[]).length, 1);
 
         // 4) Antigravity interactive first turn uses [CloudCLI Bot Context] L0 envelope without botSystemPrompt + cloudcli-bot MCP.
@@ -1603,7 +1587,7 @@ test('Batch 2b multi-engine routing: Claude & Codex carry native L0 botSystemPro
             { runtime: fakeRuntime },
         );
         assert.match(runs[4].command, /\[CloudCLI Bot Context /);
-        assert.match(runs[4].command, /AGY_L0_SOUL/);
+        assert.doesNotMatch(runs[4].command, /AGY_L0_SOUL/);
         assert.equal(runs[4].options.botSystemPrompt, undefined);
         assert.equal((runs[4].options.sessionMcpServers as SessionDynamicMcpServer[]).length, 1);
 
@@ -1624,9 +1608,9 @@ test('Batch 2b multi-engine routing: Claude & Codex carry native L0 botSystemPro
     });
 });
 
-test('P1 permission ceiling: Bot default mode clamps both top-level skipPermissions and legacy toolsSettings.skipPermissions', async () => {
-    await withIsolatedRuntimeEnv(async ({ projectPath, userId, botsDir }) => {
-        const botsRuntime = wireBotsRuntime(botsDir);
+test('P1 permission contract: unattended runs clamp skipPermissions & toolsSettings while interactive runs honour composer mode', async () => {
+    await withIsolatedRuntimeEnv(async ({ projectPath, userId }) => {
+        const botsRuntime = wireBotsRuntime();
         const claudeBot = botsService.createBot({
             projectPath,
             slug: 'claude-default-approval',
@@ -1642,11 +1626,13 @@ test('P1 permission ceiling: Bot default mode clamps both top-level skipPermissi
         const runs: RecordedRun[] = [];
         const fakeRuntime = createFakeRuntime(runs);
 
+        // 1. Unattended callback must clamp both top-level skipPermissions and legacy toolsSettings.skipPermissions.
         await runDetachedChatTurn(
             {
                 sessionId,
                 userId,
-                content: '尝试越权跳过审批',
+                content: '回调尝试越权跳过审批',
+                botRunSource: 'callback',
                 options: {
                     permissionMode: 'bypassPermissions',
                     skipPermissions: true,
@@ -1669,27 +1655,58 @@ test('P1 permission ceiling: Bot default mode clamps both top-level skipPermissi
             skipPermissions: false,
         });
 
+        // 2. Interactive human turn honours composer bypassPermissions without silent downgrade.
+        await runDetachedChatTurn(
+            {
+                sessionId,
+                userId,
+                content: '人工在输入框切换放行所有',
+                options: {
+                    permissionMode: 'bypassPermissions',
+                    skipPermissions: true,
+                    toolsSettings: {
+                        allowedTools: ['Read'],
+                        disallowedTools: ['Bash'],
+                        skipPermissions: true,
+                    },
+                },
+            },
+            { runtime: fakeRuntime },
+        );
+
+        assert.equal(runs.length, 2);
+        assert.equal(runs[1].options.permissionMode, 'bypassPermissions');
+        assert.equal(runs[1].options.skipPermissions, true);
+        assert.deepEqual(runs[1].options.toolsSettings, {
+            allowedTools: ['Read'],
+            disallowedTools: ['Bash'],
+            skipPermissions: true,
+        });
+
         botsRuntime.shutdown();
     });
 });
 
 test('P2 L0 session snapshot: Claude and Codex freeze first-turn L0 per session across Bot edits and restarts, refreshing only on /clear or new sessions', async () => {
-    await withIsolatedRuntimeEnv(async ({ projectPath, userId, botsDir }) => {
-        const botsRuntime = wireBotsRuntime(botsDir);
+    await withIsolatedRuntimeEnv(async ({ tempDir, projectPath, userId }) => {
+        const botsRuntime = wireBotsRuntime();
+        const codexSnapProjectPath = path.join(tempDir, 'workspace-codex-snap');
+        await mkdir(codexSnapProjectPath, { recursive: true });
+        projectsDb.createProjectPath(codexSnapProjectPath, 'Codex Snap Workspace');
 
         const claudeBot = botsService.createBot({
             projectPath,
             slug: 'l0-snap-claude',
             name: 'L0 快照 Claude',
             defaultProvider: 'claude',
-            soulPrompt: 'CLAUDE_SOUL_V1: 只读核查，禁止自动修改。',
+            soulPrompt: '',
         });
         const codexBot = botsService.createBot({
-            projectPath,
+            projectPath: codexSnapProjectPath,
             slug: 'l0-snap-codex',
             name: 'L0 快照 Codex',
             defaultProvider: 'codex',
-            soulPrompt: 'CODEX_SOUL_V1: 只跑只读诊断。',
+            soulPrompt: '',
         });
 
         const claudeSession = 'sess-l0-claude-1';
@@ -1717,8 +1734,8 @@ test('P2 L0 session snapshot: Claude and Codex freeze first-turn L0 per session 
 
         const claudeV1 = String(runs[0].options.botSystemPrompt ?? '');
         const codexV1 = String(runs[1].options.botSystemPrompt ?? '');
-        assert.match(claudeV1, /CLAUDE_SOUL_V1/);
-        assert.match(codexV1, /CODEX_SOUL_V1/);
+        assert.match(claudeV1, /Bootstrap note/);
+        assert.match(codexV1, /Bootstrap note/);
         assert.equal(sessionsDb.getSessionById(claudeSession)?.bot_l0_snapshot, claudeV1);
         assert.equal(sessionsDb.getSessionById(codexSession)?.bot_l0_snapshot, codexV1);
 
@@ -1727,7 +1744,7 @@ test('P2 L0 session snapshot: Claude and Codex freeze first-turn L0 per session 
         botsService.updateBot(codexBot.botId, { soulPrompt: 'CODEX_SOUL_V2: 允许自动修复单测。' });
 
         botsRuntime.shutdown();
-        const restartedRuntime = wireBotsRuntime(botsDir);
+        const restartedRuntime = wireBotsRuntime();
 
         // Turn 2 on existing sessions MUST keep frozen V1 snapshot (no mid-session L0 drift).
         await runDetachedChatTurn(
@@ -1750,8 +1767,8 @@ test('P2 L0 session snapshot: Claude and Codex freeze first-turn L0 per session 
             { runtime: fakeRuntime },
         );
         const claudeV2 = String(runs[4].options.botSystemPrompt ?? '');
-        assert.match(claudeV2, /CLAUDE_SOUL_V2/);
-        assert.equal(claudeV2.includes('CLAUDE_SOUL_V1'), false);
+        assert.doesNotMatch(claudeV2, /CLAUDE_SOUL_V2/);
+        assert.equal(claudeV2.includes('Bootstrap note'), false);
         assert.equal(sessionsDb.getSessionById(freshClaudeSession)?.bot_l0_snapshot, claudeV2);
 
         // `/clear` (`clearProviderSessionContext` + invalidation hook) clears the frozen snapshot
@@ -1772,8 +1789,10 @@ test('P2 L0 session snapshot: Claude and Codex freeze first-turn L0 per session 
             { sessionId: codexSession, userId, content: 'clear 后首轮 Codex' },
             { runtime: fakeRuntime },
         );
-        assert.match(String(runs[5].options.botSystemPrompt ?? ''), /CLAUDE_SOUL_V2/);
-        assert.match(String(runs[6].options.botSystemPrompt ?? ''), /CODEX_SOUL_V2/);
+        assert.doesNotMatch(String(runs[5].options.botSystemPrompt ?? ''), /CLAUDE_SOUL_V2/);
+        assert.doesNotMatch(String(runs[5].options.botSystemPrompt ?? ''), /Bootstrap note/);
+        assert.doesNotMatch(String(runs[6].options.botSystemPrompt ?? ''), /CODEX_SOUL_V2/);
+        assert.doesNotMatch(String(runs[6].options.botSystemPrompt ?? ''), /Bootstrap note/);
         assert.equal(sessionsDb.getSessionById(claudeSession)?.bot_l0_snapshot, runs[5].options.botSystemPrompt);
         assert.equal(sessionsDb.getSessionById(codexSession)?.bot_l0_snapshot, runs[6].options.botSystemPrompt);
 
@@ -1782,8 +1801,8 @@ test('P2 L0 session snapshot: Claude and Codex freeze first-turn L0 per session 
 });
 
 test('Agent lifecycle acceptance (发布检查): disabling schedule keeps manual chat active, archive makes read-only, restore re-enables chat with schedule still off', async () => {
-    await withIsolatedRuntimeEnv(async ({ projectPath, userId, botsDir }) => {
-        const botsRuntime = wireBotsRuntime(botsDir);
+    await withIsolatedRuntimeEnv(async ({ projectPath, userId }) => {
+        const botsRuntime = wireBotsRuntime();
         const bot = botsService.createBot({
             projectPath,
             slug: 'release-check-acceptance',
@@ -1852,5 +1871,931 @@ test('Agent lifecycle acceptance (发布检查): disabling schedule keeps manual
         assert.equal(runs.length, 2);
 
         botsRuntime.shutdown();
+    });
+});
+
+test('interactive first turn seeds an untitled Bot session from the user prompt without stamping bot.name', async () => {
+    await withIsolatedRuntimeEnv(async ({ projectPath, userId }) => {
+        const botsRuntime = wireBotsRuntime();
+        const bot = botsService.createBot({
+            projectPath,
+            name: '阿菲',
+            defaultProvider: 'zcode',
+        });
+
+        const opened = await botsService.openOrCreateBotSession(bot.botId, { reuseLatest: false });
+        assert.equal(sessionsDb.getSessionById(opened.sessionId)?.custom_name, 'Untitled Session');
+
+        const runs: RecordedRun[] = [];
+        const fakeRuntime = createFakeRuntime(runs);
+        await runDetachedChatTurn(
+            { sessionId: opened.sessionId, userId, content: '帮我梳理本周发版风险，并列出阻塞项。' },
+            { runtime: fakeRuntime },
+        );
+
+        const updated = sessionsDb.getSessionById(opened.sessionId);
+        assert.equal(updated?.custom_name, '帮我梳理本周发版风险，并列出阻塞项');
+        assert.equal(updated?.name_locked, 0, 'auto-seeded title must remain unlocked for clean engine titles');
+
+        botsRuntime.shutdown();
+    });
+});
+
+test('P0 warm memory snapshot: injects MEMORY.md, STATE.md, recent episodes, and recalled hits on session start & after /clear while bypassing leading slash commands', async () => {
+    await withIsolatedRuntimeEnv(async ({ tempDir, projectPath, userId }) => {
+        const botsRuntime = wireBotsRuntime();
+        const agyProjectPath = path.join(tempDir, 'workspace-warm-agy');
+        await mkdir(agyProjectPath, { recursive: true });
+        projectsDb.createProjectPath(agyProjectPath, 'Warm AGY Workspace');
+
+        const claudeBot = botsService.createBot({
+            projectPath,
+            name: '热快照 Claude',
+            defaultProvider: 'claude',
+            soulPrompt: '遵循 TDD 与 4 空格缩进。',
+            workingState: {
+                activeGoals: ['修复首轮失忆问题'],
+                blockers: ['等待热快照验证'],
+                nextWakeupNote: '核对 /clear 后刷新',
+            },
+        });
+        botWorkspaceStore.appendEpisodeEntry(projectPath, claudeBot.name, {
+            opId: 'ep-warm-1',
+            trigger: 'idle',
+            sessionId: 'prev-sess',
+            summary: '昨日完成了 .bot 单存储迁移并通过 74 项单测。',
+        });
+        await botsRuntime.memoryManager.retain({
+            botId: claudeBot.botId,
+            tier: 'semantic',
+            category: 'preference',
+            content: 'TypeScript 严禁使用 any 类型',
+            importance: 5,
+        });
+        await botsRuntime.memoryManager.retain({
+            botId: claudeBot.botId,
+            tier: 'episodic',
+            category: 'experience',
+            content: '鉴权中间件顺序必须在 body parser 之前',
+            whenCondition: '调整 Express 路由或鉴权中间件时',
+            importance: 4,
+        });
+
+        const agyBot = botsService.createBot({
+            projectPath: agyProjectPath,
+            name: '热快照 AGY',
+            defaultProvider: 'antigravity',
+            soulPrompt: '负责端到端回归。',
+            workingState: {
+                activeGoals: ['AGY 首轮携带工作台'],
+                blockers: [],
+                nextWakeupNote: '',
+            },
+        });
+        await botsRuntime.memoryManager.retain({
+            botId: agyBot.botId,
+            tier: 'semantic',
+            category: 'decision',
+            content: 'AGY_CORE_DECISION: 优先验证移动端视口',
+            importance: 5,
+        });
+
+        const runs: RecordedRun[] = [];
+        const fakeRuntime = createFakeRuntime(runs);
+
+        // 1) Leading native slash command on Claude skips envelope wrapping so CLI slash parser works,
+        //    and defers the warm snapshot until the first real conversational prompt if L0 freezes, OR never wraps `/compact`.
+        const slashSession = 'sess-warm-slash';
+        sessionsDb.createAppSession(slashSession, 'claude', projectPath, 'Slash Session');
+        sessionsDb.setSessionBotId(slashSession, claudeBot.botId);
+        await runDetachedChatTurn(
+            { sessionId: slashSession, userId, content: '/compact' },
+            { runtime: fakeRuntime },
+        );
+        assert.equal(runs[0].command, '/compact');
+
+        // 2) Normal Claude new session Turn 1 carries warm snapshot (workbench + MEMORY.md + recent episodes + query recall)
+        //    while keeping `botSystemPrompt` strictly L0-only.
+        const claudeSession = 'sess-warm-claude';
+        sessionsDb.createAppSession(claudeSession, 'claude', projectPath, 'Untitled Session');
+        sessionsDb.setSessionBotId(claudeSession, claudeBot.botId);
+        await runDetachedChatTurn(
+            { sessionId: claudeSession, userId, content: '帮我检查一下鉴权中间件顺序' },
+            { runtime: fakeRuntime },
+        );
+        assert.match(runs[1].command, /\[CloudCLI Bot Context .*mode=interactive\]/);
+        assert.match(runs[1].command, /修复首轮失忆问题/);
+        assert.match(runs[1].command, /等待热快照验证/);
+        assert.match(runs[1].command, /昨日完成了 \.bot 单存储迁移/);
+        assert.match(runs[1].command, /TypeScript 严禁使用 any 类型/);
+        assert.match(runs[1].command, /鉴权中间件顺序必须在 body parser 之前/);
+        assert.equal(String(runs[1].options.botSystemPrompt ?? '').includes('修复首轮失忆问题'), false);
+        assert.equal(sessionsDb.getSessionById(claudeSession)?.custom_name, '帮我检查一下鉴权中间件顺序');
+
+        // Turn 2 on the same session sends raw command without re-wrapping.
+        sessionsDb.assignProviderSessionId(claudeSession, 'native-warm-claude-1');
+        await runDetachedChatTurn(
+            { sessionId: claudeSession, userId, content: '继续看路由挂载' },
+            { runtime: fakeRuntime },
+        );
+        assert.equal(runs[2].command, '继续看路由挂载');
+
+        // 3) Mutate memory & workbench, run `/clear`, and confirm the next turn receives the refreshed warm snapshot.
+        botsService.patchWorkingState(claudeBot.botId, {
+            activeGoals: ['清屏后的新主线目标'],
+            blockers: [],
+        });
+        await botsRuntime.memoryManager.retain({
+            botId: claudeBot.botId,
+            tier: 'semantic',
+            category: 'preference',
+            content: 'POST_CLEAR_FACT: 提交前必须跑 oxlint',
+            importance: 5,
+        });
+        sessionsDb.clearProviderSessionContext(claudeSession);
+        botsRuntime.onSessionInvalidated(claudeSession, 'cleared');
+
+        await runDetachedChatTurn(
+            { sessionId: claudeSession, userId, content: '清屏后重新开始' },
+            { runtime: fakeRuntime },
+        );
+        assert.match(runs[3].command, /清屏后的新主线目标/);
+        assert.match(runs[3].command, /POST_CLEAR_FACT: 提交前必须跑 oxlint/);
+
+        // 4) Envelope provider (Antigravity) first turn includes both L0 guidance and warm snapshot.
+        const agySession = 'sess-warm-agy';
+        sessionsDb.createAppSession(agySession, 'antigravity', agyProjectPath, 'Untitled Session');
+        sessionsDb.setSessionBotId(agySession, agyBot.botId);
+        await runDetachedChatTurn(
+            { sessionId: agySession, userId, content: '开始巡检页面' },
+            { runtime: fakeRuntime },
+        );
+        assert.match(runs[4].command, /AGENTS\.md/);
+        assert.match(runs[4].command, /bot_memory_invalidate/);
+        assert.match(runs[4].command, /AGY 首轮携带工作台/);
+        assert.match(runs[4].command, /AGY_CORE_DECISION: 优先验证移动端视口/);
+
+        // 5) Review hardening (P2-1):
+        //    - Turn 2 on `slashSession` (whose Turn 1 was `/compact`) STILL receives the deferred warm snapshot
+        //      even after the engine assigned `provider_session_id` on Turn 1, and Turn 3 goes raw.
+        sessionsDb.assignProviderSessionId(slashSession, 'native-slash-claude-1');
+        await runDetachedChatTurn(
+            { sessionId: slashSession, userId, content: '现在帮我查一下鉴权中间件' },
+            { runtime: fakeRuntime },
+        );
+        assert.match(runs[5].command, /\[CloudCLI Bot Context .*mode=interactive\]/);
+        assert.match(runs[5].command, /POST_CLEAR_FACT: 提交前必须跑 oxlint/);
+        await runDetachedChatTurn(
+            { sessionId: slashSession, userId, content: '第三轮保持纯文本' },
+            { runtime: fakeRuntime },
+        );
+        assert.equal(runs[6].command, '第三轮保持纯文本');
+
+        //    - Prompts starting with API routes (`/api/bots ...`) or Unix paths (`/tmp ...`) are NOT mistaken
+        //      for CLI slash commands and DO receive the warm snapshot on Turn 1!
+        const routeSession = 'sess-warm-route-path';
+        sessionsDb.createAppSession(routeSession, 'claude', projectPath, 'Untitled Session');
+        sessionsDb.setSessionBotId(routeSession, claudeBot.botId);
+        await runDetachedChatTurn(
+            { sessionId: routeSession, userId, content: '/api/bots 接口为什么返回 403？' },
+            { runtime: fakeRuntime },
+        );
+        assert.match(runs[7].command, /\[CloudCLI Bot Context .*mode=interactive\]/);
+        assert.match(runs[7].command, /POST_CLEAR_FACT: 提交前必须跑 oxlint/);
+
+        // 6) Review hardening (P2-2):
+        //    - Direct MEMORY.md edits (with fenced code block bullets) reconcile BEFORE Turn 1 reads MEMORY.md,
+        //      code-fence bullets never leak into the snapshot, and envelope providers' L0 guidance never clips
+        //      episodes or `Snapshot note` when workbench + core memory are large.
+        botsService.patchWorkingState(agyBot.botId, {
+            activeGoals: Array.from({ length: 6 }, (_, i) => `主线目标条目 #${i + 1}：保持完整移动端与桌面端回归覆盖率核验`),
+            blockers: Array.from({ length: 4 }, (_, i) => `阻塞事项 #${i + 1}：等待沙盒证书与上游回归环境就绪`),
+            nextWakeupNote: '下次唤醒优先核查所有跨工作区挂载权限与构建产物摘要完整性',
+        });
+        botWorkspaceStore.appendEpisodeEntry(agyProjectPath, agyBot.name, {
+            opId: 'ep-agy-budget-1',
+            trigger: 'idle',
+            sessionId: 'agy-prev',
+            summary: 'AGY_RECENT_EPISODE_MUST_SURVIVE: 完成长上下文预算隔离验证。',
+        });
+        writeFileSync(
+            getBotMemoryFilePath(agyProjectPath),
+            [
+                '# Memory — 热快照 AGY',
+                '',
+                '```markdown',
+                '- CODE_FENCE_EXAMPLE_MUST_NOT_LEAK: 代码块示例不能进快照',
+                '```',
+                '',
+                '## Decisions & Knowledge',
+                ...Array.from({ length: 8 }, (_, i) => `- AGY_HAND_DECISION_${i + 1}: 保持独立热快照预算避免被固定工具说明挤占截断`),
+                '',
+            ].join('\n'),
+            'utf8',
+        );
+
+        const agyRichSession = 'sess-warm-agy-rich';
+        sessionsDb.createAppSession(agyRichSession, 'antigravity', agyProjectPath, 'Untitled Session');
+        sessionsDb.setSessionBotId(agyRichSession, agyBot.botId);
+        await runDetachedChatTurn(
+            { sessionId: agyRichSession, userId, content: '核对预算隔离' },
+            { runtime: fakeRuntime },
+        );
+        assert.doesNotMatch(runs[8].command, /CODE_FENCE_EXAMPLE_MUST_NOT_LEAK/);
+        assert.match(runs[8].command, /AGY_HAND_DECISION_1/);
+        assert.match(runs[8].command, /AGY_RECENT_EPISODE_MUST_SURVIVE/);
+        assert.match(runs[8].command, /Snapshot note:/);
+
+        botsRuntime.shutdown();
+    });
+});
+
+test('P2 pre-turn auto-recall: skips low-signal/slash turns, injects mode=recall envelope on mid-session topic shifts, deduplicates within session until /clear, strips into recall badge, and fails open on slow providers', async () => {
+    await withIsolatedRuntimeEnv(async ({ projectPath, userId }) => {
+        const memoryManager = createBotMemoryManager({ externalProviders: [] });
+        const botsRuntime = wireBotsRuntime({ memoryManager });
+
+        const bot = botsService.createBot({
+            projectPath,
+            name: '静默联想 Bot',
+            defaultProvider: 'claude',
+            soulPrompt: '遵循架构规范。',
+        });
+
+        // Core semantic fact (present in MEMORY.md -> injected on Turn 1 warm snapshot, must NOT re-inject on Turn 2+).
+        await memoryManager.retain({
+            botId: bot.botId,
+            tier: 'semantic',
+            category: 'preference',
+            content: 'CORE_TS_RULE: TypeScript 代码统一采用 4 空格缩进',
+            importance: 5,
+        });
+        // Episodic mid-term fact (NOT in MEMORY.md -> should be auto-recalled when user shifts topic on Turn 3!).
+        await memoryManager.retain({
+            botId: bot.botId,
+            tier: 'episodic',
+            category: 'experience',
+            content: 'REDIS_LOCK_LESSON: Redis 分布式锁续期看门狗间隔必须小于租约的三分之一',
+            whenCondition: '排查 Redis 分布式锁超时或并发重入时',
+            importance: 5,
+        });
+
+        const runs: RecordedRun[] = [];
+        const fakeRuntime = createFakeRuntime(runs);
+
+        const sessionId = 'sess-p2-auto-recall';
+        sessionsDb.createAppSession(sessionId, 'claude', projectPath, 'Auto Recall Session');
+        sessionsDb.setSessionBotId(sessionId, bot.botId);
+
+        // Turn 1: New session warm snapshot (injects CORE_TS_RULE, does NOT match REDIS_LOCK_LESSON).
+        await runDetachedChatTurn(
+            { sessionId, userId, content: '我们先对齐一下 TypeScript 缩进风格' },
+            { runtime: fakeRuntime },
+        );
+        assert.match(runs[0].command, /\[CloudCLI Bot Context .*mode=interactive\]/);
+        assert.match(runs[0].command, /CORE_TS_RULE/);
+        assert.doesNotMatch(runs[0].command, /REDIS_LOCK_LESSON/);
+        sessionsDb.assignProviderSessionId(sessionId, 'native-claude-p2-1');
+
+        // Turn 2: Low-signal acknowledgement ("好的") & CLI slash command ("/compact") -> zero envelope wrapping!
+        await runDetachedChatTurn(
+            { sessionId, userId, content: '好的' },
+            { runtime: fakeRuntime },
+        );
+        assert.equal(runs[1].command, '好的');
+
+        await runDetachedChatTurn(
+            { sessionId, userId, content: '/compact' },
+            { runtime: fakeRuntime },
+        );
+        assert.equal(runs[2].command, '/compact');
+
+        // Turn 3: Re-mentioning Turn 1's already-injected `TypeScript 缩进` -> deduplicated (zero wrapping)!
+        await runDetachedChatTurn(
+            { sessionId, userId, content: '再确认一下 TypeScript 代码 4 空格缩进细则' },
+            { runtime: fakeRuntime },
+        );
+        assert.equal(runs[3].command, '再确认一下 TypeScript 代码 4 空格缩进细则');
+
+        // Turn 4: Mid-session topic shift to `Redis 分布式锁续期看门狗` -> injects `mode=recall` envelope!
+        await runDetachedChatTurn(
+            { sessionId, userId, content: '帮我排查一下 Redis 分布式锁续期看门狗超时问题' },
+            { runtime: fakeRuntime },
+        );
+        assert.match(runs[4].command, /\[CloudCLI Bot Context .*mode=recall\]/);
+        assert.match(runs[4].command, /REDIS_LOCK_LESSON/);
+        assert.doesNotMatch(runs[4].command, /CORE_TS_RULE/, 'already-injected core memory must stay deduplicated');
+
+        // Transcript unification strips `mode=recall` envelope into `botContextBadge.mode === 'recall'`!
+        const unified = prepareTranscriptMessages([
+            {
+                id: 'm-recall-1',
+                provider: 'claude',
+                sessionId,
+                kind: 'text',
+                role: 'user',
+                content: runs[4].command,
+                timestamp: new Date().toISOString(),
+            },
+        ]);
+        assert.equal(unified[0]?.content, '帮我排查一下 Redis 分布式锁续期看门狗超时问题');
+        assert.equal(unified[0]?.botContextBadge?.botId, bot.botId);
+        assert.equal(unified[0]?.botContextBadge?.botName, '静默联想 Bot');
+        assert.equal(unified[0]?.botContextBadge?.mode, 'recall');
+        assert.match(unified[0]?.botContextBadge?.contextBody ?? '', /REDIS_LOCK_LESSON/);
+
+        // Turn 5: Follow-up on the exact same Redis topic -> `REDIS_LOCK_LESSON` is now deduplicated in this session!
+        await runDetachedChatTurn(
+            { sessionId, userId, content: '那 Redis 分布式锁续期看门狗失败时怎么降级？' },
+            { runtime: fakeRuntime },
+        );
+        assert.equal(runs[5].command, '那 Redis 分布式锁续期看门狗失败时怎么降级？');
+
+        // Turn 6: Hang external memory provider >1200ms -> external sub-timeout (600ms) degrades external to []
+        // while preserving local high-confidence `KAFKA_REBALANCE_NOTE` in `mode=recall`!
+        memoryManager.registerExternalProvider({
+            id: 'hung-external',
+            recall: (_input, signal) => new Promise((_resolve, reject) => {
+                signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+            }),
+        });
+        await memoryManager.retain({
+            botId: bot.botId,
+            tier: 'episodic',
+            category: 'experience',
+            content: 'KAFKA_REBALANCE_NOTE: Kafka 消费者组会话超时需与心跳匹配',
+            importance: 5,
+        });
+        const startedAt = Date.now();
+        await runDetachedChatTurn(
+            { sessionId, userId, content: '排查 Kafka 消费者组会话超时重平衡' },
+            { runtime: fakeRuntime },
+        );
+        const elapsedMs = Date.now() - startedAt;
+        assert.ok(elapsedMs < 1_500, `expected external sub-timeout to preserve local recall <1.5s, took ${elapsedMs}ms`);
+        assert.match(runs[6].command, /\[CloudCLI Bot Context .*mode=recall\]/);
+        assert.match(runs[6].command, /KAFKA_REBALANCE_NOTE/);
+        memoryManager.unregisterExternalProvider('hung-external');
+
+        // Turn 7: After `/clear` + Turn 1 on fresh topic, session deduplication resets so `REDIS_LOCK_LESSON` can recall again!
+        sessionsDb.clearProviderSessionContext(sessionId);
+        botsRuntime.onSessionInvalidated(sessionId, 'cleared');
+        await runDetachedChatTurn(
+            { sessionId, userId, content: '清屏后先聊前端布局' },
+            { runtime: fakeRuntime },
+        );
+        sessionsDb.assignProviderSessionId(sessionId, 'native-claude-p2-2');
+        await runDetachedChatTurn(
+            { sessionId, userId, content: '重新看下 Redis 分布式锁续期看门狗' },
+            { runtime: fakeRuntime },
+        );
+        assert.match(runs[8].command, /\[CloudCLI Bot Context .*mode=recall\]/);
+        assert.match(runs[8].command, /REDIS_LOCK_LESSON/);
+
+        botsRuntime.shutdown();
+    });
+});
+
+test('compact lifecycle: triggers immediate compact consolidation on manual/auto compaction, resets recall dedup keys, ignores failed/running compactions, and preserves first-turn /compact deferral', async () => {
+    await withIsolatedRuntimeEnv(async ({ projectPath, userId }) => {
+        const memoryManager = createBotMemoryManager({ externalProviders: [] });
+        const consolidationResults: Array<{ status: string; trigger: string; sessionId: string; reason?: string }> = [];
+        const messagesBySession = new Map<string, NormalizedMessage[]>();
+        const fixedNow = new Date(2026, 11, 23, 16, 0, 0);
+
+        const waitForConsolidationCount = async (expectedCount: number): Promise<void> => {
+            const deadline = Date.now() + 3_000;
+            while (consolidationResults.length < expectedCount && Date.now() < deadline) {
+                await new Promise((resolve) => setTimeout(resolve, 15));
+            }
+            assert.equal(consolidationResults.length, expectedCount, JSON.stringify(consolidationResults));
+        };
+
+        const botsRuntime = wireBotsRuntime({
+            memoryManager,
+            consolidatorOptions: {
+                idleDelayMs: 60_000,
+                fetchSessionMessages: async (sid) => messagesBySession.get(sid) ?? [],
+                extractor: (ctx) => {
+                    const hasRealUser = ctx.messages.some(
+                        (msg) => msg.role === 'user' && !msg.compact && !msg.isCompactSummary && !/^\/compact(?:\s|$)/i.test(String(msg.content ?? '').trim()),
+                    );
+                    if (!hasRealUser) {
+                        return null;
+                    }
+                    return {
+                        episodeSummary: `整理完成(${ctx.trigger}): ${ctx.sessionId}`,
+                        episodeBullets: ['沉淀本段会话结论'],
+                    };
+                },
+                now: () => fixedNow,
+                onConsolidated: (result) => {
+                    consolidationResults.push({
+                        status: result.status,
+                        trigger: result.trigger,
+                        sessionId: result.sessionId,
+                        ...('reason' in result ? { reason: result.reason } : {}),
+                    });
+                },
+            },
+        });
+
+        try {
+            const bot = botsService.createBot({
+                projectPath,
+                name: '压缩联调 Bot',
+                defaultProvider: 'claude',
+                soulPrompt: '遵循架构规范。',
+            });
+
+            await memoryManager.retain({
+                botId: bot.botId,
+                tier: 'semantic',
+                category: 'preference',
+                content: 'COMPACT_CORE_RULE: 接口返回必须携带统一错误码',
+                importance: 5,
+            });
+            await memoryManager.retain({
+                botId: bot.botId,
+                tier: 'episodic',
+                category: 'experience',
+                content: 'COMPACT_RECALL_MARKER: 分布式锁看门狗超时必须小于租约三分之一',
+                whenCondition: '排查 Redis 分布式锁续期超时时',
+                importance: 5,
+            });
+
+            let nextCompactionSequence: Array<{ phase: 'running' | 'done' | 'failed'; trigger?: 'manual' | 'auto' }> = [];
+            let throwOnRun = false;
+            const runs: RecordedRun[] = [];
+            const fakeRuntime = createFakeRuntime(runs, {
+                onRun: async (_provider, _command, _runtimeOptions, writer) => {
+                    const frames = nextCompactionSequence;
+                    nextCompactionSequence = [];
+                    for (let idx = 0; idx < frames.length; idx += 1) {
+                        const frame = frames[idx]!;
+                        writer.send({
+                            id: `compact-frame-${runs.length}-${idx}`,
+                            sessionId: 'native-compact-1',
+                            timestamp: fixedNow.toISOString(),
+                            provider: 'claude',
+                            kind: 'text',
+                            role: 'assistant',
+                            content: frame.phase === 'done' ? 'Compacted' : frame.phase === 'failed' ? 'Compaction failed' : 'Compacting…',
+                            compact: frame,
+                        });
+                    }
+                    if (throwOnRun) {
+                        throwOnRun = false;
+                        throw new Error('simulated compaction runtime crash');
+                    }
+                    return { terminalStatus: 'completed' };
+                },
+            });
+
+            // 1. First-turn `/compact` on an empty session: stays zero-envelope passthrough, defers warm snapshot,
+            //    and safely skips consolidation when history has no substantive messages.
+            const emptySessionId = 'sess-compact-empty-first';
+            sessionsDb.createAppSession(emptySessionId, 'claude', projectPath, 'Empty Compact Session');
+            sessionsDb.setSessionBotId(emptySessionId, bot.botId);
+            messagesBySession.set(emptySessionId, []);
+            nextCompactionSequence = [{ phase: 'running', trigger: 'manual' }, { phase: 'done', trigger: 'manual' }];
+            await runDetachedChatTurn(
+                { sessionId: emptySessionId, userId, content: '/compact' },
+                { runtime: fakeRuntime },
+            );
+            assert.equal(runs[0].command, '/compact');
+            await waitForConsolidationCount(1);
+            assert.equal(consolidationResults[0].status, 'skipped');
+            assert.equal(consolidationResults[0].trigger, 'compact');
+
+            // Next real prompt on that session STILL receives the deferred Turn 1 warm snapshot!
+            await runDetachedChatTurn(
+                { sessionId: emptySessionId, userId, content: '请开始检查接口设计' },
+                { runtime: fakeRuntime },
+            );
+            assert.match(runs[1].command, /\[CloudCLI Bot Context .*mode=interactive\]/);
+            assert.match(runs[1].command, /COMPACT_CORE_RULE/);
+
+            // 2. Normal session: Turn 1 -> Turn 2 auto-recall injects COMPACT_RECALL_MARKER -> Turn 3 deduplicated ->
+            //    Failed / running-only compaction does NOT trigger compact consolidation or clear dedup keys!
+            const sessionId = 'sess-compact-main';
+            sessionsDb.createAppSession(sessionId, 'claude', projectPath, 'Main Compact Session');
+            sessionsDb.setSessionBotId(sessionId, bot.botId);
+            messagesBySession.set(sessionId, [
+                {
+                    id: 'u1',
+                    provider: 'claude',
+                    sessionId,
+                    kind: 'text',
+                    role: 'user',
+                    content: '我们讨论 Redis 分布式锁续期看门狗超时如何处理',
+                    timestamp: fixedNow.toISOString(),
+                },
+                {
+                    id: 'a1',
+                    provider: 'claude',
+                    sessionId,
+                    kind: 'text',
+                    role: 'assistant',
+                    content: '已确认看门狗超时应小于租约三分之一。',
+                    timestamp: fixedNow.toISOString(),
+                },
+            ]);
+
+            await runDetachedChatTurn(
+                { sessionId, userId, content: '先对齐一下架构方案' },
+                { runtime: fakeRuntime },
+            );
+            sessionsDb.assignProviderSessionId(sessionId, 'native-compact-main');
+
+            // Auto-recall injects COMPACT_RECALL_MARKER on topic shift.
+            await runDetachedChatTurn(
+                { sessionId, userId, content: '排查 Redis 分布式锁续期看门狗超时问题' },
+                { runtime: fakeRuntime },
+            );
+            assert.match(runs[3].command, /\[CloudCLI Bot Context .*mode=recall\]/);
+            assert.match(runs[3].command, /COMPACT_RECALL_MARKER/);
+
+            // Failed compaction (even after a `done` frame) must NOT trigger compact consolidation or clear dedup keys.
+            nextCompactionSequence = [{ phase: 'done', trigger: 'manual' }, { phase: 'failed', trigger: 'manual' }];
+            await runDetachedChatTurn(
+                { sessionId, userId, content: '/compact' },
+                { runtime: fakeRuntime },
+            );
+            // Running-only compaction (no `done`) must NOT trigger.
+            nextCompactionSequence = [{ phase: 'running', trigger: 'manual' }];
+            await runDetachedChatTurn(
+                { sessionId, userId, content: '/compact' },
+                { runtime: fakeRuntime },
+            );
+            // Runtime crash after `done` must NOT trigger.
+            nextCompactionSequence = [{ phase: 'done', trigger: 'manual' }];
+            throwOnRun = true;
+            await runDetachedChatTurn(
+                { sessionId, userId, content: '/compact' },
+                { runtime: fakeRuntime },
+            );
+            await new Promise((resolve) => setTimeout(resolve, 60));
+            assert.equal(consolidationResults.length, 1, 'failed/running/errored compactions must not trigger consolidation');
+
+            // Dedup key is still intact because none of those compactions succeeded.
+            await runDetachedChatTurn(
+                { sessionId, userId, content: '再确认一下 Redis 分布式锁续期看门狗超时策略' },
+                { runtime: fakeRuntime },
+            );
+            assert.equal(runs[7].command, '再确认一下 Redis 分布式锁续期看门狗超时策略');
+
+            // 3. Successful manual `/compact` triggers immediate `compact` consolidation AND resets recall dedup keys!
+            nextCompactionSequence = [{ phase: 'running', trigger: 'manual' }, { phase: 'done', trigger: 'manual' }];
+            await runDetachedChatTurn(
+                { sessionId, userId, content: '/compact' },
+                { runtime: fakeRuntime },
+            );
+            assert.equal(runs[8].command, '/compact');
+            await waitForConsolidationCount(2);
+            assert.equal(consolidationResults[1].status, 'consolidated');
+            assert.equal(consolidationResults[1].trigger, 'compact');
+            assert.equal(consolidationResults[1].sessionId, sessionId);
+            assert.equal(botWorkspaceStore.readConsolidationCursor(projectPath, sessionId)?.processedCount, 2);
+
+            // Recall dedup keys were cleared on successful compaction, so asking about Redis lock recalls it again!
+            await runDetachedChatTurn(
+                { sessionId, userId, content: '压缩后继续排查 Redis 分布式锁续期看门狗超时问题' },
+                { runtime: fakeRuntime },
+            );
+            assert.match(runs[9].command, /\[CloudCLI Bot Context .*mode=recall\]/);
+            assert.match(runs[9].command, /COMPACT_RECALL_MARKER/);
+
+            // 4. Engine auto-compaction during an ordinary interactive turn also triggers immediate `compact` consolidation!
+            messagesBySession.get(sessionId)!.push(
+                {
+                    id: 'u2',
+                    provider: 'claude',
+                    sessionId,
+                    kind: 'text',
+                    role: 'user',
+                    content: '压缩后继续核对部署流水线回滚逻辑',
+                    timestamp: fixedNow.toISOString(),
+                },
+                {
+                    id: 'a2',
+                    provider: 'claude',
+                    sessionId,
+                    kind: 'text',
+                    role: 'assistant',
+                    content: '已核对蓝绿切换与回滚脚本。',
+                    timestamp: fixedNow.toISOString(),
+                },
+            );
+            nextCompactionSequence = [{ phase: 'running', trigger: 'auto' }, { phase: 'done', trigger: 'auto' }];
+            await runDetachedChatTurn(
+                { sessionId, userId, content: '继续分析部署回滚细节' },
+                { runtime: fakeRuntime },
+            );
+            await waitForConsolidationCount(3);
+            assert.equal(consolidationResults[2].status, 'consolidated');
+            assert.equal(consolidationResults[2].trigger, 'compact');
+            assert.equal(botWorkspaceStore.readConsolidationCursor(projectPath, sessionId)?.processedCount, 4);
+        } finally {
+            botsRuntime.shutdown();
+            memoryManager.close();
+        }
+    });
+});
+
+test('compact consolidation falls back to idle debounce when another Bot run grabs the lock before compact triggers', async () => {
+    await withIsolatedRuntimeEnv(async ({ projectPath }) => {
+        const memoryManager = createBotMemoryManager({ externalProviders: [] });
+        const runRegistry = createBotRunRegistry();
+        const consolidationResults: Array<{ status: string; trigger: string; reason?: string }> = [];
+        const fixedNow = new Date(2026, 11, 23, 17, 0, 0);
+
+        const sessionId = 'sess-compact-busy-fallback';
+        const messages: NormalizedMessage[] = [
+            {
+                id: 'u-busy-1',
+                provider: 'claude',
+                sessionId,
+                kind: 'text',
+                role: 'user',
+                content: '记录一下发布流程必须先过 typecheck',
+                timestamp: fixedNow.toISOString(),
+            },
+            {
+                id: 'a-busy-1',
+                provider: 'claude',
+                sessionId,
+                kind: 'text',
+                role: 'assistant',
+                content: '好的，已确认先过 typecheck 再构建。',
+                timestamp: fixedNow.toISOString(),
+            },
+        ];
+
+        let sessionBusy = false;
+        const botsRuntime = wireBotsRuntime({
+            memoryManager,
+            runRegistry,
+            isSessionBusy: () => sessionBusy,
+            consolidatorOptions: {
+                idleDelayMs: 40,
+                fetchSessionMessages: async () => messages,
+                extractor: (ctx) => ({
+                    episodeSummary: `回退整理(${ctx.trigger})`,
+                    episodeBullets: ['发布前必须先过 typecheck'],
+                }),
+                now: () => fixedNow,
+                onConsolidated: (result) => {
+                    consolidationResults.push({
+                        status: result.status,
+                        trigger: result.trigger,
+                        ...('reason' in result ? { reason: result.reason } : {}),
+                    });
+                },
+            },
+        });
+
+        try {
+            const bot = botsService.createBot({
+                projectPath,
+                name: '忙态回退 Bot',
+                defaultProvider: 'claude',
+            });
+            sessionsDb.createAppSession(sessionId, 'claude', projectPath, 'Busy Fallback Session');
+            sessionsDb.setSessionBotId(sessionId, bot.botId);
+
+            const prepared = await botsRuntime.prepareSessionTurn({
+                sessionId,
+                provider: 'claude',
+                botId: bot.botId,
+                providerSessionId: 'native-busy-1',
+                command: '/compact',
+                source: 'interactive',
+            });
+            assert.equal(prepared.allowed, true);
+            if (!prepared.allowed) {
+                return;
+            }
+
+            // Simulate another queued run / busy signal taking over right as release({ compacted: true }) fires.
+            sessionBusy = true;
+            prepared.release({ compacted: true });
+            const busyDeadline = Date.now() + 1_000;
+            while (consolidationResults.length < 1 && Date.now() < busyDeadline) {
+                await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+            assert.equal(consolidationResults[0]?.status, 'skipped');
+            assert.equal(consolidationResults[0]?.trigger, 'compact');
+            assert.equal(consolidationResults[0]?.reason, 'bot_or_session_busy');
+
+            // Once the busy window clears, the fallback idle timer consolidates the delta!
+            sessionBusy = false;
+            const idleDeadline = Date.now() + 2_000;
+            while (consolidationResults.length < 2 && Date.now() < idleDeadline) {
+                await new Promise((resolve) => setTimeout(resolve, 15));
+            }
+            assert.equal(consolidationResults.length, 2, JSON.stringify(consolidationResults));
+            assert.equal(consolidationResults[1]?.status, 'consolidated');
+            assert.equal(consolidationResults[1]?.trigger, 'idle');
+            assert.equal(botWorkspaceStore.readConsolidationCursor(projectPath, sessionId)?.processedCount, 2);
+        } finally {
+            botsRuntime.shutdown();
+            memoryManager.close();
+        }
+    });
+});
+
+test('QMD external recall under buildInteractiveAutoRecallCommand: slow 1500ms external provider degrades at 600ms sub-timeout while preserving local hits, QMD hits include external-ref source tag, and overall recall still fails open at 1200ms', async () => {
+    await withIsolatedRuntimeEnv(async ({ projectPath }) => {
+        const bot = botsService.createBot({
+            projectPath,
+            name: 'QMD 联想测试 Bot',
+            defaultProvider: 'claude',
+            soulPrompt: '遵循架构规范。',
+        });
+
+        let slowExternalFinished = false;
+        const memoryManager = createBotMemoryManager({
+            externalProviders: [
+                {
+                    id: 'slow-1500ms-external',
+                    recall: (_input, signal) => new Promise((resolve) => {
+                        const timer = setTimeout(() => {
+                            slowExternalFinished = true;
+                            resolve([{
+                                recordId: 'qmd:slow:delayed.md#aaaaaaaa',
+                                tier: 'semantic',
+                                category: 'experience',
+                                content: 'DELAYED_EXTERNAL_FACT',
+                                importance: 3,
+                                score: 0.82,
+                                evidenceNote: 'qmd://slow/delayed.md',
+                                recordedAtMs: Date.now(),
+                            }]);
+                        }, 1_500);
+                        signal?.addEventListener('abort', () => {
+                            clearTimeout(timer);
+                            resolve([]);
+                        }, { once: true });
+                    }),
+                },
+            ],
+        });
+
+        try {
+            await memoryManager.retain({
+                botId: bot.botId,
+                tier: 'episodic',
+                category: 'experience',
+                content: 'LOCAL_GRPC_KEEPALIVE: gRPC 服务端 keepalive 最小间隔设为 30 秒',
+                importance: 5,
+            });
+
+            const injectedKeys = new Set<string>();
+            const startedAt = Date.now();
+            const wrapped = await buildInteractiveAutoRecallCommand(
+                bot,
+                '排查 gRPC 服务端 keepalive 断连问题',
+                {
+                    memoryManager,
+                    injectedMemoryKeys: injectedKeys,
+                    timeoutMs: 1_200,
+                },
+            );
+            const elapsedMs = Date.now() - startedAt;
+            assert.ok(elapsedMs < 1_100, `external sub-timeout must resolve before 1200ms outer timeout, took ${elapsedMs}ms`);
+            assert.equal(slowExternalFinished, false);
+            assert.match(wrapped, /\[CloudCLI Bot Context .*mode=recall\]/);
+            assert.match(wrapped, /LOCAL_GRPC_KEEPALIVE/);
+            assert.doesNotMatch(wrapped, /DELAYED_EXTERNAL_FACT/);
+
+            // Register a fast QMD provider and verify external-ref + qmd:// source annotation in mode=recall.
+            memoryManager.unregisterExternalProvider('slow-1500ms-external');
+            const qmdProvider = createQmdExternalMemoryProvider({
+                baseUrl: 'http://127.0.0.1:8181',
+                collections: ['ingest-kb'],
+                searchMode: 'lex',
+                fetchImpl: (async () => new Response(
+                    JSON.stringify({
+                        results: [
+                            {
+                                file: 'qmd://ingest-kb/runbooks/sqlite-wal.md',
+                                title: 'SQLite WAL 锁排查',
+                                snippet: '开启 busy_timeout 并避免长事务持锁。',
+                                score: 0.9,
+                            },
+                        ],
+                    }),
+                    { status: 200, headers: { 'content-type': 'application/json' } },
+                )) as typeof fetch,
+            });
+            memoryManager.registerExternalProvider(qmdProvider);
+
+            const qmdWrapped = await buildInteractiveAutoRecallCommand(
+                bot,
+                'SQLite WAL 锁表报错怎么排查',
+                {
+                    memoryManager,
+                    injectedMemoryKeys: injectedKeys,
+                    timeoutMs: 1_200,
+                },
+            );
+            assert.match(qmdWrapped, /\[CloudCLI Bot Context .*mode=recall\]/);
+            assert.match(qmdWrapped, /external-ref/);
+            assert.match(qmdWrapped, /\[source=qmd:\/\/ingest-kb\/runbooks\/sqlite-wal\.md\]/);
+            assert.match(qmdWrapped, /SQLite WAL 锁排查/);
+
+            // Overall outer fail-open check when manager.recall itself hangs beyond timeoutMs.
+            const hungManager = {
+                ...memoryManager,
+                recall: (_input: Parameters<typeof memoryManager.recall>[0]) => new Promise<never>(() => undefined),
+            };
+            const rawPrompt = '总体召回完全卡住时必须静默放行原消息';
+            const failOpenResult = await buildInteractiveAutoRecallCommand(bot, rawPrompt, {
+                memoryManager: hungManager,
+                timeoutMs: 80,
+            });
+            assert.equal(failOpenResult, rawPrompt);
+        } finally {
+            memoryManager.close();
+        }
+    });
+});
+
+test('IM Bot source clamps permission ceiling, gates slash passthrough, creates verified sessions, and notifies run release', async () => {
+    await withIsolatedRuntimeEnv(async ({ projectPath }) => {
+        const botsRuntime = wireBotsRuntime({});
+        try {
+            const bot = botsService.createBot({
+                projectPath,
+                slug: 'im-bot',
+                name: 'IM 测试 Bot',
+                defaultProvider: 'zcode',
+                permissionMode: 'bypassPermissions',
+                allowUnattendedElevation: true,
+            });
+
+            // 1) createVerifiedBotSession binds bot_id and clamps IM ceiling
+            const created = botsRuntime.createVerifiedBotSession({
+                botId: bot.botId,
+                permissionCeiling: 'acceptEdits',
+                permissionMode: 'bypassPermissions',
+                sessionName: 'Slack DM',
+                initialPrompt: 'hi',
+            });
+            const row = sessionsDb.getSessionById(created.sessionId);
+            assert.equal(row?.bot_id, bot.botId);
+            assert.equal(row?.permission_mode, 'acceptEdits');
+
+            // 2) onReleased fires synchronously when a Bot run lease is released
+            const releasedBots: string[] = [];
+            const offReleased = botsRuntime.runRegistry.onReleased((botId) => {
+                releasedBots.push(botId);
+            });
+
+            // 3) source='im' clamps against min(permissionCeiling, bot.permissionMode) and never allows bypassPermissions
+            const turnBlockedSlash = await botsRuntime.prepareSessionTurn({
+                sessionId: created.sessionId,
+                provider: 'zcode',
+                botId: bot.botId,
+                providerSessionId: null,
+                command: '/login',
+                source: 'im',
+                permissionMode: 'bypassPermissions',
+                permissionCeiling: 'default',
+                allowSlashPassthrough: false,
+            });
+            assert.equal(turnBlockedSlash.allowed, true);
+            if (!turnBlockedSlash.allowed) {
+                return;
+            }
+            assert.equal(turnBlockedSlash.permissionMode, 'default');
+            assert.match(turnBlockedSlash.command, /\[CloudCLI Bot Context/);
+            turnBlockedSlash.release();
+            assert.deepEqual(releasedBots, [bot.botId]);
+
+            // 4) allowSlashPassthrough=true bypasses envelope for validated L2/L3 slash commands
+            const turnAllowedSlash = await botsRuntime.prepareSessionTurn({
+                sessionId: created.sessionId,
+                provider: 'zcode',
+                botId: bot.botId,
+                providerSessionId: null,
+                command: '/compact',
+                source: 'im',
+                permissionMode: 'bypassPermissions',
+                permissionCeiling: 'acceptEdits',
+                allowSlashPassthrough: true,
+            });
+            assert.equal(turnAllowedSlash.allowed, true);
+            if (!turnAllowedSlash.allowed) {
+                return;
+            }
+            assert.equal(turnAllowedSlash.permissionMode, 'acceptEdits');
+            assert.equal(turnAllowedSlash.command, '/compact');
+            turnAllowedSlash.release();
+            offReleased();
+        } finally {
+            botsRuntime.shutdown();
+        }
     });
 });

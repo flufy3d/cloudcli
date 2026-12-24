@@ -1,8 +1,9 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { History, Loader2, Pencil, Play, Power, Trash2 } from 'lucide-react';
+import { Folder, History, Loader2, Pencil, Play, Power, Trash2 } from 'lucide-react';
 
 import type { ScheduledJob } from '@/shared/types';
+import { LLMProviderLogo } from '@/shared/ui';
 import { cn } from '@/shared/utils';
 import { describeSchedule } from '@/modules/scheduled-jobs/utils/schedulePresets';
 
@@ -12,6 +13,8 @@ type ScheduledJobListProps = {
   runningJobId: string | null;
   /** The job whose history is expanded below the list. */
   openHistoryJobId: string | null;
+  /** Optional workspace display-name resolver used in cross-project views to label each job's workspace. */
+  getProjectLabel?: (projectPath: string) => string;
   onToggleEnabled: (job: ScheduledJob) => void;
   onRunNow: (job: ScheduledJob) => void;
   onEdit: (job: ScheduledJob) => void;
@@ -26,11 +29,12 @@ const STATUS_CLASS: Record<string, string> = {
   missed: 'text-muted-foreground',
 };
 
-/** Rendered by the Scheduled tab to list one workspace's jobs and their actions. */
+/** Rendered by ScheduledJobsPanel to list scheduled jobs and their row actions. */
 export function ScheduledJobList({
   jobs,
   runningJobId,
   openHistoryJobId,
+  getProjectLabel,
   onToggleEnabled,
   onRunNow,
   onEdit,
@@ -58,6 +62,7 @@ export function ScheduledJobList({
         // A one-off the claim disabled after its run: completed, not paused,
         // and not resumable — re-arming it means picking a new time.
         const isCompletedOnce = job.runAt !== null && !job.enabled && job.lastRunAt !== null;
+        const isBoundReuse = job.sessionMode === 'reuse' && Boolean(job.sessionId);
 
         return (
           <li
@@ -70,9 +75,26 @@ export function ScheduledJobList({
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
+                  <LLMProviderLogo provider={job.provider} className="h-3.5 w-3.5 flex-shrink-0" />
                   <span className="text-sm font-semibold text-foreground">{job.name}</span>
-                  <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                    {job.provider}
+                  {getProjectLabel && (
+                    <span
+                      className="inline-flex max-w-[180px] items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground"
+                      title={job.projectPath}
+                    >
+                      <Folder className="h-2.5 w-2.5 flex-shrink-0" />
+                      <span className="truncate">{getProjectLabel(job.projectPath)}</span>
+                    </span>
+                  )}
+                  <span className="max-w-full break-all rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                    {job.provider} · {isBoundReuse
+                      ? t('form.boundModel')
+                      : typeof job.options.model === 'string' && job.options.model
+                        ? job.options.model
+                        : t('form.autoModel')}
+                    {!isBoundReuse && typeof job.options.effort === 'string' && job.options.effort && (
+                      <> · {job.options.effort}</>
+                    )}
                   </span>
                   {typeof job.options.permissionMode === 'string' && (
                     <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
@@ -82,9 +104,13 @@ export function ScheduledJobList({
                   <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
                     {job.sessionMode === 'new'
                       ? t('job.newSessionEachRun')
-                      : job.rotateAfterDays
-                        ? t('job.boundSessionRotating', { count: job.rotateAfterDays })
-                        : t('job.boundSession')}
+                      : job.sessionId
+                        ? job.rotateAfterDays
+                          ? t('job.boundSessionRotating', { count: job.rotateAfterDays })
+                          : t('job.boundSession')
+                        : job.rotateAfterDays
+                          ? t('job.autoReuseSessionRotating', { count: job.rotateAfterDays })
+                          : t('job.autoReuseSession')}
                   </span>
                   {isCompletedOnce ? (
                     <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-600 dark:text-emerald-400">

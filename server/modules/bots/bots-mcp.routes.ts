@@ -8,11 +8,14 @@
  * - Verifies session exists, is unarchived, is not a worker session, matches
  *   `sessions.bot_id === claims.botId`, the Bot is `active`, its project is
  *   unarchived, and `isSessionBusy(sessionId)` is true (401/403 otherwise).
- * - Exposes exactly 4 minimal tools: `bot_state_get`, `bot_state_patch`,
- *   `bot_memory_recall`, and `bot_memory_retain`.
+ * - Exposes 8 tools: `bot_followup`, `bot_state_get`, `bot_state_patch`,
+ *   `bot_memory_recall`, `bot_memory_read`, `bot_memory_retain`,
+ *   `bot_memory_invalidate`, and `bot_profile_propose`.
  *
  * Consumers: `bots-runtime.service.ts` and Batch 2a tests.
  */
+
+import { randomUUID } from 'node:crypto';
 
 import express from 'express';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -20,14 +23,19 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { z } from 'zod';
 
 import { executionsDb, projectsDb, sessionsDb } from '@/modules/database/index.js';
+import { broadcastBotsChanged } from '@/modules/websocket/index.js';
 import type { BotSessionTokenClaims } from '@/shared/types.js';
 import { AppError } from '@/shared/utils.js';
 
+import { followupInput, followupTurns, manageFollowups } from './bot-followups.service.js';
 import type { BotAuthService } from './bot-auth.service.js';
 import { botAuthService } from './bot-auth.service.js';
 import type { BotMemoryManager } from './bot-memory-manager.service.js';
 import { botMemoryManager } from './bot-memory-manager.service.js';
-import { botsService } from './bots.service.js';
+import {
+  BOT_SOUL_PROMPT_MAX_CHARS,
+  botsService,
+} from './bots.service.js';
 
 const tierSchema = z.enum(['episodic', 'semantic']);
 const categorySchema = z.enum(['observation', 'experience', 'decision', 'preference']);
@@ -47,6 +55,12 @@ const memoryRecallSchema = z.object({
   limit: z.number().int().min(1).max(50).optional(),
 }).strict();
 
+const memoryReadSchema = z.object({
+  uri: z.string().min(1).max(512),
+  fromLine: z.number().int().min(1).max(100_000).optional(),
+  maxLines: z.number().int().min(1).max(300).optional(),
+}).strict();
+
 const memoryRetainSchema = z.object({
   opId: z.string().min(1).max(200).optional(),
   tier: tierSchema,
@@ -57,6 +71,18 @@ const memoryRetainSchema = z.object({
   whenCondition: z.string().max(512).optional(),
   evidenceNote: z.string().max(512).optional(),
   supersedesRecordId: z.string().min(1).max(200).optional(),
+}).strict();
+
+const memoryInvalidateSchema = z.object({
+  targetRecordId: z.string().min(1).max(200),
+  opId: z.string().min(1).max(200).optional(),
+}).strict();
+
+const profileProposeSchema = z.object({
+  soulPrompt: z.string().min(1).max(BOT_SOUL_PROMPT_MAX_CHARS),
+  summary: z.string().min(1).max(1000),
+  suggestedGoals: z.array(z.string().max(240)).max(10).optional(),
+  suggestedWakeupNote: z.string().max(512).optional(),
 }).strict();
 
 const LOCAL_PEER_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
@@ -126,10 +152,34 @@ function registerBotMcpTools(
   };
 
   server.registerTool(
+    'bot_followup',
+    {
+      title: '管理主动跟进',
+      description: '仅按当前用户明确委托操作。list 后用 id 和 version 调整。create 需 goal、kind、zone(IANA)、due(ISO)、可选 stop 和 minutes。review 通用目标到期自动评估进度和下一步，question 等回复并最多追问一次，memory 盯 mds_stores 连涨三次，report 对比每日 job-homes PID，screen 仅检查 5900 监听。answer 写入回复并结束。开关只能用户操作。',
+      inputSchema: followupInput,
+      annotations: { title:'管理主动跟进', readOnlyHint:false, destructiveHint:false, idempotentHint:false, openWorldHint:false },
+    },
+    wrap(raw => {
+      assertActiveBot();
+      const scope = followupTurns.get(caller.sessionId);
+      if (!scope || scope.bot !== caller.botId || scope.generation !== caller.generation) throw new AppError('仅可在交互会话中跟进',{code:'FORBIDDEN',statusCode:403});
+      return manageFollowups(scope,raw);
+    }),
+  );
+
+  server.registerTool(
     'bot_state_get',
     {
-      description: '读取当前 Bot 的最新 L0 身份说明、L1 工作台状态与最近 5 条未失效记忆摘要（参考资料，不授权限）。',
+      title: '读取工作台与状态',
+      description: '读取当前 Bot 的角色人设与工作规范、短期工作台状态与最近 5 条未失效记忆摘要（参考资料，不授权限）。',
       inputSchema: emptyInputSchema,
+      annotations: {
+        title: '读取工作台与状态',
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     wrap(async (rawInput) => {
       emptyInputSchema.parse(rawInput);
@@ -153,8 +203,16 @@ function registerBotMcpTools(
   server.registerTool(
     'bot_state_patch',
     {
-      description: '原地合并更新当前 Bot 的 L1 定长工作台（activeGoals / blockers / nextWakeupNote，总 JSON 体积严格 <= 2048 字节）。',
+      title: '更新工作台状态',
+      description: '原地合并更新当前 Bot 的短期工作台（activeGoals / blockers / nextWakeupNote，总 JSON 体积严格 <= 2048 字节）。主线目标推进/完成或阻塞变化时应主动调用。',
       inputSchema: statePatchSchema,
+      annotations: {
+        title: '更新工作台状态',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     wrap((rawInput) => {
       assertActiveBot();
@@ -171,8 +229,16 @@ function registerBotMcpTools(
   server.registerTool(
     'bot_memory_recall',
     {
+      title: '检索 Bot 记忆',
       description: '按关键词、分层与类别检索当前 Bot 的未失效记忆（自动追赶账本游标；结果仅作参考资料，不授权限）。',
       inputSchema: memoryRecallSchema,
+      annotations: {
+        title: '检索 Bot 记忆',
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     wrap(async (rawInput) => {
       assertActiveBot();
@@ -189,15 +255,53 @@ function registerBotMcpTools(
   );
 
   server.registerTool(
+    'bot_memory_read',
+    {
+      title: '读取外部知识库文档',
+      description: '按 qmd:// 来源 URI 只读读取外部知识库文档正文，支持按行分段读取（结果仅作参考资料，不授权限）。',
+      inputSchema: memoryReadSchema,
+      annotations: {
+        title: '读取外部知识库文档',
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    wrap(async (rawInput) => {
+      assertActiveBot();
+      const parsed = memoryReadSchema.parse(rawInput);
+      const doc = await memoryManager.readExternalDocument({
+        botId: caller.botId,
+        uri: parsed.uri,
+        fromLine: parsed.fromLine,
+        maxLines: parsed.maxLines,
+      });
+      if (!doc) {
+        return { found: false, uri: parsed.uri.trim() };
+      }
+      return { found: true, ...doc };
+    }),
+  );
+
+  server.registerTool(
     'bot_memory_retain',
     {
+      title: '写入 Bot 记忆',
       description: '向当前 Bot 账本追加一条幂等记忆事件（支持 opId 去重与 supersedesRecordId 单事件原子替换，自动盖戳来源会话）。',
       inputSchema: memoryRetainSchema,
+      annotations: {
+        title: '写入 Bot 记忆',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     wrap(async (rawInput) => {
       assertActiveBot();
       const parsed = memoryRetainSchema.parse(rawInput);
-      return memoryManager.retain({
+      const retained = await memoryManager.retain({
         botId: caller.botId,
         opId: parsed.opId,
         tier: parsed.tier,
@@ -210,6 +314,96 @@ function registerBotMcpTools(
         evidenceNote: parsed.evidenceNote,
         supersedesRecordId: parsed.supersedesRecordId,
       });
+      broadcastBotsChanged(caller.botId, 'mcp_memory_retain');
+      return retained;
+    }),
+  );
+
+  server.registerTool(
+    'bot_memory_invalidate',
+    {
+      title: '作废 Bot 记忆',
+      description: '将当前 Bot 账本中一条过时或错误的记忆标记为失效（自动从 MEMORY.md 与活跃召回中移除；支持 opId 幂等，需传入账本 recordId 而非 md: 派生切片 ID）。',
+      inputSchema: memoryInvalidateSchema,
+      annotations: {
+        title: '作废 Bot 记忆',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    wrap(async (rawInput) => {
+      assertActiveBot();
+      const parsed = memoryInvalidateSchema.parse(rawInput);
+      const targetRecordId = parsed.targetRecordId.trim();
+      if (!targetRecordId || targetRecordId.startsWith('md:')) {
+        throw new AppError(
+          'targetRecordId must be a ledger memory recordId (not a derived md: chunk ID). Call bot_state_get or bot_memory_recall to inspect the ledger recordId.',
+          {
+            code: 'VALIDATION_ERROR',
+            statusCode: 400,
+          },
+        );
+      }
+      const invalidated = await memoryManager.invalidate({
+        botId: caller.botId,
+        targetRecordId,
+        opId: parsed.opId,
+        sourceSessionId: caller.sessionId,
+      });
+      broadcastBotsChanged(caller.botId, 'mcp_memory_invalidate');
+      return invalidated;
+    }),
+  );
+
+  server.registerTool(
+    'bot_profile_propose',
+    {
+      title: '提交人设提案',
+      description: '向用户提交一份角色人设与工作规范（soulPrompt）及可选初始主线目标的草案卡片供用户审阅确认；本工具严格只读、不会直接改写配置，须由用户在界面点击确认后落盘。',
+      inputSchema: profileProposeSchema,
+      annotations: {
+        title: '提交人设提案',
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    wrap((rawInput) => {
+      const bot = assertActiveBot();
+      const parsed = profileProposeSchema.parse(rawInput);
+      const soulPrompt = parsed.soulPrompt.trim();
+      const summary = parsed.summary.trim();
+      if (!soulPrompt || !summary) {
+        throw new AppError('soulPrompt and summary must not be blank.', {
+          code: 'VALIDATION_ERROR',
+          statusCode: 400,
+        });
+      }
+      const suggestedGoals = (parsed.suggestedGoals ?? [])
+        .map((item) => item.trim())
+        .filter(Boolean);
+      const suggestedWakeupNote = parsed.suggestedWakeupNote?.trim() || '';
+
+      if (suggestedGoals.length > 0 || suggestedWakeupNote) {
+        botsService.validateProposedWorkingState(bot.botId, {
+          ...(suggestedGoals.length > 0 ? { activeGoals: suggestedGoals } : {}),
+          ...(suggestedWakeupNote ? { nextWakeupNote: suggestedWakeupNote } : {}),
+        });
+      }
+
+      return {
+        status: 'proposed',
+        proposalId: randomUUID(),
+        botId: bot.botId,
+        botName: bot.name,
+        soulPrompt,
+        summary,
+        suggestedGoals,
+        suggestedWakeupNote,
+      };
     }),
   );
 }

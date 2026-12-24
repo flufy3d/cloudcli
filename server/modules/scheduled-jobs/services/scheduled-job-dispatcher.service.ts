@@ -40,6 +40,7 @@ export type ScheduledJobBotRunLease = {
  *   throws on any failure so a Bot job never degrades into a plain session (AC-4).
  */
 export type ScheduledJobBotHook = {
+  pollFollowups?(): void;
   verifyBotRunAllowed(botId: string): ScheduledJobBotAuthorizationResult;
   tryAcquireBotRun(botId: string, sessionId: string): ScheduledJobBotRunLease | null;
   createBoundBotSession(input: {
@@ -364,6 +365,14 @@ function resolveRunSession(job: ScheduledJobRow, startedAt: Date = new Date()): 
     job.prompt,
   );
   sessionsService.renameSessionById(created.sessionId, buildRunSessionName(job, startedAt));
+  if (job.session_mode === 'reuse') {
+    const rebound = scheduledJobsDb.update(job.user_id, job.id, { sessionId: created.sessionId });
+    if (!rebound) {
+      sessionsDb.deleteSessionById(created.sessionId);
+      throw new Error(`Failed to bind session "${created.sessionId}" to job "${job.id}".`);
+    }
+    broadcastScheduledJobsChanged();
+  }
   return created.sessionId;
 }
 
@@ -651,6 +660,13 @@ export async function executeScheduledJobRun(
       return;
     }
 
+    // Snapshot whether this `reuse` session already owns its own model selection
+    // before `ensureRunSessionModel` fills in an empty session, so subsequent runs
+    // (or rebound sessions) never overwrite the conversation's model/effort with
+    // stale task options.
+    const preRunSession = sessionsDb.getSessionById(sessionId);
+    const preserveBoundSessionModel = runJob.session_mode === 'reuse' && Boolean(preRunSession?.model);
+
     // A fresh `new`-mode session (or a reused one that never recorded a
     // selection) starts from the task's last-known model instead of the
     // engine's default.
@@ -665,12 +681,18 @@ export async function executeScheduledJobRun(
       return;
     }
 
+    const turnOptions = readOptions(runJob.options);
+    if (preserveBoundSessionModel) {
+      delete turnOptions.model;
+      delete turnOptions.effort;
+    }
+
     const result = await runDetachedChatTurn(
       {
         sessionId,
         userId: runJob.user_id,
         content: runJob.prompt,
-        options: readOptions(runJob.options),
+        options: turnOptions,
         ...(runJob.bot_id ? { botRunSource: 'scheduled' as const } : {}),
         ...(botLease ? { botRunToken: botLease.runToken } : {}),
         unattendedApprovalTimeoutMs: resolveUnattendedApprovalTimeoutMs(),
@@ -831,6 +853,7 @@ export function initializeScheduledJobDispatcher(
     claimInFlight = true;
     try {
       claimAndLaunchDueScheduledJobs(runtime);
+      scheduledJobBotHook?.pollFollowups?.();
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
       console.error('[ScheduledJobs] Dispatch pass failed', { error: message });

@@ -2,6 +2,7 @@ import path from 'node:path';
 
 
 import { getCodexHome } from '@/shared/index.js';
+import { isBotContextPollutedTitle, stripBotContextEnvelopeText } from '@/shared/bot-context-envelope.js';
 import { sessionsDb } from '@/modules/database/index.js';
 import {
   readJsonlRecords,
@@ -66,6 +67,7 @@ export class CodexSessionSynchronizer implements IProviderSessionSynchronizer {
 
       const timestamps = await readFileTimestamps(filePath);
       const placement = await applySessionWorktreePlacement(parsed.projectPath);
+      if (this.isSuperseded(parsed.sessionId, filePath)) continue;
       sessionsDb.createSession(
         parsed.sessionId,
         this.provider,
@@ -98,6 +100,7 @@ export class CodexSessionSynchronizer implements IProviderSessionSynchronizer {
 
     const timestamps = await readFileTimestamps(filePath);
     const placement = await applySessionWorktreePlacement(parsed.projectPath);
+    if (this.isSuperseded(parsed.sessionId, filePath)) return null;
     return sessionsDb.createSession(
       parsed.sessionId,
       this.provider,
@@ -108,6 +111,14 @@ export class CodexSessionSynchronizer implements IProviderSessionSynchronizer {
       filePath,
       placement.worktree
     );
+  }
+
+  // Check both before reading titles and after the final await. A clear
+  // during indexing must never bind the old thread back to the app row.
+  private isSuperseded(threadId: string, filePath: string): boolean {
+    if (!sessionsDb.isProviderSessionSuperseded(threadId, this.provider)) return false;
+    sessionsDb.recordSupersededTranscriptPath(threadId, this.provider, filePath);
+    return true;
   }
 
   /**
@@ -149,22 +160,25 @@ export class CodexSessionSynchronizer implements IProviderSessionSynchronizer {
       return null;
     }
 
-    // A thread a session was edited off is left on disk on purpose, but it is
-    // nobody's conversation any more. Re-indexing it would add a sidebar entry
-    // for the version the user edited away from — and for a session that was
-    // itself discovered from disk, whose app id is its original thread id, it
-    // would hand the row back to that thread.
-    if (sessionsDb.isProviderSessionSuperseded(parsed.sessionId, this.provider)) {
-      return null;
-    }
+    if (this.isSuperseded(parsed.sessionId, filePath)) return null;
 
     // `thread_name` in the index is Codex's own (re)name for the thread and is
     // followed on every rescan; the trailing agent message is only a
     // content-derived placeholder that fills a nameless row.
-    const threadName = nameMap.get(parsed.sessionId);
+    const sanitizeCandidate = (raw: string | null | undefined): string | undefined => {
+      if (!raw) {
+        return undefined;
+      }
+      const stripped = stripBotContextEnvelopeText(raw).trim();
+      if (!stripped || isBotContextPollutedTitle(stripped)) {
+        return undefined;
+      }
+      return stripped;
+    };
+    const threadName = sanitizeCandidate(nameMap.get(parsed.sessionId));
     let sessionName = threadName;
     if (!sessionName) {
-      sessionName = await this.extractLastAgentMessageFromEnd(filePath);
+      sessionName = sanitizeCandidate(await this.extractLastAgentMessageFromEnd(filePath));
     }
 
     // App-created sessions are keyed by an app id, so disk-discovered provider
@@ -173,6 +187,7 @@ export class CodexSessionSynchronizer implements IProviderSessionSynchronizer {
       ?? sessionsDb.getSessionById(parsed.sessionId);
     const resolvedName = resolveSessionTitle({
       nameLocked: existingSession?.name_locked === 1,
+      isBotSession: Boolean(existingSession?.bot_id),
       existingName: existingSession?.custom_name,
       fallbackTitle: 'Untitled Codex Session',
       derived: { name: sessionName ?? null, generated: Boolean(threadName) },

@@ -2,17 +2,34 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { api } from '@/shared/api';
-import { BOT_WORKING_STATE_MAX_BYTES } from '@/shared/constants';
+import { AUTH_ACCOUNT_CHANGED_EVENT, BOT_WORKING_STATE_MAX_BYTES } from '@/shared/constants';
+import { clearBotsListCache } from '@/shared/hooks/useBotsList';
+import { clearProviderModelCatalogCache } from '@/shared/hooks/useProviderModelCatalog';
 import type { BotMemoryInspectRecord, BotSummary, Project } from '@/shared/types';
 import { i18n, initI18n } from '@/modules/i18n';
+import { BotBootstrapEmptyState } from '@/modules/bots/BotBootstrapEmptyState';
+import { BotDeleteConfirmDialog } from '@/modules/bots/BotDeleteConfirmDialog';
 import { BotFormModal } from '@/modules/bots/BotFormModal';
 import { BotMemoryPanel } from '@/modules/bots/BotMemoryPanel';
+import { BotProfileProposalCard } from '@/modules/bots/BotProfileProposalCard';
 import { BotSessionBar } from '@/modules/bots/BotSessionBar';
 import { ProjectDeleteBotsWarning } from '@/modules/bots/ProjectDeleteBotsWarning';
 import { SidebarBotsList } from '@/modules/bots/SidebarBotsList';
 import { measureWorkingStateBytes } from '@/modules/bots/utils/workingStateBytes';
 
 await initI18n();
+
+// cmdk relies on ResizeObserver and scrollIntoView when rendering searchable pickers under jsdom.
+if (typeof globalThis.ResizeObserver === 'undefined') {
+  globalThis.ResizeObserver = class ResizeObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+}
+if (typeof Element !== 'undefined' && !Element.prototype.scrollIntoView) {
+  Element.prototype.scrollIntoView = () => {};
+}
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -83,6 +100,9 @@ beforeEach(async () => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  clearProviderModelCatalogCache();
+  clearBotsListCache();
+  localStorage.removeItem('cloudcli:appliedBotProposals');
 });
 
 describe('workingStateBytes', () => {
@@ -104,7 +124,7 @@ describe('workingStateBytes', () => {
 });
 
 describe('BotFormModal', () => {
-  test('defaults to default approval and requires explicit confirmation for bypassPermissions', async () => {
+  test('defaults to compact 3-item create flow with advanced permission confirmation for bypassPermissions', async () => {
     const createSpy = vi.spyOn(api.bots, 'create').mockResolvedValue(
       jsonResponse({ success: true, data: { bot: { ...SAMPLE_BOT, permissionMode: 'bypassPermissions' } } }, 201),
     );
@@ -122,14 +142,26 @@ describe('BotFormModal', () => {
       />,
     );
 
-    const permissionSelect = screen.getByLabelText('Permission ceiling') as HTMLSelectElement;
-    expect(permissionSelect.value).toBe('default');
+    // Create mode omits the persona textarea and collapses advanced settings by default.
+    expect(screen.queryByLabelText('Role persona & operating rules')).toBeNull();
+    expect(screen.queryByLabelText('Default & unattended permission')).toBeNull();
+
+    // Workspace trigger displays clean display name without absolute path.
+    const workspaceTrigger = screen.getByRole('button', { name: 'Workspace' });
+    expect(workspaceTrigger.textContent).toContain('cloudcli');
+    expect(workspaceTrigger.textContent).not.toContain('/workspaces/cloudcli');
+
+    // Expand advanced settings to verify acceptEdits default, absence of slug input, and bypassPermissions confirmation.
+    fireEvent.click(screen.getByRole('button', { name: /Advanced settings/i }));
+    expect(screen.queryByLabelText(/Slug/i)).toBeNull();
+    const permissionSelect = screen.getByLabelText('Default & unattended permission') as HTMLSelectElement;
+    expect(permissionSelect.value).toBe('acceptEdits');
 
     fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Nightly Guard' } });
     fireEvent.change(permissionSelect, { target: { value: 'bypassPermissions' } });
 
     expect(screen.getByText('Unattended bypass permission warning')).toBeTruthy();
-    const submitBtn = screen.getByRole('button', { name: 'Create Bot' }) as HTMLButtonElement;
+    const submitBtn = screen.getByRole('button', { name: 'Create & set up' }) as HTMLButtonElement;
     expect(submitBtn.disabled).toBe(true);
 
     const confirmCheckbox = screen.getByRole('checkbox');
@@ -142,43 +174,225 @@ describe('BotFormModal', () => {
     const submittedBody = createSpy.mock.calls[0]?.[0] as Record<string, unknown>;
     expect(submittedBody.permissionMode).toBe('bypassPermissions');
     expect(submittedBody.allowUnattendedElevation).toBe(true);
-    expect(onSaved).toHaveBeenCalledTimes(1);
+    expect(submittedBody.slug).toBeUndefined();
+    expect(onSaved).toHaveBeenCalledWith(expect.anything(), { isNew: true });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  test('shows L0 frozen-snapshot notice when editing soulPrompt', async () => {
-    const updateSpy = vi.spyOn(api.bots, 'update').mockResolvedValue(
-      jsonResponse({ success: true, data: { bot: { ...SAMPLE_BOT, soulPrompt: 'Updated L0' } } }),
+  test('allows creating a new workspace directory inline inside BotFormModal without leaving the modal', async () => {
+    vi.spyOn(api, 'browseFilesystem').mockResolvedValue(
+      jsonResponse({ path: '/Users/dev/workspaces', suggestions: [] }),
     );
-    const onSaved = vi.fn();
+    const createProjectSpy = vi.spyOn(api, 'createProject').mockResolvedValue(
+      jsonResponse({
+        success: true,
+        project: {
+          projectId: 'proj-afei',
+          displayName: 'afei-home',
+          fullPath: '/Users/dev/workspaces/afei-home',
+          path: '/Users/dev/workspaces/afei-home',
+        },
+      }),
+    );
+    const createBotSpy = vi.spyOn(api.bots, 'create').mockResolvedValue(
+      jsonResponse({
+        success: true,
+        data: {
+          bot: {
+            ...SAMPLE_BOT,
+            botId: 'bot-afei',
+            name: '阿菲',
+            projectPath: '/Users/dev/workspaces/afei-home',
+          },
+        },
+      }, 201),
+    );
+    const onProjectCreated = vi.fn();
 
     render(
       <BotFormModal
         isOpen
-        bot={SAMPLE_BOT}
-        projects={[SAMPLE_PROJECT]}
+        bot={null}
+        projects={[]}
         onClose={vi.fn()}
-        onSaved={onSaved}
+        onProjectCreated={onProjectCreated}
       />,
     );
 
-    fireEvent.change(screen.getByLabelText('Role & persona instructions (L0)'), {
-      target: { value: 'Updated L0' },
-    });
-    expect(
-      screen.getByText('Editing L0 instructions will not change ongoing sessions until /clear or a new conversation.'),
-    ).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: '阿菲' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Workspace' }));
 
+    // Zero existing projects opens directly into the inline workspace creation view.
+    const folderInput = await screen.findByLabelText('Folder name');
+    await waitFor(() => expect(screen.getByText(/Creates/)).toBeTruthy());
+    fireEvent.change(folderInput, { target: { value: 'afei-home' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create & select' }));
+
+    await waitFor(() => expect(createProjectSpy).toHaveBeenCalledWith({
+      path: '/Users/dev/workspaces/afei-home',
+      customName: 'afei-home',
+    }));
+    expect(onProjectCreated).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Workspace' }).textContent).toContain('afei-home');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Create & set up' }));
+    await waitFor(() => expect(createBotSpy).toHaveBeenCalledTimes(1));
+    const submittedBot = createBotSpy.mock.calls[0]?.[0] as Record<string, unknown> | undefined;
+    expect(submittedBot?.projectPath).toBe('/Users/dev/workspaces/afei-home');
+  });
+
+  test('uses UnifiedModelPicker and renders effort pills dynamically for models declaring effort options', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/providers/zcode/models')) {
+        return jsonResponse({
+          success: true,
+          data: {
+            models: {
+              DEFAULT: 'GLM-5.3-Flash',
+              OPTIONS: [
+                {
+                  value: 'GLM-5.3-Flash',
+                  label: 'GLM-5.3-Flash',
+                  effort: { values: [{ value: 'low' }, { value: 'high' }] },
+                },
+              ],
+            },
+          },
+        });
+      }
+      if (url.includes('/api/providers/claude/models')) {
+        return jsonResponse({
+          success: true,
+          data: {
+            models: {
+              DEFAULT: 'claude-sonnet-4',
+              OPTIONS: [
+                {
+                  value: 'claude-sonnet-4',
+                  label: 'Claude Sonnet 4',
+                  effort: { values: [{ value: 'medium' }, { value: 'max' }] },
+                },
+              ],
+            },
+          },
+        });
+      }
+      return jsonResponse({ success: true, data: { models: { DEFAULT: '', OPTIONS: [] } } });
+    });
+    const createSpy = vi.spyOn(api.bots, 'create').mockResolvedValue(
+      jsonResponse({ success: true, data: { bot: SAMPLE_BOT } }, 201),
+    );
+
+    render(
+      <BotFormModal
+        isOpen
+        bot={null}
+        projects={[SAMPLE_PROJECT]}
+        defaultProjectPath={SAMPLE_PROJECT.fullPath}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalled());
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Planner' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Default model' }));
+
+    const zcodeOption = await screen.findByRole('option', { name: /GLM-5\.3-Flash/ });
+    fireEvent.click(zcodeOption);
+
+    const highEffortPill = await screen.findByRole('button', { name: 'High' });
+    fireEvent.click(highEffortPill);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Create & set up' }));
+    await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(1));
+    const submitted = createSpy.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(submitted.defaultProvider).toBe('zcode');
+    expect(submitted.defaultModel).toBe('GLM-5.3-Flash');
+    expect(submitted.defaultEffort).toBe('high');
+  });
+
+  test('hides uninstalled providers in UnifiedModelPicker when auth status reports installed=false', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/providers/codex/auth/status')) {
+        return jsonResponse({ success: true, data: { installed: false, authenticated: false } });
+      }
+      if (url.includes('/auth/status')) {
+        return jsonResponse({ success: true, data: { installed: true, authenticated: true } });
+      }
+      return jsonResponse({
+        success: true,
+        data: { models: { DEFAULT: 'm1', OPTIONS: [{ value: 'm1', label: 'Model One' }] } },
+      });
+    });
+
+    render(
+      <BotFormModal
+        isOpen
+        bot={null}
+        projects={[SAMPLE_PROJECT]}
+        defaultProjectPath={SAMPLE_PROJECT.fullPath}
+        onClose={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Default model' }));
+    await waitFor(() => {
+      const groupTexts = Array.from(document.body.querySelectorAll('[cmdk-group]'))
+        .map((node) => node.textContent ?? '');
+      expect(groupTexts.some((text) => text.includes('Anthropic'))).toBe(true);
+      expect(groupTexts.some((text) => text.includes('ZCode'))).toBe(true);
+      expect(groupTexts.some((text) => text.includes('OpenAI'))).toBe(false);
+    });
+  });
+
+  test('shows read-only AGENTS.md summary without slug input in edit mode and omits soulPrompt/slug on save', async () => {
+    const updateSpy = vi.spyOn(api.bots, 'update').mockResolvedValue(
+      jsonResponse({ success: true, data: { bot: { ...SAMPLE_BOT, name: '发布守卫' } } }),
+    );
+    const onSaved = vi.fn();
+    const onClose = vi.fn();
+    const onOpenAgentsFile = vi.fn();
+
+    const { container } = render(
+      <BotFormModal
+        isOpen
+        bot={SAMPLE_BOT}
+        projects={[SAMPLE_PROJECT]}
+        onClose={onClose}
+        onSaved={onSaved}
+        onOpenAgentsFile={onOpenAgentsFile}
+      />,
+    );
+
+    // No editable persona textarea and no slug field in edit mode.
+    expect(container.querySelector('textarea')).toBeNull();
+    expect(screen.queryByLabelText(/Slug/i)).toBeNull();
+    expect(screen.getByText('AGENTS.md')).toBeTruthy();
+    expect(screen.getByText(SAMPLE_BOT.soulPrompt)).toBeTruthy();
+
+    // Clicking "Open AGENTS.md" closes the modal and opens the workspace file.
+    fireEvent.click(screen.getByRole('button', { name: 'Open AGENTS.md' }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onOpenAgentsFile).toHaveBeenCalledTimes(1);
+
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: '发布守卫' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(1));
-    expect(onSaved).toHaveBeenCalledWith(expect.anything(), { l0Changed: true });
+
+    const patch = updateSpy.mock.calls[0]?.[1] as Record<string, unknown>;
+    expect(patch.name).toBe('发布守卫');
+    expect('soulPrompt' in patch).toBe(false);
+    expect('slug' in patch).toBe(false);
+    expect(onSaved).toHaveBeenCalledWith(expect.anything(), { isNew: false });
   });
 
   test('renders archived Bot configuration as read-only and blocks submission', () => {
     const archivedBot: BotSummary = { ...SAMPLE_BOT, status: 'archived' };
     const updateSpy = vi.spyOn(api.bots, 'update');
 
-    render(
+    const { container } = render(
       <BotFormModal
         isOpen
         bot={archivedBot}
@@ -189,53 +403,126 @@ describe('BotFormModal', () => {
 
     expect(screen.getByText(/This Bot is archived and read-only/)).toBeTruthy();
     expect((screen.getByLabelText('Name') as HTMLInputElement).disabled).toBe(true);
-    expect((screen.getByLabelText('Role & persona instructions (L0)') as HTMLTextAreaElement).disabled).toBe(true);
+    expect(container.querySelector('textarea')).toBeNull();
+    expect(screen.getByText('AGENTS.md')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
     expect(updateSpy).not.toHaveBeenCalled();
+  });
+
+  test('disables workspaces already bound to an existing Bot and auto-selects an unbound workspace', async () => {
+    const freeProject: Project = {
+      projectId: 'proj-free',
+      displayName: 'free-workspace',
+      fullPath: '/workspaces/free-workspace',
+      path: '/workspaces/free-workspace',
+      sessions: [],
+    };
+    vi.spyOn(api.bots, 'list').mockResolvedValue(
+      jsonResponse({ success: true, data: { bots: [SAMPLE_BOT] } }),
+    );
+
+    render(
+      <BotFormModal
+        isOpen
+        bot={null}
+        projects={[SAMPLE_PROJECT, freeProject]}
+        existingBots={[SAMPLE_BOT]}
+        defaultProjectPath={SAMPLE_PROJECT.fullPath}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // Since SAMPLE_PROJECT is already occupied by SAMPLE_BOT, create mode defaults to freeProject.
+    const workspaceTrigger = screen.getByRole('button', { name: 'Workspace' });
+    expect(workspaceTrigger.textContent).toContain('free-workspace');
+
+    fireEvent.click(workspaceTrigger);
+    expect(await screen.findByText('Bound · 发布检查')).toBeTruthy();
+    const occupiedItem = screen.getByText('cloudcli').closest('[cmdk-item]');
+    expect(occupiedItem?.getAttribute('aria-disabled')).toBe('true');
   });
 });
 
 describe('BotMemoryPanel', () => {
-  test('enforces 2048-byte L1 ceiling and supports ledger query, source jump, invalidation, and rebuild', async () => {
-    vi.spyOn(api.bots, 'get').mockResolvedValue(jsonResponse({ success: true, data: { bot: SAMPLE_BOT } }));
-    const patchSpy = vi.spyOn(api.bots, 'patchWorkingState').mockResolvedValue(
-      jsonResponse({ success: true, data: { bot: SAMPLE_BOT } }),
+  test('renders read-only living dashboard by default, supports one-click goal/blocker actions, AI refresh, manual 2048-byte editing, and ledger controls', async () => {
+    const botWithBlocker: BotSummary = {
+      ...SAMPLE_BOT,
+      workingState: {
+        activeGoals: ['核对发版前迁移脚本', '跟进 PR #86'],
+        blockers: ['等待 CI 镜像'],
+        nextWakeupNote: '明日 9 点巡检',
+      },
+    };
+    vi.spyOn(api.bots, 'get').mockImplementation(() =>
+      Promise.resolve(jsonResponse({ success: true, data: { bot: botWithBlocker } })),
     );
-    vi.spyOn(api.bots, 'listMemory').mockResolvedValue(
-      jsonResponse({
+    const patchSpy = vi.spyOn(api.bots, 'patchWorkingState').mockImplementation(() =>
+      Promise.resolve(jsonResponse({ success: true, data: { bot: botWithBlocker } })),
+    );
+    vi.spyOn(api.bots, 'listMemory').mockImplementation(() =>
+      Promise.resolve(jsonResponse({
         success: true,
         data: { records: [SAMPLE_MEMORY], total: 1, limit: 20, offset: 0, hasMore: false },
-      }),
+      })),
     );
-    const invalidateSpy = vi.spyOn(api.bots, 'invalidateMemory').mockResolvedValue(
-      jsonResponse({ success: true, data: { opId: 'op-1', targetRecordId: 'mem-1', deduplicated: false } }),
+    const invalidateSpy = vi.spyOn(api.bots, 'invalidateMemory').mockImplementation(() =>
+      Promise.resolve(jsonResponse({ success: true, data: { opId: 'op-1', targetRecordId: 'mem-1', deduplicated: false } })),
     );
-    const rebuildSpy = vi.spyOn(api.bots, 'rebuildMemory').mockResolvedValue(
-      jsonResponse({ success: true, data: { indexedCount: 1, appliedOffset: 256 } }),
+    const rebuildSpy = vi.spyOn(api.bots, 'rebuildMemory').mockImplementation(() =>
+      Promise.resolve(jsonResponse({ success: true, data: { indexedCount: 1, appliedOffset: 256 } })),
     );
     const onNavigateToSession = vi.fn();
+    const onAskBotUpdateWorkbench = vi.fn();
+    const onClose = vi.fn();
 
     render(
       <BotMemoryPanel
-        botId={SAMPLE_BOT.botId}
-        initialBot={SAMPLE_BOT}
-        onClose={vi.fn()}
+        botId={botWithBlocker.botId}
+        initialBot={botWithBlocker}
+        onClose={onClose}
         onNavigateToSession={onNavigateToSession}
+        onAskBotUpdateWorkbench={onAskBotUpdateWorkbench}
       />,
     );
 
-    // Oversized L1 disables Save Workbench and shows byte-over-limit warning.
+    // Default view is read-only living dashboard without raw textareas.
+    expect(screen.queryByLabelText('Active goals (one per line)')).toBeNull();
+    expect(screen.getByText('核对发版前迁移脚本')).toBeTruthy();
+    expect(screen.getByText('等待 CI 镜像')).toBeTruthy();
+    expect(screen.getByText('明日 9 点巡检')).toBeTruthy();
+
+    // One-click complete goal & resolve blocker send partial field-only patches so concurrent
+    // MCP updates to untouched fields (blockers / nextWakeupNote) are never overwritten.
+    fireEvent.click(screen.getByRole('button', { name: 'Complete goal: 核对发版前迁移脚本' }));
+    await waitFor(() => expect(patchSpy).toHaveBeenCalledWith(botWithBlocker.botId, {
+      activeGoals: ['跟进 PR #86'],
+    }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Resolve blocker: 等待 CI 镜像' }));
+    await waitFor(() => expect(patchSpy).toHaveBeenNthCalledWith(2, botWithBlocker.botId, {
+      blockers: [],
+    }));
+
+    // Secondary manual sync button triggers callback and closes drawer.
+    expect(screen.getByText('Auto-updated by Bot during chat')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Sync now' }));
+    expect(onAskBotUpdateWorkbench).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Switching to manual edit mode reveals textareas and enforces 2048-byte limit.
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
     const wakeupInput = screen.getByLabelText('Next wakeup note');
     fireEvent.change(wakeupInput, { target: { value: '阻'.repeat(700) } });
     expect((screen.getByRole('button', { name: 'Save workbench' }) as HTMLButtonElement).disabled).toBe(true);
 
-    // Valid L1 saves cleanly.
+    // Valid workbench state saves cleanly and returns to dashboard view.
     fireEvent.change(wakeupInput, { target: { value: 'Check PR #86' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save workbench' }));
-    await waitFor(() => expect(patchSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(patchSpy).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(screen.queryByLabelText('Next wakeup note')).toBeNull());
 
-    // Switch to Memory Ledger tab and verify source jump, invalidate, rebuild.
-    fireEvent.click(screen.getByRole('tab', { name: /Memory Ledger/ }));
+    // Switch to Mid & Long-term Memory tab and verify source jump, invalidate, rebuild.
+    fireEvent.click(screen.getByRole('tab', { name: /Mid & Long-term Memory/ }));
     await waitFor(() => expect(screen.getByText('优先校验数据库增量迁移回滚')).toBeTruthy());
 
     fireEvent.click(screen.getByRole('button', { name: 'Source session' }));
@@ -249,6 +536,7 @@ describe('BotMemoryPanel', () => {
     await waitFor(() => expect(rebuildSpy).toHaveBeenCalledTimes(1));
     expect(screen.getByText('Index rebuilt from ledger (1 active records).')).toBeTruthy();
   });
+
   test('keeps workbench and memory read-only for archived Bot while preserving inspection and source jump', async () => {
     const archivedBot: BotSummary = { ...SAMPLE_BOT, status: 'archived' };
     vi.spyOn(api.bots, 'get').mockResolvedValue(jsonResponse({ success: true, data: { bot: archivedBot } }));
@@ -268,17 +556,19 @@ describe('BotMemoryPanel', () => {
         initialBot={archivedBot}
         onClose={vi.fn()}
         onNavigateToSession={onNavigateToSession}
+        onAskBotUpdateWorkbench={vi.fn()}
       />,
     );
 
     expect(screen.getByText(/Archived Bot: workbench and memory ledger are read-only/)).toBeTruthy();
-    expect((screen.getByLabelText('Active goals (one per line)') as HTMLTextAreaElement).disabled).toBe(true);
-    expect((screen.getByLabelText('Current blockers (one per line)') as HTMLTextAreaElement).disabled).toBe(true);
-    expect((screen.getByLabelText('Next wakeup note') as HTMLTextAreaElement).disabled).toBe(true);
-    expect((screen.getByRole('button', { name: 'Save workbench' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText('核对发版前迁移脚本')).toBeTruthy();
+    expect(screen.getByText('明日 9 点巡检')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Sync now' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Complete goal/ })).toBeNull();
 
-    // Switch to Memory Ledger tab: records & source jump stay readable, Invalidate button is hidden.
-    fireEvent.click(screen.getByRole('tab', { name: /Memory Ledger/ }));
+    // Switch to Mid & Long-term Memory tab: records & source jump stay readable, Invalidate button is hidden.
+    fireEvent.click(screen.getByRole('tab', { name: /Mid & Long-term Memory/ }));
     await waitFor(() => expect(screen.getByText('优先校验数据库增量迁移回滚')).toBeTruthy());
     expect(screen.queryByRole('button', { name: 'Invalidate' })).toBeNull();
 
@@ -331,7 +621,7 @@ describe('BotMemoryPanel', () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole('tab', { name: /Memory Ledger/ }));
+    fireEvent.click(screen.getByRole('tab', { name: /Mid & Long-term Memory/ }));
     await waitFor(() => expect(screen.getByText('全部第 1 页')).toBeTruthy());
 
     // Start delayed loadMore on unfiltered list.
@@ -339,7 +629,7 @@ describe('BotMemoryPanel', () => {
     await waitFor(() => expect(listSpy).toHaveBeenCalledTimes(2));
 
     // Switch filter while page 2 is still in flight.
-    fireEvent.click(screen.getByRole('button', { name: 'L3 Semantic' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Long-term' }));
     await waitFor(() => expect(screen.getByText('语义第 1 页')).toBeTruthy());
 
     // Now finish the stale delayed page 2 request from the previous filter.
@@ -355,6 +645,81 @@ describe('BotMemoryPanel', () => {
     fireEvent.click(loadMoreBtn);
     await waitFor(() => expect(screen.getByText('语义第 2 页')).toBeTruthy());
     expect(listSpy).toHaveBeenCalledTimes(4);
+  });
+
+  test('uses ActionMenu for category filter and shows loading feedback while switching tiers with existing records', async () => {
+    vi.spyOn(api.bots, 'get').mockResolvedValue(jsonResponse({ success: true, data: { bot: SAMPLE_BOT } }));
+
+    let resolveTierSwitch!: (response: Response) => void;
+    const semanticRecord: BotMemoryInspectRecord = {
+      ...SAMPLE_MEMORY,
+      recordId: 'mem-semantic',
+      tier: 'semantic',
+      content: '长期偏好：保持简洁直接',
+    };
+
+    const listSpy = vi.spyOn(api.bots, 'listMemory').mockImplementation((_botId, params) => {
+      if (params?.tier === 'semantic' && !params?.category) {
+        return new Promise<Response>((resolve) => {
+          resolveTierSwitch = resolve;
+        });
+      }
+      return Promise.resolve(jsonResponse({
+        success: true,
+        data: {
+          records: params?.tier === 'semantic' ? [semanticRecord] : [SAMPLE_MEMORY],
+          total: 1,
+          limit: 20,
+          offset: 0,
+          hasMore: false,
+        },
+      }));
+    });
+
+    const { container } = render(
+      <BotMemoryPanel
+        botId={SAMPLE_BOT.botId}
+        initialBot={SAMPLE_BOT}
+        onClose={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: /Mid & Long-term Memory/ }));
+    await waitFor(() => expect(screen.getByText('优先校验数据库增量迁移回滚')).toBeTruthy());
+
+    // Native <select> is replaced by internal ActionMenu.
+    expect(container.querySelector('select')).toBeNull();
+
+    // Switching to Long-term with existing records immediately shows status + aria-busy loading feedback.
+    const longTermBtn = screen.getByRole('button', { name: 'Long-term' });
+    fireEvent.click(longTermBtn);
+
+    expect(longTermBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByRole('status').textContent).toContain('Loading memories...');
+    expect(container.querySelector('[aria-busy="true"]')).toBeTruthy();
+
+    resolveTierSwitch(jsonResponse({
+      success: true,
+      data: { records: [semanticRecord], total: 1, limit: 20, offset: 0, hasMore: false },
+    }));
+
+    await waitFor(() => expect(screen.getByText('长期偏好：保持简洁直接')).toBeTruthy());
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(container.querySelector('[aria-busy="true"]')).toBeNull();
+
+    // Open internal ActionMenu and select a category.
+    const categoryTrigger = screen.getByRole('button', { name: 'All categories' });
+    fireEvent.click(categoryTrigger);
+    const experienceItem = screen.getByRole('menuitem', { name: 'Experience' });
+    fireEvent.click(experienceItem);
+
+    await waitFor(() => {
+      expect(listSpy).toHaveBeenLastCalledWith(
+        SAMPLE_BOT.botId,
+        expect.objectContaining({ tier: 'semantic', category: 'experience' }),
+      );
+    });
+    expect(categoryTrigger.textContent).toContain('Experience');
   });
 });
 
@@ -379,11 +744,99 @@ describe('BotSessionBar & SidebarBotsList & ProjectDeleteBotsWarning', () => {
     await waitFor(() => expect(screen.getByText('发布检查')).toBeTruthy());
     expect(screen.getByText(/This Bot is archived/)).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Workbench & Memory' }));
+    const workbenchToggle = screen.getByRole('button', { name: 'Workbench & Memory' });
+    expect(workbenchToggle.getAttribute('aria-pressed')).toBe('false');
+    expect(workbenchToggle.className).not.toContain('border-input');
+    fireEvent.click(workbenchToggle);
     expect(onToggleMemoryPanel).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByRole('button', { name: 'Restore Bot' }));
     await waitFor(() => expect(resumeSpy).toHaveBeenCalledWith('bot-release'));
+  });
+
+  test('BotSessionBar offers Delete Bot for archived Bots and confirms permanent deletion via dialog', async () => {
+    const archivedBot: BotSummary = { ...SAMPLE_BOT, status: 'archived' };
+    vi.spyOn(api.bots, 'get').mockResolvedValue(jsonResponse({ success: true, data: { bot: archivedBot } }));
+    const deleteSpy = vi.spyOn(api.bots, 'delete').mockResolvedValue(
+      jsonResponse({
+        success: true,
+        data: { botId: archivedBot.botId, unboundSessionCount: 1, deletedJobCount: 2 },
+      }),
+    );
+
+    render(
+      <BotSessionBar
+        botId={archivedBot.botId}
+        selectedProject={SAMPLE_PROJECT}
+        isMemoryPanelOpen={false}
+        onToggleMemoryPanel={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Delete Bot' })).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Bot' }));
+
+    expect(screen.getByText('Permanently delete "发布检查"?')).toBeTruthy();
+    const cleanMetaCheckbox = screen.getByRole('checkbox') as HTMLInputElement;
+    expect(cleanMetaCheckbox.checked).toBe(false);
+    fireEvent.click(cleanMetaCheckbox);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete permanently' }));
+    await waitFor(() => expect(deleteSpy).toHaveBeenCalledWith('bot-release', { cleanWorkspaceMeta: true }));
+  });
+
+  test('SidebarBotsList exposes Delete Bot only for archived Bots and refreshes projects after confirmation', async () => {
+    const archivedBot: BotSummary = { ...SAMPLE_BOT, status: 'archived' };
+    vi.spyOn(api.bots, 'list').mockResolvedValue(
+      jsonResponse({ success: true, data: { bots: [archivedBot] } }),
+    );
+    const deleteSpy = vi.spyOn(api.bots, 'delete').mockResolvedValue(
+      jsonResponse({
+        success: true,
+        data: { botId: archivedBot.botId, unboundSessionCount: 1, deletedJobCount: 0 },
+      }),
+    );
+    const onProjectsRefresh = vi.fn();
+
+    render(
+      <SidebarBotsList
+        projects={[SAMPLE_PROJECT]}
+        selectedProject={SAMPLE_PROJECT}
+        selectedSession={null}
+        searchFilter=""
+        activeSessions={new Set()}
+        onOpenBotSession={vi.fn()}
+        onProjectsRefresh={onProjectsRefresh}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByText('发布检查')).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Bot actions' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete Bot' }));
+
+    expect(screen.getByText('Permanently delete "发布检查"?')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Delete permanently' }));
+
+    await waitFor(() => expect(deleteSpy).toHaveBeenCalledWith('bot-release', { cleanWorkspaceMeta: false }));
+    await waitFor(() => expect(onProjectsRefresh).toHaveBeenCalled());
+  });
+
+  test('BotSessionBar reflects live composer permissionMode with tooltip when overriding Bot unattended ceiling', async () => {
+    vi.spyOn(api.bots, 'get').mockResolvedValue(jsonResponse({ success: true, data: { bot: SAMPLE_BOT } }));
+
+    render(
+      <BotSessionBar
+        botId={SAMPLE_BOT.botId}
+        selectedProject={SAMPLE_PROJECT}
+        currentPermissionMode="bypassPermissions"
+        isMemoryPanelOpen={false}
+        onToggleMemoryPanel={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByText('发布检查')).toBeTruthy());
+    const badge = screen.getByText(/Claude ·/);
+    expect(badge.getAttribute('title')).toContain('Unattended schedules limit: Default approval');
   });
 
   test('SidebarBotsList renders grouped Bots with enabled/total schedule ratio and opens/reuses Bot session on click', async () => {
@@ -440,8 +893,8 @@ describe('BotSessionBar & SidebarBotsList & ProjectDeleteBotsWarning', () => {
     );
 
     await waitFor(() => expect(screen.getByText('发布检查')).toBeTruthy());
-    expect(screen.getByText(/Permanent deletion will also remove 1 Bot/)).toBeTruthy();
-    expect(screen.getByText(/Archiving keeps all Bots and memory ledgers intact/)).toBeTruthy();
+    expect(screen.getByText(/Permanent deletion will also remove 1 Bot profile and its scheduled tasks/)).toBeTruthy();
+    expect(screen.getByText(/Archiving keeps all Bot profiles and workspace memories intact/)).toBeTruthy();
   });
 
   test('ProjectDeleteBotsWarning surfaces fetch failure with warning alert and retry instead of hiding silently', async () => {
@@ -522,5 +975,708 @@ describe('BotSessionBar & SidebarBotsList & ProjectDeleteBotsWarning', () => {
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(onCloseModal).toHaveBeenCalledTimes(1);
     expect(onClosePanel).not.toHaveBeenCalled();
+  });
+
+  test('SidebarBotsList renders flat Bot cards with workspace tags (no project grouping or filter dropdown) and delegates session rows to renderSessionItem', async () => {
+    const secondProject: Project = {
+      projectId: 'proj-tasks',
+      displayName: 'Tasks',
+      fullPath: '/workspaces/Tasks',
+      path: '/workspaces/Tasks',
+      sessions: [
+        {
+          id: 'sess-afei-1',
+          summary: 'Untitled Session',
+          provider: 'zcode',
+          __provider: 'zcode',
+          __projectId: 'proj-tasks',
+          botId: 'bot-afei',
+        },
+      ],
+    };
+    const secondBot: BotSummary = {
+      ...SAMPLE_BOT,
+      botId: 'bot-afei',
+      projectPath: secondProject.fullPath,
+      slug: 'bot-1234abcd',
+      name: '阿菲',
+      defaultProvider: 'zcode',
+      latestSessionId: 'sess-afei-1',
+    };
+
+    const listSpy = vi
+      .spyOn(api.bots, 'list')
+      .mockResolvedValueOnce(jsonResponse({ success: true, data: { bots: [SAMPLE_BOT, secondBot] } }));
+
+    const onDeleteProxy = vi.fn();
+    render(
+      <SidebarBotsList
+        projects={[SAMPLE_PROJECT, secondProject]}
+        selectedProject={SAMPLE_PROJECT}
+        selectedSession={secondProject.sessions![0]}
+        searchFilter=""
+        activeSessions={new Set()}
+        onOpenBotSession={vi.fn()}
+        onProjectsRefresh={vi.fn()}
+        renderSessionItem={({ session }) => (
+          <div data-testid={`custom-bot-session-${session.id}`}>
+            <span>{session.summary}</span>
+            <button type="button" onClick={() => onDeleteProxy(session.id)}>
+              Delete session
+            </button>
+          </div>
+        )}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByText('阿菲')).toBeTruthy());
+    expect(listSpy).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button', { name: 'Filter Bots by project' })).toBeNull();
+    // Workspace tags sit inside each flat card instead of legacy project group headers with count "1".
+    expect(screen.getByText('cloudcli')).toBeTruthy();
+    expect(screen.getByText('Tasks')).toBeTruthy();
+    expect(screen.queryByText('1')).toBeNull();
+
+    // Active Bot is auto-expanded and renders via renderSessionItem so delete controls work.
+    expect(screen.getByTestId('custom-bot-session-sess-afei-1')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Delete session' }));
+    expect(onDeleteProxy).toHaveBeenCalledWith('sess-afei-1');
+  });
+
+  test('SidebarBotsList allows collapsing and re-expanding the currently active Bot and auto-expands on Bot switch', async () => {
+    const projectWithBotSessions: Project = {
+      ...SAMPLE_PROJECT,
+      sessions: [
+        {
+          id: 'sess-release-1',
+          summary: '发布检查对话',
+          provider: 'claude',
+          __provider: 'claude',
+          __projectId: SAMPLE_PROJECT.projectId,
+          botId: SAMPLE_BOT.botId,
+        },
+        {
+          id: 'sess-afei-1',
+          summary: '阿菲巡检对话',
+          provider: 'claude',
+          __provider: 'claude',
+          __projectId: SAMPLE_PROJECT.projectId,
+          botId: 'bot-afei',
+        },
+      ],
+    };
+    const secondBot: BotSummary = {
+      ...SAMPLE_BOT,
+      botId: 'bot-afei',
+      slug: 'bot-afei',
+      name: '阿菲',
+      latestSessionId: 'sess-afei-1',
+    };
+
+    vi.spyOn(api.bots, 'list').mockResolvedValue(
+      jsonResponse({ success: true, data: { bots: [SAMPLE_BOT, secondBot] } }),
+    );
+
+    const { rerender } = render(
+      <SidebarBotsList
+        projects={[projectWithBotSessions]}
+        selectedProject={projectWithBotSessions}
+        selectedSession={projectWithBotSessions.sessions![0]}
+        searchFilter=""
+        activeSessions={new Set()}
+        onOpenBotSession={vi.fn()}
+        onProjectsRefresh={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByText('发布检查')).toBeTruthy());
+
+    // Initially auto-expanded for the active Bot.
+    const releaseToggle = screen.getByRole('button', { name: SAMPLE_BOT.name });
+    expect(releaseToggle.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByText('发布检查对话')).toBeTruthy();
+
+    // Clicking the chevron collapses the active Bot's sessions.
+    fireEvent.click(releaseToggle);
+    expect(releaseToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByText('发布检查对话')).toBeNull();
+
+    // Clicking again re-expands it.
+    fireEvent.click(releaseToggle);
+    expect(releaseToggle.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByText('发布检查对话')).toBeTruthy();
+
+    // Collapse it again, then switch active session to another Bot: new active Bot auto-expands while the old one stays collapsed.
+    fireEvent.click(releaseToggle);
+    expect(screen.queryByText('发布检查对话')).toBeNull();
+
+    rerender(
+      <SidebarBotsList
+        projects={[projectWithBotSessions]}
+        selectedProject={projectWithBotSessions}
+        selectedSession={projectWithBotSessions.sessions![1]}
+        searchFilter=""
+        activeSessions={new Set()}
+        onOpenBotSession={vi.fn()}
+        onProjectsRefresh={vi.fn()}
+      />,
+    );
+
+    const afeiToggle = screen.getByRole('button', { name: secondBot.name });
+    expect(afeiToggle.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByText('阿菲巡检对话')).toBeTruthy();
+    expect(releaseToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByText('发布检查对话')).toBeNull();
+  });
+
+  test('SidebarBotsList renders cached Bots immediately on remount while revalidating silently and keeps cache on background refresh failure', async () => {
+    const updatedBot: BotSummary = {
+      ...SAMPLE_BOT,
+      botId: 'bot-updated',
+      slug: 'updated-guard',
+      name: '热更新守卫',
+    };
+
+    let resolveSecondFetch!: (response: Response) => void;
+    const secondFetchPromise = new Promise<Response>((resolve) => {
+      resolveSecondFetch = resolve;
+    });
+
+    const listSpy = vi
+      .spyOn(api.bots, 'list')
+      .mockResolvedValueOnce(jsonResponse({ success: true, data: { bots: [SAMPLE_BOT] } }))
+      .mockReturnValueOnce(secondFetchPromise)
+      .mockResolvedValueOnce(jsonResponse({ success: false, error: { message: 'Temporary outage' } }, 503));
+
+    const firstMount = render(
+      <SidebarBotsList
+        projects={[SAMPLE_PROJECT]}
+        selectedProject={SAMPLE_PROJECT}
+        selectedSession={null}
+        searchFilter=""
+        activeSessions={new Set()}
+        onOpenBotSession={vi.fn()}
+        onProjectsRefresh={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(screen.getByText('发布检查')).toBeTruthy());
+    firstMount.unmount();
+
+    // Second mount hits cache on the very first render without showing the loading spinner,
+    // even while the background refresh is still pending.
+    const secondMount = render(
+      <SidebarBotsList
+        projects={[SAMPLE_PROJECT]}
+        selectedProject={SAMPLE_PROJECT}
+        selectedSession={null}
+        searchFilter=""
+        activeSessions={new Set()}
+        onOpenBotSession={vi.fn()}
+        onProjectsRefresh={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('发布检查')).toBeTruthy();
+    expect(screen.queryByText('Loading bots...')).toBeNull();
+
+    // Resolving the background refresh replaces the cached list seamlessly.
+    resolveSecondFetch(jsonResponse({ success: true, data: { bots: [SAMPLE_BOT, updatedBot] } }));
+    await waitFor(() => expect(screen.getByText('热更新守卫')).toBeTruthy());
+    secondMount.unmount();
+
+    // A failed background refresh keeps the previously cached Bots instead of replacing them with an error card.
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    render(
+      <SidebarBotsList
+        projects={[SAMPLE_PROJECT]}
+        selectedProject={SAMPLE_PROJECT}
+        selectedSession={null}
+        searchFilter=""
+        activeSessions={new Set()}
+        onOpenBotSession={vi.fn()}
+        onProjectsRefresh={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('热更新守卫')).toBeTruthy();
+    await waitFor(() => expect(listSpy).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(warnSpy).toHaveBeenCalled());
+    expect(screen.getByText('热更新守卫')).toBeTruthy();
+    expect(screen.queryByText('Failed to load Bots')).toBeNull();
+  });
+
+  test('AUTH_ACCOUNT_CHANGED_EVENT clears cached Bot lists and discards stale in-flight responses', async () => {
+    let resolveStaleFetch!: (response: Response) => void;
+    const staleFetchPromise = new Promise<Response>((resolve) => {
+      resolveStaleFetch = resolve;
+    });
+    let resolveFreshFetch!: (response: Response) => void;
+    const freshFetchPromise = new Promise<Response>((resolve) => {
+      resolveFreshFetch = resolve;
+    });
+
+    vi.spyOn(api.bots, 'list')
+      .mockResolvedValueOnce(jsonResponse({ success: true, data: { bots: [SAMPLE_BOT] } }))
+      .mockReturnValueOnce(staleFetchPromise)
+      .mockReturnValueOnce(freshFetchPromise);
+
+    const firstMount = render(
+      <SidebarBotsList
+        projects={[SAMPLE_PROJECT]}
+        selectedProject={SAMPLE_PROJECT}
+        selectedSession={null}
+        searchFilter=""
+        activeSessions={new Set()}
+        onOpenBotSession={vi.fn()}
+        onProjectsRefresh={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(screen.getByText('发布检查')).toBeTruthy());
+    firstMount.unmount();
+
+    // Mount with cache active so second fetch is in flight, then switch account mid-flight.
+    render(
+      <SidebarBotsList
+        projects={[SAMPLE_PROJECT]}
+        selectedProject={SAMPLE_PROJECT}
+        selectedSession={null}
+        searchFilter=""
+        activeSessions={new Set()}
+        onOpenBotSession={vi.fn()}
+        onProjectsRefresh={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('发布检查')).toBeTruthy();
+
+    window.dispatchEvent(new Event(AUTH_ACCOUNT_CHANGED_EVENT));
+
+    // Cache is cleared immediately and loading state returns until the new account's fetch settles.
+    await waitFor(() => expect(screen.getByText('Loading bots...')).toBeTruthy());
+    expect(screen.queryByText('发布检查')).toBeNull();
+
+    // Late response from the previous account must be ignored.
+    resolveStaleFetch(jsonResponse({ success: true, data: { bots: [SAMPLE_BOT] } }));
+    await Promise.resolve();
+    expect(screen.queryByText('发布检查')).toBeNull();
+
+    const nextAccountBot: BotSummary = {
+      ...SAMPLE_BOT,
+      botId: 'bot-next-account',
+      slug: 'next-account-bot',
+      name: '新账号 Bot',
+    };
+    resolveFreshFetch(jsonResponse({ success: true, data: { bots: [nextAccountBot] } }));
+    await waitFor(() => expect(screen.getByText('新账号 Bot')).toBeTruthy());
+  });
+});
+
+describe('BotProfileProposalCard & BotBootstrapEmptyState', () => {
+  test('BotProfileProposalCard applies L0 and suggested workbench atomically in one PUT and exposes follow-up actions', async () => {
+    const updateSpy = vi.spyOn(api.bots, 'update').mockResolvedValue(
+      jsonResponse({ success: true, data: { bot: { ...SAMPLE_BOT, soulPrompt: '精简守则 L0' } } }),
+    );
+    const patchSpy = vi.spyOn(api.bots, 'patchWorkingState');
+    const onContinueTuning = vi.fn();
+    const onClearContext = vi.fn();
+
+    render(
+      <BotProfileProposalCard
+        toolInput={{
+          soulPrompt: '精简守则 L0',
+          summary: '• 把关发版门禁\n• 改动前先确认',
+          suggestedGoals: ['完成本周发版清单'],
+          suggestedWakeupNote: '明日检查 CI',
+        }}
+        toolResult={{
+          content: JSON.stringify({
+            status: 'proposed',
+            botId: 'bot-release',
+            botName: '发布检查',
+            soulPrompt: '精简守则 L0',
+            summary: '• 把关发版门禁\n• 改动前先确认',
+            suggestedGoals: ['完成本周发版清单'],
+            suggestedWakeupNote: '明日检查 CI',
+          }),
+        }}
+        onContinueTuning={onContinueTuning}
+        onClearContext={onClearContext}
+      />,
+    );
+
+    // Strictly read-only before explicit user confirmation.
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(patchSpy).not.toHaveBeenCalled();
+    expect(screen.getByText('发布检查 · Persona & SOP Draft')).toBeTruthy();
+    expect(screen.getByText('完成本周发版清单')).toBeTruthy();
+
+    // Continue refining button is offered before applying.
+    fireEvent.click(screen.getByRole('button', { name: 'Continue refining' }));
+    expect(onContinueTuning).toHaveBeenCalledTimes(1);
+
+    // Full persona text stays collapsed until toggled open.
+    expect(screen.queryByText('精简守则 L0')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Show full persona instructions' }));
+    expect(screen.getByText('精简守则 L0')).toBeTruthy();
+
+    // Clicking Apply persists both soulPrompt and workingState in a single atomic PUT
+    // and collapses the card body into a compact receipt row that survives remounts.
+    fireEvent.click(screen.getByRole('button', { name: 'Apply persona' }));
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledWith('bot-release', {
+      soulPrompt: '精简守则 L0',
+      workingState: {
+        activeGoals: ['完成本周发版清单'],
+        nextWakeupNote: '明日检查 CI',
+      },
+    }));
+    expect(patchSpy).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.getByText('Applied')).toBeTruthy());
+    expect(screen.queryByText('精简守则 L0')).toBeNull();
+    expect(screen.queryByText('完成本周发版清单')).toBeNull();
+
+    // After applying, one-click /clear button is offered on the compact receipt bar.
+    fireEvent.click(screen.getByRole('button', { name: 'Run /clear now' }));
+    expect(onClearContext).toHaveBeenCalledTimes(1);
+  });
+
+  test('BotProfileProposalCard blocks applying when MCP rejected the proposal even if fallbackBotId and toolInput are present', () => {
+    const updateSpy = vi.spyOn(api.bots, 'update');
+
+    render(
+      <BotProfileProposalCard
+        toolInput={{
+          soulPrompt: '超长目标人设',
+          summary: '• 超长目标摘要',
+          suggestedGoals: ['目标 A'],
+        }}
+        toolResult={{
+          isError: true,
+          content: JSON.stringify({
+            error: 'Bot working_state_json exceeds 2048 bytes (2220 bytes).',
+            code: 'BOT_WORKING_STATE_TOO_LARGE',
+          }),
+        }}
+        fallbackBotId="bot-release"
+      />,
+    );
+
+    expect(screen.getByText('Rejected')).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toContain('2048 bytes');
+    const applyButton = screen.getByRole('button', { name: 'Apply persona' }) as HTMLButtonElement;
+    expect(applyButton.disabled).toBe(true);
+    fireEvent.click(applyButton);
+    expect(updateSpy).not.toHaveBeenCalled();
+  });
+
+  test('BotProfileProposalCard offers Start new chat after applying on engines without /clear support', async () => {
+    vi.spyOn(api.bots, 'update').mockResolvedValue(
+      jsonResponse({ success: true, data: { bot: { ...SAMPLE_BOT, soulPrompt: 'ZCode L0' } } }),
+    );
+    const onStartNewSession = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <BotProfileProposalCard
+        toolInput={{
+          soulPrompt: 'ZCode L0',
+          summary: '• 适用 ZCode/Codex',
+        }}
+        toolResult={{
+          content: JSON.stringify({
+            status: 'proposed',
+            botId: 'bot-release',
+            botName: '发布检查',
+            soulPrompt: 'ZCode L0',
+            summary: '• 适用 ZCode/Codex',
+            suggestedGoals: [],
+            suggestedWakeupNote: '',
+          }),
+        }}
+        onStartNewSession={onStartNewSession}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Apply persona' }));
+    await waitFor(() => expect(screen.getByText('Applied')).toBeTruthy());
+
+    const startNewButton = screen.getByRole('button', { name: 'Start new chat' });
+    fireEvent.click(startNewButton);
+    await waitFor(() => expect(onStartNewSession).toHaveBeenCalledWith('bot-release'));
+  });
+
+  test('BotProfileProposalCard reads canonical backend-normalized toolUseResult and enables Apply + Start new chat', async () => {
+    const updateSpy = vi.spyOn(api.bots, 'update').mockResolvedValue(
+      jsonResponse({ success: true, data: { bot: { ...SAMPLE_BOT, soulPrompt: 'Codex L0' } } }),
+    );
+    const onStartNewSession = vi.fn().mockResolvedValue(undefined);
+    const innerPayload = {
+      status: 'proposed',
+      botId: 'bot-release',
+      botName: '发布检查',
+      soulPrompt: 'Codex L0',
+      summary: '• Codex 归一化提案',
+      suggestedGoals: ['核对 Codex 发布流程'],
+      suggestedWakeupNote: '',
+    };
+
+    render(
+      <BotProfileProposalCard
+        toolInput={{
+          soulPrompt: 'Codex L0',
+          summary: '• Codex 归一化提案',
+          suggestedGoals: ['核对 Codex 发布流程'],
+        }}
+        toolResult={{
+          isError: false,
+          content: JSON.stringify(innerPayload),
+          toolUseResult: innerPayload,
+        }}
+        onStartNewSession={onStartNewSession}
+      />,
+    );
+
+    const applyButton = screen.getByRole('button', { name: 'Apply persona' }) as HTMLButtonElement;
+    expect(applyButton.disabled).toBe(false);
+
+    fireEvent.click(applyButton);
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledWith('bot-release', {
+      soulPrompt: 'Codex L0',
+      workingState: { activeGoals: ['核对 Codex 发布流程'] },
+    }));
+    await waitFor(() => expect(screen.getByText('Applied')).toBeTruthy());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start new chat' }));
+    await waitFor(() => expect(onStartNewSession).toHaveBeenCalledWith('bot-release'));
+  });
+
+  test('BotProfileProposalCard blocks applying when backend-normalized toolResult carries isError and structured error', () => {
+    const updateSpy = vi.spyOn(api.bots, 'update');
+
+    render(
+      <BotProfileProposalCard
+        toolInput={{
+          soulPrompt: '超长目标人设',
+          summary: '• Codex 归一化错误测试',
+        }}
+        toolResult={{
+          isError: true,
+          content: JSON.stringify({
+            error: 'Bot working_state_json exceeds 2048 bytes (2220 bytes).',
+            code: 'BOT_WORKING_STATE_TOO_LARGE',
+          }),
+          toolUseResult: {
+            error: 'Bot working_state_json exceeds 2048 bytes (2220 bytes).',
+            code: 'BOT_WORKING_STATE_TOO_LARGE',
+          },
+        }}
+        fallbackBotId="bot-release"
+      />,
+    );
+
+    expect(screen.getByText('Rejected')).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toContain('2048 bytes');
+    const applyButton = screen.getByRole('button', { name: 'Apply persona' }) as HTMLButtonElement;
+    expect(applyButton.disabled).toBe(true);
+    fireEvent.click(applyButton);
+    expect(updateSpy).not.toHaveBeenCalled();
+  });
+
+  test('BotBootstrapEmptyState guides empty-L0 Bots with preset pills and shows ready card once configured', async () => {
+    const emptySoulBot: BotSummary = { ...SAMPLE_BOT, soulPrompt: '', name: '阿菲' };
+    vi.spyOn(api.bots, 'get').mockResolvedValueOnce(
+      jsonResponse({ success: true, data: { bot: emptySoulBot } }),
+    );
+    const onSendPrompt = vi.fn();
+
+    const firstView = render(
+      <BotBootstrapEmptyState botId={emptySoulBot.botId} onSendPrompt={onSendPrompt} />,
+    );
+
+    await waitFor(() => expect(screen.getByText('Set up 阿菲 through chat')).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: /Release & Code Review Guard/ }));
+    expect(onSendPrompt).toHaveBeenCalledWith(expect.stringContaining('bot_profile_propose'));
+    firstView.unmount();
+
+    // Configured Bot shows ready card with existing goals and persona tuning shortcut.
+    vi.spyOn(api.bots, 'get').mockResolvedValueOnce(
+      jsonResponse({ success: true, data: { bot: SAMPLE_BOT } }),
+    );
+    render(
+      <BotBootstrapEmptyState botId={SAMPLE_BOT.botId} onSendPrompt={onSendPrompt} />,
+    );
+    await waitFor(() => expect(screen.getByText('核对发版前迁移脚本')).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Tune persona in chat' }));
+    expect(onSendPrompt).toHaveBeenCalledTimes(2);
+  });
+
+  test('P2-5: BotProfileProposalCard keeps same-persona proposals actionable when suggestedGoals or proposalId differ', async () => {
+    const updateSpy = vi.spyOn(api.bots, 'update').mockResolvedValue(
+      jsonResponse({ success: true, data: { bot: SAMPLE_BOT } }),
+    );
+
+    render(
+      <BotProfileProposalCard
+        currentBotSoulPrompt={SAMPLE_BOT.soulPrompt}
+        toolInput={{
+          soulPrompt: SAMPLE_BOT.soulPrompt,
+          summary: '• 保持原人设，更新阶段主线目标',
+          suggestedGoals: ['新的阶段目标 B'],
+          suggestedWakeupNote: '明早核对新目标',
+        }}
+        toolResult={{
+          isError: false,
+          content: JSON.stringify({
+            status: 'proposed',
+            proposalId: 'prop-new-goals-2',
+            botId: SAMPLE_BOT.botId,
+            botName: SAMPLE_BOT.name,
+            soulPrompt: SAMPLE_BOT.soulPrompt,
+            summary: '• 保持原人设，更新阶段主线目标',
+            suggestedGoals: ['新的阶段目标 B'],
+            suggestedWakeupNote: '明早核对新目标',
+          }),
+        }}
+      />,
+    );
+
+    // Must NOT falsely collapse as Applied even though currentBotSoulPrompt matches soulPrompt.
+    expect(screen.queryByText('Applied')).toBeNull();
+    const applyButton = screen.getByRole('button', { name: 'Apply persona' }) as HTMLButtonElement;
+    expect(applyButton.disabled).toBe(false);
+
+    fireEvent.click(applyButton);
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledWith(SAMPLE_BOT.botId, {
+      soulPrompt: SAMPLE_BOT.soulPrompt,
+      workingState: {
+        activeGoals: ['新的阶段目标 B'],
+        nextWakeupNote: '明早核对新目标',
+      },
+    }));
+    await waitFor(() => expect(screen.getByText('Applied')).toBeTruthy());
+  });
+
+  test('BotMemoryPanel renders localized workspace sync failure notice instead of raw backend error text', async () => {
+    const syncBrokenBot: BotSummary = {
+      ...SAMPLE_BOT,
+      workspaceSyncError: 'ENOTDIR: not a directory, mkdir /tmp/raw-internal-path/.bot/episodes',
+    };
+    vi.spyOn(api.bots, 'get').mockResolvedValue(
+      jsonResponse({ success: true, data: { bot: syncBrokenBot } }),
+    );
+    vi.spyOn(api.bots, 'listMemory').mockResolvedValue(
+      jsonResponse({
+        success: true,
+        data: { records: [], total: 0, limit: 20, offset: 0, hasMore: false },
+      }),
+    );
+
+    render(
+      <BotMemoryPanel
+        botId={syncBrokenBot.botId}
+        initialBot={syncBrokenBot}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('Workspace Markdown sync failed');
+    expect(alert.textContent).not.toContain('ENOTDIR');
+  });
+
+  test('P1-2: BotDeleteConfirmDialog accurately describes .bot/ retention vs irreversible deletion and keeps modal open on .bot/ cleanup failure', async () => {
+    const archivedBot: BotSummary = { ...SAMPLE_BOT, status: 'archived' };
+    const onClose = vi.fn();
+    const onDeleted = vi.fn();
+
+    vi.spyOn(api.bots, 'delete').mockResolvedValueOnce(
+      jsonResponse({
+        success: true,
+        data: {
+          botId: archivedBot.botId,
+          projectPath: archivedBot.projectPath,
+          unboundSessionCount: 1,
+          deletedJobCount: 2,
+          workspaceMetaCleaned: false,
+          workspaceMetaCleanupError: 'EACCES: permission denied',
+        },
+      }),
+    );
+
+    render(
+      <BotDeleteConfirmDialog
+        bot={archivedBot}
+        onClose={onClose}
+        onDeleted={onDeleted}
+      />,
+    );
+
+    // Default notice accurately states `.bot/` is kept and checkbox warns about irreversible deletion of the sole memory ledger.
+    expect(screen.getByText(/Keeps workspace AGENTS\.md, MEMORY\.md, and \.bot\/ memory files by default/)).toBeTruthy();
+    expect(screen.getByText(/Also permanently delete workspace \.bot\/ memory directory/)).toBeTruthy();
+    expect(screen.getByText(/sole memory ledger \(\.bot\/ledger\.jsonl\)/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: 'Delete permanently' }));
+
+    // When `.bot/` cleanup fails, dialog MUST stay open with an alert instead of silently closing.
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('/workspaces/cloudcli/.bot');
+    expect(alert.textContent).toContain('EACCES: permission denied');
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onDeleted).not.toHaveBeenCalled();
+
+    // Closing the warning finalizes the deletion callback cleanly.
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(onDeleted).toHaveBeenCalledWith(archivedBot, { deletedJobCount: 2, unboundSessionCount: 1 });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test('disables stale memory row actions while a filter reload is in flight so keyboard/click cannot invalidate stale rows', async () => {
+    vi.spyOn(api.bots, 'get').mockResolvedValue(jsonResponse({ success: true, data: { bot: SAMPLE_BOT } }));
+    const invalidateSpy = vi.spyOn(api.bots, 'invalidateMemory');
+
+    let resolveFilteredList!: (response: Response) => void;
+    const pendingFilteredPromise = new Promise<Response>((resolve) => {
+      resolveFilteredList = resolve;
+    });
+
+    vi.spyOn(api.bots, 'listMemory').mockImplementation((_botId, filter = {}) => {
+      if (filter.tier === 'semantic') {
+        return pendingFilteredPromise;
+      }
+      return Promise.resolve(jsonResponse({
+        success: true,
+        data: { records: [SAMPLE_MEMORY], total: 1, limit: 20, offset: 0, hasMore: false },
+      }));
+    });
+
+    render(
+      <BotMemoryPanel
+        botId={SAMPLE_BOT.botId}
+        initialBot={SAMPLE_BOT}
+        onClose={vi.fn()}
+        onNavigateToSession={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: /Mid & Long-term Memory/ }));
+    await waitFor(() => expect(screen.getByText('优先校验数据库增量迁移回滚')).toBeTruthy());
+
+    // Trigger a tier filter switch whose response stays pending.
+    fireEvent.click(screen.getByRole('button', { name: 'Long-term' }));
+
+    const invalidateBtn = await waitFor(() => {
+      const btn = screen.getByRole('button', { name: 'Invalidate' }) as HTMLButtonElement;
+      expect(btn.disabled).toBe(true);
+      return btn;
+    });
+    const sourceSessionBtn = screen.getByRole('button', { name: 'Source session' }) as HTMLButtonElement;
+    expect(sourceSessionBtn.disabled).toBe(true);
+
+    fireEvent.click(invalidateBtn);
+    expect(invalidateSpy).not.toHaveBeenCalled();
+
+    // Finish the pending filter load so no open handle leaks.
+    resolveFilteredList(jsonResponse({
+      success: true,
+      data: { records: [SAMPLE_MEMORY], total: 1, limit: 20, offset: 0, hasMore: false },
+    }));
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Invalidate' }) as HTMLButtonElement).disabled).toBe(false));
   });
 });

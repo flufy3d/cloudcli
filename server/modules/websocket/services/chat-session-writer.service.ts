@@ -1,5 +1,6 @@
 import { WS_OPEN_STATE } from '@/modules/websocket/services/websocket-state.service.js';
 import type {
+  AsyncQuestion,
   LLMProvider,
   NormalizedMessage,
   ProviderSessionIdReplacement,
@@ -7,15 +8,19 @@ import type {
 } from '@/shared/types.js';
 import {
   clearSessionReplyPreview,
+  notifyAsyncQuestion,
   notifyPermissionRequired,
   rememberSessionReplyPreview,
 } from '@/modules/notifications/index.js';
 import { stripBotContextEnvelope } from '@/shared/bot-context-envelope.js';
+import { truncateNestedOutput } from '@/shared/message-unification.js';
 import { enforceNormalizedMessageContract } from '@/shared/normalized-message-contract.js';
 import {
   createCompleteMessage,
   compactProviderPayload,
   hasVisibleText,
+  isMcpToolName,
+  normalizeMcpToolResult,
 } from '@/shared/utils.js';
 
 type ChatSessionWriterOptions = {
@@ -83,7 +88,22 @@ type ChatSessionWriterOptions = {
     provider: LLMProvider;
     sessionId: string | null;
     toolName?: string;
+    toolInput?: unknown;
     requestId: string;
+    sessionName?: string | null;
+  }) => void;
+  /**
+   * Raises the push notification for a mid-turn question the engine asked
+   * without stopping (`asyncQuestions` on an assistant row, today only Codex's
+   * `request_user_input_async`). Defaults to the notification service; tests
+   * inject their own.
+   */
+  notifyAsyncQuestion?: (info: {
+    userId: string | number | null;
+    provider: LLMProvider;
+    sessionId: string | null;
+    rowId: string;
+    questions: AsyncQuestion[];
     sessionName?: string | null;
   }) => void;
   /**
@@ -96,6 +116,21 @@ type ChatSessionWriterOptions = {
     requestId: string;
     toolName?: string;
   }) => void;
+  /**
+   * Optional lifecycle observer for compaction status frames (`outbound.compact`)
+   * emitted on this run, used to trigger immediate Bot consolidation once a
+   * manual `/compact` or automatic context compaction finishes cleanly.
+   */
+  onCompactionLifecycle?: (event: {
+    phase: 'running' | 'done' | 'failed';
+    trigger?: 'manual' | 'auto';
+  }) => void;
+  /**
+   * Optional in-process observer invoked synchronously with every normalized,
+   * sequenced outbound frame emitted for this run (used by IM channels to mirror
+   * replies and permission requests without spoofing a WebSocket connection).
+   */
+  onOutboundEvent?: (message: NormalizedMessage) => void;
 };
 
 /**
@@ -143,6 +178,11 @@ export class ChatSessionWriter {
    * anyway, but the runtime-visible value must stay provider-native.
    */
   private providerSessionId: string | null;
+  /**
+   * Maps live `tool_use` call ids to their tool names so subsequent standalone
+   * `tool_result` frames from MCP tools can be unwrapped uniformly before broadcast.
+   */
+  private readonly toolNamesByCallId = new Map<string, string>();
 
   constructor(options: ChatSessionWriterOptions) {
     this.options = options;
@@ -202,6 +242,56 @@ export class ChatSessionWriter {
       }
     }
 
+    // Track MCP tool calls and unwrap live MCP tool results uniformly so realtime
+    // frames match REST history (`prepareTranscriptMessages`) across all engines.
+    if (message.kind === 'tool_use' && message.toolId && message.toolName) {
+      if (this.toolNamesByCallId.size >= 512) {
+        const oldestKey = this.toolNamesByCallId.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.toolNamesByCallId.delete(oldestKey);
+        }
+      }
+      this.toolNamesByCallId.set(message.toolId, message.toolName);
+      if (isMcpToolName(message.toolName) && message.toolResult) {
+        const normalized = normalizeMcpToolResult(message.toolResult.content, {
+          isError: message.toolResult.isError,
+          existingToolUseResult: message.toolResult.toolUseResult,
+        });
+        message.toolResult = {
+          ...message.toolResult,
+          content: normalized.content,
+          isError: normalized.isError,
+          ...(normalized.toolUseResult !== undefined
+            ? { toolUseResult: truncateNestedOutput(normalized.toolUseResult) }
+            : {}),
+        };
+      }
+    } else if (message.kind === 'tool_result') {
+      const resolvedToolName = message.toolName ?? (message.toolId ? this.toolNamesByCallId.get(message.toolId) : undefined);
+      if (isMcpToolName(resolvedToolName)) {
+        const normalized = normalizeMcpToolResult(message.content ?? message.toolResult?.content, {
+          isError: Boolean(message.isError || message.toolResult?.isError),
+          existingToolUseResult: message.toolUseResult ?? message.toolResult?.toolUseResult,
+        });
+        const safeStructured = normalized.toolUseResult !== undefined
+          ? truncateNestedOutput(normalized.toolUseResult)
+          : undefined;
+        message.content = normalized.content;
+        message.isError = normalized.isError;
+        if (safeStructured !== undefined) {
+          message.toolUseResult = safeStructured;
+        }
+        if (message.toolResult) {
+          message.toolResult = {
+            ...message.toolResult,
+            content: normalized.content,
+            isError: normalized.isError,
+            ...(safeStructured !== undefined ? { toolUseResult: safeStructured } : {}),
+          };
+        }
+      }
+    }
+
     if (message.kind === 'session_created') {
       const announcedId =
         typeof message.newSessionId === 'string' && message.newSessionId
@@ -218,6 +308,7 @@ export class ChatSessionWriter {
     const outbound = this.options.decorateOutboundEvent(message);
     if (outbound) {
       this.forward(outbound);
+      this.emitOutboundObserver(outbound);
       // Every engine's reply text crosses this one point, so this is where
       // the notification reply preview stays current for the run's terminal
       // push — whatever the engine, and without each runtime having to track
@@ -236,6 +327,12 @@ export class ChatSessionWriter {
       ) {
         rememberSessionReplyPreview(this.options.appSessionId, outbound.content ?? '');
       }
+      if (outbound.compact) {
+        this.options.onCompactionLifecycle?.({
+          phase: outbound.compact.phase,
+          ...(outbound.compact.trigger ? { trigger: outbound.compact.trigger } : {}),
+        });
+      }
       // Every engine's approval and question cards pass through here, so this
       // is the one place that tells the user something waits for them, whether
       // or not a page is open.
@@ -245,6 +342,7 @@ export class ChatSessionWriter {
           provider: this.options.provider,
           sessionId: outbound.sessionId ?? null,
           toolName: outbound.toolName,
+          toolInput: outbound.input ?? null,
           requestId: outbound.requestId,
           sessionName: this.options.sessionName ?? null,
         });
@@ -257,6 +355,19 @@ export class ChatSessionWriter {
         this.options.onPermissionLifecycle?.({
           kind: 'cancelled',
           requestId: outbound.requestId,
+        });
+      } else if (outbound.kind === 'text' && outbound.role === 'assistant' && outbound.asyncQuestions?.length) {
+        // A mid-turn question never blocks the run, so nothing else pushes for
+        // it — without this an offline user learns of the question only when
+        // the whole run stops. One push per asking row; the orchestrator's
+        // dedupe key (row id) collapses a re-sent row.
+        (this.options.notifyAsyncQuestion ?? notifyAsyncQuestion)({
+          userId: this.userId,
+          provider: this.options.provider,
+          sessionId: outbound.sessionId ?? null,
+          rowId: outbound.id,
+          questions: outbound.asyncQuestions,
+          sessionName: this.options.sessionName ?? null,
         });
       }
     }
@@ -276,6 +387,18 @@ export class ChatSessionWriter {
     const outbound = this.options.decorateOutboundEvent(message);
     if (outbound) {
       this.forward(outbound);
+      this.emitOutboundObserver(outbound);
+    }
+  }
+
+  private emitOutboundObserver(outbound: NormalizedMessage): void {
+    if (!this.options.onOutboundEvent) {
+      return;
+    }
+    try {
+      this.options.onOutboundEvent(outbound);
+    } catch (error) {
+      console.warn('[ChatSessionWriter] Outbound observer failed:', error);
     }
   }
 

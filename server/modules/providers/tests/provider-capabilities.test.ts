@@ -122,7 +122,7 @@ const BASELINE: Record<string, Omit<ProviderCapabilities, 'provider'>> = {
     // The runtime writes into the running turn with `turn/steer`, which is
     // how the answer to an async question reaches the turn that asked it.
     supportsSteering: true,
-    supportsContextClearing: false,
+    supportsContextClearing: true,
     supportsSideQuestions: true,
     // `app-server` asks for sandbox escalations as JSON-RPC requests and
     // blocks the turn until one is answered, so they reach the same approval
@@ -197,7 +197,9 @@ const BASELINE: Record<string, Omit<ProviderCapabilities, 'provider'>> = {
     supportsAbort: true,
     supportsSteering: false,
     supportsContextClearing: false,
-    supportsSideQuestions: false,
+    // The runtime answers on a disposable selection_side_chat branch resumed
+    // with a read-only toolAllowlist and empty mcpServers, then purged on exit.
+    supportsSideQuestions: true,
     // The zcode runtime carries the engine permission bridge (interaction/
     // requestPermission → chat cards), so its runtime.permissions facet is
     // present even though permission MODES are the primary gate.
@@ -232,11 +234,11 @@ const BASELINE: Record<string, Omit<ProviderCapabilities, 'provider'>> = {
     supportsFiles: true,
     supportsAbort: true,
     supportsSteering: false,
-    supportsContextClearing: false,
-    supportsSideQuestions: false,
+    supportsContextClearing: true,
+    supportsSideQuestions: true,
     // ACP runtime bridges session/request_permission onto the pending-card
     // gateway (the print path still cannot ask); the facet is live behind the
-    // CLOUDCLI_ANTIGRAVITY_ACP opt-in.
+    // ACP runtime is the sole Antigravity runtime.
     supportsPermissionRequests: true,
     supportsTokenUsage: true,
     supportsQuota: true,
@@ -245,11 +247,7 @@ const BASELINE: Record<string, Omit<ProviderCapabilities, 'provider'>> = {
     // Runtime levels; a custom model may only declare from this list.
     effortLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
     supportsMessageEditing: false,
-    supportsSessionForking: false,
-    // Upstream's matrix says the engine parses `/compact` from the prompt
-    // itself, so the composer offers it; this fork has not re-verified that
-    // against agy here (an earlier probe saw print mode pass the text through
-    // to the model).
+    supportsSessionForking: true,
     supportsCompaction: true,
     supportsNativeScheduling: false,
     editRevertsFiles: false,

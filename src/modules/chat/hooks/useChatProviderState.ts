@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, authenticatedFetch } from '@/shared/api';
 import { useProviderCapabilitiesMap } from '@/shared/hooks/useProviderCapabilities';
 import type { ProviderCapabilities } from '@/shared/hooks/useProviderCapabilities';
+import { setCachedProviderModelCatalogEntry } from '@/shared/hooks/useProviderModelCatalog';
 import type { PendingPermissionRequest, PermissionMode } from '@/shared/types';
 import type {
   ProjectSession,
@@ -75,6 +76,7 @@ type SessionSelectionApiResponse = {
     sessionId?: string | null;
     model?: string | null;
     effort?: string | null;
+    permissionMode?: string | null;
     /**
      * `session` and `provider` are real answers for this session; `default`
      * means the backend had nothing recorded and returned the catalog default,
@@ -101,6 +103,12 @@ export function useChatProviderState({
   newSessionTrigger = 0,
 }: UseChatProviderStateArgs) {
   const [permissionMode, setPermissionMode] = useState<PermissionMode>('default');
+  // Server-persisted permission mode reported by `/active-model` for the open session,
+  // scoped by sessionId so late capabilities loads never clobber a Bot session's mode.
+  const [serverSessionPermissionMode, setServerSessionPermissionMode] = useState<{
+    sessionId: string;
+    mode: string;
+  } | null>(null);
   const [pendingPermissionRequests, setPendingPermissionRequests] = useState<PendingPermissionRequest[]>([]);
   const [provider, setProvider] = useState<LLMProvider>(readStoredProvider);
   // One map for the per-provider default model, mirroring the upstream
@@ -197,6 +205,7 @@ export function useChatProviderState({
 
       if (providerModelsRequestIdRef.current === requestId) {
         const models = body.data.models;
+        setCachedProviderModelCatalogEntry(p, models);
         setProviderModelCatalog((previous) => ({ ...previous, [p]: models }));
       }
       return body.data.models;
@@ -412,6 +421,11 @@ export function useChatProviderState({
     }
   }, [providerEfforts, providerModels, reconcileStoredEffort]);
 
+  const resolvedServerSessionMode = selectedSession?.id
+    && serverSessionPermissionMode?.sessionId === selectedSession.id
+    ? (serverSessionPermissionMode.mode as PermissionMode)
+    : null;
+
   useEffect(() => {
     if (previousNewSessionTriggerRef.current !== newSessionTrigger) {
       previousNewSessionTriggerRef.current = newSessionTrigger;
@@ -423,12 +437,20 @@ export function useChatProviderState({
       ? (localStorage.getItem(`permissionMode-${selectedSession.id}`) as PermissionMode | null)
       : null;
     const draftMode = selectedSession?.id ? null : draftPermissionModesRef.current[provider];
-    const savedMode = [sessionSavedMode, draftMode].find(
+    const savedMode = [sessionSavedMode, resolvedServerSessionMode, draftMode].find(
       (mode): mode is PermissionMode => Boolean(mode && validModes.includes(mode)),
     );
-    setPermissionMode(savedMode ?? getConfiguredPermissionModeForProvider(provider));
+    // For Bot sessions without a local per-session pick yet, stay fail-safe at `default`
+    // until `/active-model` restores the server-persisted Bot session permission mode, so
+    // a global provider `bypassPermissions` setting never leaks into a newly opened Bot chat.
+    const fallbackMode = selectedSession?.botId && validModes.includes('default')
+      ? ('default' as PermissionMode)
+      : getConfiguredPermissionModeForProvider(provider);
+    setPermissionMode(savedMode ?? fallbackMode);
   }, [
     selectedSession?.id,
+    selectedSession?.botId,
+    resolvedServerSessionMode,
     provider,
     newSessionTrigger,
     getConfiguredPermissionModeForProvider,
@@ -463,12 +485,23 @@ export function useChatProviderState({
     setPermissionMode(nextMode);
 
     if (selectedSession?.id) {
-      localStorage.setItem(`permissionMode-${selectedSession.id}`, nextMode);
+      const targetSessionId = selectedSession.id;
+      const targetProvider = selectedSession.__provider ?? provider;
+      localStorage.setItem(`permissionMode-${targetSessionId}`, nextMode);
+      setServerSessionPermissionMode({ sessionId: targetSessionId, mode: nextMode });
+      // Persist immediately to `sessions.permission_mode` so switching devices before
+      // sending the next message still restores this session's chosen permission mode.
+      if (typeof api?.providers?.setSessionActivePermissionMode === 'function') {
+        void api.providers.setSessionActivePermissionMode(targetProvider, targetSessionId, nextMode)
+          .catch((error: unknown) => {
+            console.warn('[Permissions] Failed to persist session permission mode:', error);
+          });
+      }
       return;
     }
 
     draftPermissionModesRef.current[provider] = nextMode;
-  }, [provider, selectedSession?.id]);
+  }, [provider, selectedSession?.__provider, selectedSession?.id]);
 
   const persistPermissionModeForSession = useCallback((sessionId: string) => {
     localStorage.setItem(`permissionMode-${sessionId}`, permissionMode);
@@ -522,6 +555,7 @@ export function useChatProviderState({
 
     if (!selectedSessionId) {
       setSessionSelection(null);
+      setServerSessionPermissionMode(null);
       return;
     }
 
@@ -545,12 +579,18 @@ export function useChatProviderState({
 
         const resolvedModel = body.data?.model?.trim();
         const resolvedEffort = body.data?.effort?.trim() || null;
+        const resolvedPermissionMode = body.data?.permissionMode?.trim() || null;
         setSessionSelection({
           provider: targetProvider,
           sessionId: selectedSessionId,
           model: body.success && resolvedModel && body.data?.source !== 'default' ? resolvedModel : null,
           effort: body.success ? resolvedEffort : null,
         });
+        setServerSessionPermissionMode(
+          body.success && resolvedPermissionMode
+            ? { sessionId: selectedSessionId, mode: resolvedPermissionMode }
+            : null,
+        );
       } catch (error) {
         if (
           !cancelled
@@ -564,6 +604,7 @@ export function useChatProviderState({
             model: null,
             effort: null,
           });
+          setServerSessionPermissionMode(null);
         }
       }
     };
@@ -768,6 +809,7 @@ export function useChatProviderState({
     targetProvider: LLMProvider,
     models: ProviderModelsDefinition,
   ) => {
+    setCachedProviderModelCatalogEntry(targetProvider, models);
     setProviderModelCatalog((previous) => ({
       ...previous,
       [targetProvider]: models,

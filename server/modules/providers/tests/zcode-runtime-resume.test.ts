@@ -71,6 +71,13 @@ rl.on('line', (line) => {
     return;
   }
 
+  if (msg.method === 'session/releaseUnderDirectory') {
+    log('release', msg.params);
+    send({ id: msg.id, result: { released: [activeSession], busy: [] } });
+    activeSession = null;
+    return;
+  }
+
   if (msg.method === 'session/resume') {
     log('session_resume_attempt', msg.params);
     for (const key of Object.keys(msg.params ?? {})) {
@@ -314,4 +321,53 @@ test('a fresh create with no resolvable model succeeds and omits the model field
       workspaceKey: stubDir,
     },
   });
+});
+
+test('archive releases the idle directory and the next run resumes the same session', async () => {
+  fsSync.writeFileSync(modeFilePath, 'ok\n');
+  const runtime = new ZCodeRuntimeProvider();
+  const { writer } = createWriter();
+  const options = { sessionId: 'app-archive', cwd: path.join(stubDir, 'archive') };
+  await runtime.run('first', options, writer, resumedContext);
+  await runtime.releaseSession(options.sessionId);
+  assert.match(fsSync.readFileSync(logFilePath, 'utf8'), /"release"/);
+  assert.deepEqual(await runtime.run('again', options, writer, resumedContext), {
+    sessionId: 'sess_existing_1', success: true,
+  });
+});
+
+test('forceNewSession skips session/resume for synthetic ephemeral session IDs and creates directly', async () => {
+  fsSync.writeFileSync(modeFilePath, 'ok\n');
+  fsSync.writeFileSync(logFilePath, '');
+  const runtime = new ZCodeRuntimeProvider();
+  const { writer } = createWriter();
+  const syntheticSessionId = 'bot-consolidate-zcode-fresh-1';
+  const fallbackContext: ProviderRuntimeContext = {
+    ...resumedContext,
+    // Mirrors sessionsService.resolveProviderSessionId returning unknown IDs verbatim.
+    resolveProviderSessionId: (id: string) => id,
+  };
+
+  const result = await runtime.run(
+    'extract summary',
+    { sessionId: syntheticSessionId, forceNewSession: true, cwd: stubDir },
+    writer,
+    fallbackContext,
+  );
+
+  assert.deepEqual(result, { sessionId: 'sess_stub_resume', success: true });
+  const events = fsSync.readFileSync(logFilePath, 'utf8')
+    .split('\n')
+    .filter((line) => line.trim())
+    .map((line) => JSON.parse(line) as { name: string; value: Record<string, unknown> });
+  assert.equal(
+    events.some((entry) => entry.name === 'session_resume_attempt'),
+    false,
+    'forceNewSession must not send a redundant session/resume RPC',
+  );
+  assert.equal(
+    events.some((entry) => entry.name === 'session_create_attempt'),
+    true,
+    'forceNewSession must create a new session directly',
+  );
 });

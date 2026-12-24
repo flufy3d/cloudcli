@@ -1034,3 +1034,298 @@ test('cancelling an approval before the unattended deadline prevents spurious au
     }
   });
 });
+
+test('an unbound reuse job creates and binds a session on its first run, then reuses it', async () => {
+  await withIsolatedDatabase(async (userId, projectPath) => {
+    const job = scheduledJobsService.create({
+      userId,
+      name: 'Auto-reuse patrol',
+      provider: 'claude',
+      projectPath,
+      sessionId: undefined,
+      sessionMode: 'reuse',
+      rotateAfterDays: 7,
+      prompt: 'check docs',
+      options: { model: 'claude-sonnet-4', effort: 'high' },
+      cronExpression: CRON_EVERY_MINUTE,
+      timezone: TIMEZONE,
+    });
+    assert.equal(job.sessionMode, 'reuse');
+    assert.equal(job.sessionId, null);
+    assert.equal(job.rotateAfterDays, 7);
+
+    const runs: RunCall[] = [];
+    const runtime = createRuntime(runs);
+    const first = scheduledJobsService.requestManualRun(userId, job.id);
+    await executeScheduledJobRun(first.job, first.runId, runtime);
+
+    const afterFirst = scheduledJobsDb.getById(userId, job.id);
+    assert.ok(afterFirst?.session_id, 'first run binds the newly created session');
+    const boundId = afterFirst.session_id;
+    const boundSession = sessionsDb.getSessionById(boundId);
+    assert.equal(boundSession?.model, 'claude-sonnet-4');
+    assert.equal(boundSession?.effort, 'high');
+
+    const second = scheduledJobsService.requestManualRun(userId, job.id);
+    await executeScheduledJobRun(second.job, second.runId, runtime);
+    const history = scheduledJobsService.listRuns(userId, job.id);
+    assert.equal(history.length, 2);
+    assert.equal(history[0].sessionId, boundId);
+    assert.equal(history[1].sessionId, boundId);
+  });
+});
+
+test('editing a job can switch between new and reuse modes and unbind a reuse session', async () => {
+  await withIsolatedDatabase(async (userId, projectPath) => {
+    const job = scheduledJobsService.create({
+      userId,
+      name: 'Switchable job',
+      provider: 'claude',
+      projectPath,
+      sessionId: undefined,
+      sessionMode: 'new',
+      prompt: 'audit',
+      cronExpression: CRON_EVERY_MINUTE,
+      timezone: TIMEZONE,
+    });
+
+    const toAutoReuse = scheduledJobsService.update(userId, job.id, {
+      sessionMode: 'reuse',
+      sessionId: null,
+      rotateAfterDays: 14,
+    });
+    assert.equal(toAutoReuse.sessionMode, 'reuse');
+    assert.equal(toAutoReuse.sessionId, null);
+    assert.equal(toAutoReuse.rotateAfterDays, 14);
+
+    const toBoundReuse = scheduledJobsService.update(userId, job.id, {
+      sessionId: SESSION_ID,
+    });
+    assert.equal(toBoundReuse.sessionMode, 'reuse');
+    assert.equal(toBoundReuse.sessionId, SESSION_ID);
+
+    const unbound = scheduledJobsService.update(userId, job.id, {
+      sessionId: null,
+    });
+    assert.equal(unbound.sessionMode, 'reuse');
+    assert.equal(unbound.sessionId, null);
+
+    const backToNew = scheduledJobsService.update(userId, job.id, {
+      sessionMode: 'new',
+    });
+    assert.equal(backToNew.sessionMode, 'new');
+    assert.equal(backToNew.sessionId, null);
+    assert.equal(backToNew.rotateAfterDays, null);
+  });
+});
+
+test('P1-1 & P2-3: rebinding a Claude job to an existing Codex session preserves target model/effort and falls back unsupported permissionMode', async () => {
+  await withIsolatedDatabase(async (userId, projectPath) => {
+    const codexSessionId = 'codex-target-session';
+    sessionsDb.createAppSession(codexSessionId, 'codex', projectPath, 'Codex target');
+    sessionsDb.setSessionModel(codexSessionId, 'gpt-5.4');
+    sessionsDb.setSessionEffort(codexSessionId, 'low');
+
+    const job = scheduledJobsService.create({
+      userId,
+      name: 'Cross-engine rebind job',
+      provider: 'claude',
+      projectPath,
+      sessionId: undefined,
+      sessionMode: 'new',
+      prompt: 'run review',
+      options: { model: 'claude-sonnet-4', effort: 'high', permissionMode: 'auto' },
+      cronExpression: CRON_EVERY_MINUTE,
+      timezone: TIMEZONE,
+    });
+    assert.equal(job.options.permissionMode, 'auto');
+
+    // Rebind to Codex session while stale Claude model/effort/permissionMode remain in options.
+    const rebound = scheduledJobsService.update(userId, job.id, {
+      sessionMode: 'reuse',
+      sessionId: codexSessionId,
+      options: { model: 'claude-sonnet-4', effort: 'high', permissionMode: 'auto' },
+    });
+    assert.equal(rebound.provider, 'codex');
+    assert.equal(rebound.sessionId, codexSessionId);
+    assert.equal('model' in rebound.options, false);
+    assert.equal('effort' in rebound.options, false);
+    assert.equal(rebound.options.permissionMode, 'default');
+
+    // Even if stale options existed directly in DB, dispatcher must not overwrite the bound session's model/effort.
+    scheduledJobsDb.update(userId, job.id, {
+      options: { model: 'claude-sonnet-4', effort: 'high', permissionMode: 'default' },
+    });
+
+    const runs: RunCall[] = [];
+    const runtime = createRuntime(runs);
+    const manual = scheduledJobsService.requestManualRun(userId, job.id);
+    await executeScheduledJobRun(manual.job, manual.runId, runtime);
+
+    assert.equal(runs.length, 1);
+    assert.equal(runs[0].provider, 'codex');
+    assert.equal(runs[0].options.model, undefined);
+    assert.equal(runs[0].options.effort, undefined);
+    const afterRun = sessionsDb.getSessionById(codexSessionId);
+    assert.equal(afterRun?.model, 'gpt-5.4');
+    assert.equal(afterRun?.effort, 'low');
+  });
+});
+
+test('P1-1: subsequent runs of an auto-created reuse session never overwrite a user-switched model or effort', async () => {
+  await withIsolatedDatabase(async (userId, projectPath) => {
+    const job = scheduledJobsService.create({
+      userId,
+      name: 'Auto-reuse model preservation',
+      provider: 'claude',
+      projectPath,
+      sessionId: undefined,
+      sessionMode: 'reuse',
+      prompt: 'daily check',
+      options: { model: 'claude-sonnet-4', effort: 'high', permissionMode: 'bypassPermissions' },
+      cronExpression: CRON_EVERY_MINUTE,
+      timezone: TIMEZONE,
+    });
+
+    const runs: RunCall[] = [];
+    const runtime = createRuntime(runs);
+
+    // First run auto-creates and seeds the session with claude-sonnet-4 / high.
+    const first = scheduledJobsService.requestManualRun(userId, job.id);
+    await executeScheduledJobRun(first.job, first.runId, runtime);
+    const boundId = scheduledJobsDb.getById(userId, job.id)?.session_id;
+    assert.ok(boundId);
+    assert.equal(sessionsDb.getSessionById(boundId)?.model, 'claude-sonnet-4');
+    assert.equal(sessionsDb.getSessionById(boundId)?.effort, 'high');
+
+    // User manually switches the bound conversation to a different model and effort.
+    sessionsDb.setSessionModel(boundId, 'claude-opus-5');
+    sessionsDb.setSessionEffort(boundId, 'low');
+
+    // Second run must respect the user's switch instead of reverting to claude-sonnet-4 / high.
+    const second = scheduledJobsService.requestManualRun(userId, job.id);
+    await executeScheduledJobRun(second.job, second.runId, runtime);
+
+    const afterSecond = sessionsDb.getSessionById(boundId);
+    assert.equal(afterSecond?.model, 'claude-opus-5');
+    assert.equal(afterSecond?.effort, 'low');
+    assert.equal(runs[1]?.options.model, undefined);
+    assert.equal(runs[1]?.options.effort, undefined);
+  });
+});
+
+test('editing an unbound job can switch provider, clearing stale model/effort and falling back unsupported permissionMode', async () => {
+  await withIsolatedDatabase(async (userId, projectPath) => {
+    const newJob = scheduledJobsService.create({
+      userId,
+      name: 'New-mode engine switch',
+      provider: 'claude',
+      projectPath,
+      sessionId: undefined,
+      sessionMode: 'new',
+      prompt: 'audit',
+      options: { model: 'claude-sonnet-4', effort: 'high', permissionMode: 'auto', keepFlag: true },
+      cronExpression: CRON_EVERY_MINUTE,
+      timezone: TIMEZONE,
+    });
+
+    // Switching provider without passing options drops stale model/effort and sanitizes permissionMode.
+    const switchedNew = scheduledJobsService.update(userId, newJob.id, { provider: 'codex' });
+    assert.equal(switchedNew.provider, 'codex');
+    assert.equal('model' in switchedNew.options, false);
+    assert.equal('effort' in switchedNew.options, false);
+    assert.equal(switchedNew.options.permissionMode, 'default');
+    assert.equal(switchedNew.options.keepFlag, true);
+
+    // Passing explicit options alongside provider preserves the new engine's model/effort.
+    const autoReuseJob = scheduledJobsService.create({
+      userId,
+      name: 'Unbound reuse engine switch',
+      provider: 'claude',
+      projectPath,
+      sessionId: undefined,
+      sessionMode: 'reuse',
+      prompt: 'patrol',
+      options: { model: 'claude-sonnet-4', effort: 'high', permissionMode: 'auto' },
+      cronExpression: CRON_EVERY_MINUTE,
+      timezone: TIMEZONE,
+    });
+    const switchedAutoReuse = scheduledJobsService.update(userId, autoReuseJob.id, {
+      provider: 'codex',
+      options: { model: 'gpt-5.4', effort: 'low', permissionMode: 'auto' },
+    });
+    assert.equal(switchedAutoReuse.provider, 'codex');
+    assert.equal(switchedAutoReuse.options.model, 'gpt-5.4');
+    assert.equal(switchedAutoReuse.options.effort, 'low');
+    assert.equal(switchedAutoReuse.options.permissionMode, 'default');
+
+    // Invalid provider is rejected.
+    assert.throws(
+      () => scheduledJobsService.update(userId, newJob.id, { provider: 'nope' }),
+      (error: Error & { code?: string }) => error.code === 'PROVIDER_NOT_AVAILABLE',
+    );
+  });
+});
+
+test('editing a bound reuse job rejects mismatched provider, allows matching provider, and allows switching after unbinding', async () => {
+  await withIsolatedDatabase(async (userId, projectPath) => {
+    const codexSessionId = 'codex-bound-session';
+    sessionsDb.createAppSession(codexSessionId, 'codex', projectPath, 'Codex bound');
+
+    const job = createReuseJob(userId, {
+      options: { model: 'claude-sonnet-4', effort: 'high', permissionMode: 'auto' },
+    });
+
+    // Keeping the bound Claude session and passing Codex fails with 400.
+    assert.throws(
+      () => scheduledJobsService.update(userId, job.id, { provider: 'codex' }),
+      (error: Error & { code?: string; statusCode?: number }) => (
+        error.code === 'INVALID_SCHEDULED_JOB' && error.statusCode === 400
+      ),
+    );
+
+    // Passing the same provider as the bound session is accepted.
+    const sameProvider = scheduledJobsService.update(userId, job.id, { provider: 'claude' });
+    assert.equal(sameProvider.provider, 'claude');
+
+    // Rebinding to a Codex session while passing mismatched provider 'claude' fails.
+    assert.throws(
+      () => scheduledJobsService.update(userId, job.id, {
+        sessionId: codexSessionId,
+        provider: 'claude',
+      }),
+      (error: Error & { code?: string; statusCode?: number }) => (
+        error.code === 'INVALID_SCHEDULED_JOB' && error.statusCode === 400
+      ),
+    );
+
+    // Rebinding to a Codex session with matching provider 'codex' succeeds.
+    const reboundMatching = scheduledJobsService.update(userId, job.id, {
+      sessionId: codexSessionId,
+      provider: 'codex',
+    });
+    assert.equal(reboundMatching.provider, 'codex');
+    assert.equal(reboundMatching.sessionId, codexSessionId);
+
+    // Explicitly unbinding (sessionId: null) while switching provider succeeds and clears stale model/effort.
+    const unboundSwitch = scheduledJobsService.update(userId, job.id, {
+      sessionId: null,
+      provider: 'opencode',
+    });
+    assert.equal(unboundSwitch.sessionMode, 'reuse');
+    assert.equal(unboundSwitch.sessionId, null);
+    assert.equal(unboundSwitch.provider, 'opencode');
+    assert.equal('model' in unboundSwitch.options, false);
+    assert.equal('effort' in unboundSwitch.options, false);
+
+    // Switching back to bound Claude and then to 'new' with provider 'codex' also succeeds.
+    scheduledJobsService.update(userId, job.id, { sessionId: SESSION_ID });
+    const toNewSwitch = scheduledJobsService.update(userId, job.id, {
+      sessionMode: 'new',
+      provider: 'codex',
+    });
+    assert.equal(toNewSwitch.sessionMode, 'new');
+    assert.equal(toNewSwitch.sessionId, null);
+    assert.equal(toNewSwitch.provider, 'codex');
+  });
+});

@@ -1,6 +1,6 @@
 {
   "name": "cloudcli",
-  "version": "2.36.0",
+  "version": "2.37.1",
   "productName": "CloudCLI",
   "description": "A web-based UI for Claude Code CLI",
   "type": "module",
@@ -52,6 +52,7 @@
     "test": "tsx --tsconfig server/tsconfig.json --test \"server/**/*.test.ts\" \"server/**/*.test.js\"",
     "test:client": "vitest run",
     "test:desktop": "node --test --experimental-test-module-mocks \"electron/**/*.test.js\"",
+    "smoke:dev": "node scripts/dev/dev-smoke.mjs",
     "lint": "oxlint src/ server/",
     "lint:server": "oxlint server/",
     "lint:client": "oxlint src/",
@@ -150,6 +151,7 @@
   "license": "AGPL-3.0-or-later",
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.335",
+    "@chat-adapter/slack": "4.49.0",
     "@codemirror/lang-css": "^6.3.1",
     "@codemirror/lang-html": "^6.4.9",
     "@codemirror/lang-javascript": "^6.2.4",
@@ -174,6 +176,7 @@
     "@xterm/xterm": "^5.5.0",
     "bcrypt": "^6.0.0",
     "better-sqlite3": "^12.6.2",
+    "chat": "4.49.0",
     "chokidar": "^4.0.3",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",

@@ -1,0 +1,2362 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+import {
+  appConfigDb,
+  closeConnection,
+  initializeDatabase,
+  projectsDb,
+  scheduledJobsDb,
+  sessionsDb,
+  userDb,
+} from '@/modules/database/index.js';
+import type { BotConsolidationPlan, NormalizedMessage } from '@/shared/types.js';
+
+import {
+  buildAgentConsolidationPrompts,
+  createAgentConsolidationExtractor,
+  parseAgentConsolidationOutput,
+  resolveConsolidationEffort,
+} from '../bot-agent-extractor.service.js';
+import {
+  getBotConsolidationSettingsView,
+  resetBotConsolidationSettings,
+  updateBotConsolidationSettings,
+} from '../bot-consolidation-settings.service.js';
+import {
+  createBotAutoConsolidator,
+  defaultExtractConsolidationPlan,
+} from '../bot-auto-consolidator.service.js';
+import { buildDetachedWakeupPrompt } from '../bot-context.service.js';
+import { createBotMemoryManager } from '../bot-memory-manager.service.js';
+import { createBotRunRegistry } from '../bot-run-registry.service.js';
+import {
+  botWorkspaceStore,
+  formatEpisodeDateKey,
+  getBotAgentsFilePath,
+  getBotEpisodeFilePath,
+  getBotMemoryFilePath,
+  getBotStateFilePath,
+} from '../bot-workspace.store.js';
+import { createBotsRuntime } from '../bots-runtime.service.js';
+import { botsService } from '../bots.service.js';
+
+type TestEnv = {
+  tempDir: string;
+  projectPath: string;
+  userId: number;
+};
+
+async function withIsolatedConsolidatorEnv(
+  runTest: (env: TestEnv) => void | Promise<void>,
+): Promise<void> {
+  const previousDatabasePath = process.env.DATABASE_PATH;
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'cloudcli-bot-consolidator-'));
+  const databasePath = path.join(tempDir, 'auth.db');
+  const projectPath = path.join(tempDir, 'bot-workspace');
+  mkdirSync(projectPath, { recursive: true });
+
+  closeConnection();
+  process.env.DATABASE_PATH = databasePath;
+  await initializeDatabase();
+
+  const user = userDb.createUser('consolidator-tester', 'hashed-password');
+  const createdProject = projectsDb.createProjectPath(projectPath, 'Consolidator Workspace');
+  assert.ok(createdProject.project);
+
+  try {
+    await runTest({
+      tempDir,
+      projectPath: createdProject.project.project_path,
+      userId: Number(user.id),
+    });
+  } finally {
+    closeConnection();
+    if (previousDatabasePath === undefined) {
+      delete process.env.DATABASE_PATH;
+    } else {
+      process.env.DATABASE_PATH = previousDatabasePath;
+    }
+    await rm(tempDir, { recursive: true, force: true });
+  }
+}
+
+function makeMessage(
+  id: string,
+  role: 'user' | 'assistant',
+  content: string,
+): NormalizedMessage {
+  return {
+    id,
+    provider: 'claude',
+    sessionId: 'sess-consolidator',
+    kind: 'text',
+    role,
+    content,
+    timestamp: new Date().toISOString(),
+  };
+}
+
+function getConsolidationCursorsPath(projectPath: string): string {
+  return path.join(projectPath, '.bot', 'consolidation-cursors.json');
+}
+
+function readPersistedCursorEntry(projectPath: string, sessionId: string): Record<string, unknown> {
+  const parsed = JSON.parse(readFileSync(getConsolidationCursorsPath(projectPath), 'utf8')) as Record<
+    string,
+    Record<string, unknown>
+  >;
+  return parsed[sessionId] ?? {};
+}
+
+function countOccurrences(text: string, needle: string): number {
+  return text.split(needle).length - 1;
+}
+
+/** Replaces `.bot/STATE.md` with a directory so the workbench write throws `EISDIR` after the checkpoint. */
+async function breakWorkbenchFile(projectPath: string): Promise<void> {
+  const statePath = getBotStateFilePath(projectPath);
+  await rm(statePath, { force: true });
+  mkdirSync(statePath, { recursive: true });
+}
+
+async function restoreWorkbenchFile(projectPath: string): Promise<void> {
+  await rm(getBotStateFilePath(projectPath), { recursive: true, force: true });
+}
+
+test('idle debounce uses local Agent structured JSON extraction to clear resolved goals/blockers, write episodes/MEMORY.md, and never mutate AGENTS.md', async () => {
+  await withIsolatedConsolidatorEnv(async ({ projectPath }) => {
+    const memoryManager = createBotMemoryManager({ externalProviders: [] });
+    const runRegistry = createBotRunRegistry();
+    const fixedNow = new Date(2026, 11, 22, 14, 30, 0);
+
+    const bot = botsService.createBot({
+      projectPath,
+      name: '阿菲',
+      defaultProvider: 'codex',
+      defaultModel: 'gpt-5.4',
+      soulPrompt: '保持直截了当，先给结论再展开细节。',
+      workingState: {
+        activeGoals: ['排查发布脚本里的端口冲突', '补齐单测覆盖'],
+        blockers: ['旧阻塞：端口占用未定位'],
+        nextWakeupNote: '',
+      },
+    });
+    const agentsBefore = readFileSync(getBotAgentsFilePath(projectPath), 'utf8');
+
+    const transcript: NormalizedMessage[] = [
+      makeMessage(
+        'm1',
+        'user',
+        '排查发布脚本里的端口冲突。以后写 TypeScript 统一使用 4 空格缩进，不要使用 any 类型。',
+      ),
+      makeMessage(
+        'm2',
+        'assistant',
+        '端口冲突已修复；目前等待 CI 镜像构建完成后做最终验证。',
+      ),
+    ];
+
+    const capturedRequests: Array<{ provider: string; sourceSessionId?: string; userPrompt: string }> = [];
+    let settledResolve!: () => void;
+    const settled = new Promise<void>((resolve) => {
+      settledResolve = resolve;
+    });
+
+    const consolidator = createBotAutoConsolidator({
+      idleDelayMs: 25,
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async () => transcript,
+      runAgentPrompt: async (req) => {
+        capturedRequests.push({
+          provider: req.provider,
+          sourceSessionId: req.sourceSessionId,
+          userPrompt: req.userPrompt,
+        });
+        return {
+          provider: req.provider,
+          mode: 'codex-auxiliary-resident',
+          text: JSON.stringify({
+            skip: false,
+            episodeReason: 'blocker',
+            episodeSummary: '已修复发布脚本端口冲突，等待 CI 镜像构建完成后验证。',
+            episodeBullets: [
+              '定位并修复发布脚本端口冲突',
+              '确认 TypeScript 编码规范偏好',
+            ],
+            statePatch: {
+              activeGoals: ['补齐单测覆盖'],
+              blockers: ['等待 CI 镜像构建完成后做最终验证'],
+              nextWakeupNote: '确认 CI 镜像构建通过后跑回归',
+            },
+            durableFacts: [
+              {
+                content: 'TypeScript 统一使用 4 空格缩进，禁止使用 any 类型。',
+                category: 'preference',
+                importance: 5,
+              },
+            ],
+          }),
+        };
+      },
+      now: () => fixedNow,
+      onConsolidated: () => settledResolve(),
+    });
+
+    try {
+      consolidator.scheduleIdleConsolidation(bot.botId, 'sess-idle-1');
+      await settled;
+
+      assert.equal(capturedRequests.length, 1);
+      assert.equal(capturedRequests[0]?.provider, 'codex');
+      assert.equal(capturedRequests[0]?.sourceSessionId, 'sess-idle-1');
+      assert.match(capturedRequests[0]?.userPrompt ?? '', /旧阻塞：端口占用未定位/);
+
+      // 1. Daily episode Markdown created with Agent-distilled summary & bullets.
+      const dateKey = formatEpisodeDateKey(fixedNow);
+      const episodePath = getBotEpisodeFilePath(projectPath, dateKey);
+      assert.equal(existsSync(episodePath), true);
+      const episodeRaw = readFileSync(episodePath, 'utf8');
+      assert.match(episodeRaw, /对话空闲自动整理 \(sess-idle-1\)/);
+      assert.match(episodeRaw, /已修复发布脚本端口冲突/);
+
+      // 2. Workbench `.bot/STATE.md` removed completed goal & resolved blocker cleanly.
+      const updatedBot = botsService.getBotById(bot.botId);
+      assert.ok(updatedBot);
+      assert.deepEqual(updatedBot.workingState.activeGoals, ['补齐单测覆盖']);
+      assert.deepEqual(updatedBot.workingState.blockers, ['等待 CI 镜像构建完成后做最终验证']);
+      assert.equal(updatedBot.workingState.nextWakeupNote, '确认 CI 镜像构建通过后跑回归');
+      assert.match(readFileSync(getBotStateFilePath(projectPath), 'utf8'), /等待 CI 镜像构建完成后做最终验证/);
+
+      // 3. Durable user preference appended to MEMORY.md and semantic ledger.
+      const memoryMd = readFileSync(getBotMemoryFilePath(projectPath), 'utf8');
+      assert.match(memoryMd, /统一使用 4 空格缩进/);
+      const semanticHits = await memoryManager.listRecords(bot.botId, {
+        tiers: ['semantic'],
+        includeInvalidated: false,
+      });
+      assert.equal(semanticHits.records.length, 1);
+      assert.match(semanticHits.records[0].content, /4 空格缩进/);
+
+      // 4. AGENTS.md core persona MUST NEVER be mutated by background consolidation.
+      assert.equal(readFileSync(getBotAgentsFilePath(projectPath), 'utf8'), agentsBefore);
+
+      // 5. Detached wakeup context automatically incorporates recent episodes & MEMORY.md.
+      const wakeupPrompt = await buildDetachedWakeupPrompt(updatedBot, '检查端口与发版进展', memoryManager);
+      assert.match(wakeupPrompt, /Recent Mid-term Episodes/);
+      assert.match(wakeupPrompt, /Core Long-term Memory/);
+      assert.match(wakeupPrompt, /4 空格缩进/);
+
+      // 6. Re-triggering without new messages is a clean no-op (cursor prevents duplicates).
+      const duplicateRun = await consolidator.triggerImmediate(bot.botId, 'sess-idle-1', 'clear');
+      assert.equal(duplicateRun.status, 'skipped');
+      assert.equal(duplicateRun.reason, 'no_new_messages');
+    } finally {
+      consolidator.shutdown();
+      memoryManager.close();
+    }
+  });
+});
+
+test('local Agent error or invalid JSON degrades cleanly to rule-based fallback extraction', async () => {
+  await withIsolatedConsolidatorEnv(async ({ projectPath }) => {
+    const memoryManager = createBotMemoryManager({ externalProviders: [] });
+    const runRegistry = createBotRunRegistry();
+    const fixedNow = new Date(2026, 11, 22, 14, 45, 0);
+
+    const bot = botsService.createBot({
+      projectPath,
+      name: '降级测试 Bot',
+      defaultProvider: 'claude',
+    });
+
+    const consolidator = createBotAutoConsolidator({
+      idleDelayMs: 60_000,
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async () => [
+        makeMessage('f1', 'user', '排查日志。以后默认先跑 typecheck 再提交。'),
+        makeMessage('f2', 'assistant', '目前等待测试环境恢复后再复测。'),
+      ],
+      runAgentPrompt: async () => ({
+        provider: 'claude',
+        mode: 'claude-ephemeral',
+        text: 'sorry I returned invalid non-JSON text',
+      }),
+      now: () => fixedNow,
+    });
+
+    try {
+      const result = await consolidator.triggerImmediate(bot.botId, 'sess-fallback-1', 'clear');
+      assert.equal(result.status, 'consolidated');
+      if (result.status === 'consolidated') {
+        assert.equal(result.episodeWritten, false, 'fallback must not write raw Q → A transcript as an episode');
+        assert.equal(result.durableFactsWritten, 1);
+      }
+      assert.equal(existsSync(getBotEpisodeFilePath(projectPath, formatEpisodeDateKey(fixedNow))), false);
+      const episodicRecords = await memoryManager.listRecords(bot.botId, { tiers: ['episodic'], includeInvalidated: true });
+      assert.equal(episodicRecords.total, 0);
+      assert.match(readFileSync(getBotMemoryFilePath(projectPath), 'utf8'), /默认先跑 typecheck/);
+      assert.ok(
+        botsService.getBotById(bot.botId)?.workingState.blockers.some((b) => b.includes('等待测试环境恢复')),
+      );
+
+      // Casual Q&A with no explicit preferences or blockers produces null in fallback (zero pollution).
+      assert.equal(
+        defaultExtractConsolidationPlan({
+          bot,
+          sessionId: 'sess-fallback-casual',
+          trigger: 'clear',
+          messages: [
+            makeMessage('q1', 'user', '你有搜索工具可以用吗'),
+            makeMessage('q2', 'assistant', '查到了，以下是今天的国际新闻重点...'),
+          ],
+          alreadyPatchedStateInDelta: false,
+        }),
+        null,
+      );
+    } finally {
+      consolidator.shutdown();
+      memoryManager.close();
+    }
+  });
+});
+
+test('preempt aborts in-flight background consolidation immediately with zero partial writes', async () => {
+  await withIsolatedConsolidatorEnv(async ({ projectPath }) => {
+    const memoryManager = createBotMemoryManager({ externalProviders: [] });
+    const runRegistry = createBotRunRegistry();
+    const fixedNow = new Date(2026, 11, 22, 15, 0, 0);
+
+    const bot = botsService.createBot({
+      projectPath,
+      name: '礼让测试 Bot',
+    });
+
+    let extractorEntered!: () => void;
+    const enteredPromise = new Promise<void>((resolve) => {
+      extractorEntered = resolve;
+    });
+    let releaseExtractor!: () => void;
+    const releasePromise = new Promise<void>((resolve) => {
+      releaseExtractor = resolve;
+    });
+
+    let observedAborted = false;
+    const consolidator = createBotAutoConsolidator({
+      idleDelayMs: 5000,
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async () => [
+        makeMessage('m1', 'user', '永远记住测试优先。'),
+        makeMessage('m2', 'assistant', '收到。'),
+      ],
+      runAgentPrompt: async (req) => {
+        extractorEntered();
+        await releasePromise;
+        observedAborted = req.signal.aborted;
+        return {
+          provider: req.provider,
+          mode: 'zcode-oneshot',
+          text: JSON.stringify({
+            skip: false,
+            episodeSummary: '不应落盘的被抢占记录',
+            episodeBullets: [],
+            statePatch: { activeGoals: ['不应写入的目标'], blockers: [], nextWakeupNote: '' },
+            durableFacts: [{ content: '不应写入的长期记忆', category: 'preference', importance: 4 }],
+          }),
+        };
+      },
+      now: () => fixedNow,
+    });
+
+    try {
+      const inFlight = consolidator.triggerImmediate(bot.botId, 'sess-preempt', 'clear');
+      await enteredPromise;
+      assert.equal(consolidator.isConsolidating(bot.botId), true);
+
+      // Foreground turn arrives and preempts synchronously.
+      const didPreempt = consolidator.preempt(bot.botId);
+      assert.equal(didPreempt, true);
+      assert.equal(consolidator.isConsolidating(bot.botId), false);
+
+      releaseExtractor();
+      const result = await inFlight;
+      assert.equal(result.status, 'preempted');
+      assert.equal(observedAborted, true);
+
+      // Verify zero writes landed in episodes, workbench, or memory ledger.
+      const episodePath = getBotEpisodeFilePath(projectPath, formatEpisodeDateKey(fixedNow));
+      assert.equal(existsSync(episodePath), false);
+      assert.deepEqual(botsService.getBotById(bot.botId)?.workingState.activeGoals, []);
+      const ledgerRecords = await memoryManager.listRecords(bot.botId, { includeInvalidated: true });
+      assert.equal(ledgerRecords.total, 0);
+    } finally {
+      consolidator.shutdown();
+      memoryManager.close();
+    }
+  });
+});
+
+test('runtime wires /clear and scheduled-job session rotation triggers into BotAutoConsolidator', async () => {
+  await withIsolatedConsolidatorEnv(async ({ projectPath, userId }) => {
+    const memoryManager = createBotMemoryManager({ externalProviders: [] });
+    const runRegistry = createBotRunRegistry();
+    const fixedNow = new Date(2026, 11, 22, 16, 15, 0);
+
+    const bot = botsService.createBot({
+      projectPath,
+      name: '钩子集成 Bot',
+      defaultProvider: 'claude',
+    });
+
+    const clearSessionId = 'sess-clear-trigger';
+    const rotatedOldSessionId = 'sess-rotate-old';
+    const rotatedNewSessionId = 'sess-rotate-new';
+    sessionsDb.createAppSession(clearSessionId, 'claude', projectPath, 'Clear Chat');
+    sessionsDb.setSessionBotId(clearSessionId, bot.botId);
+    sessionsDb.createAppSession(rotatedOldSessionId, 'claude', projectPath, 'Rotate Old');
+    sessionsDb.setSessionBotId(rotatedOldSessionId, bot.botId);
+    sessionsDb.createAppSession(rotatedNewSessionId, 'claude', projectPath, 'Rotate New');
+    sessionsDb.setSessionBotId(rotatedNewSessionId, bot.botId);
+
+    const completedTriggers: string[] = [];
+    let clearDone!: () => void;
+    const clearDonePromise = new Promise<void>((resolve) => {
+      clearDone = resolve;
+    });
+
+    const runtime = createBotsRuntime({
+      isSessionBusy: () => false,
+      abortSessionRun: async () => true,
+      runRegistry,
+      memoryManager,
+      consolidatorOptions: {
+        idleDelayMs: 60_000,
+        now: () => fixedNow,
+        runAgentPrompt: async (req) => ({
+          provider: req.provider,
+          mode: 'claude-ephemeral',
+          text: JSON.stringify({
+            skip: false,
+            episodeReason: 'unfinished_task',
+            episodeSummary: req.sourceSessionId === clearSessionId
+              ? '发版核对还需检查 CI。'
+              : '本周巡检还需补交报告。',
+            episodeBullets: [],
+            statePatch: null,
+            durableFacts: [],
+          }),
+        }),
+        fetchSessionMessages: async (sid) => {
+          if (sid === clearSessionId) {
+            return [
+              makeMessage('c1', 'user', '整理清屏前的发版核对结论。'),
+              makeMessage('c2', 'assistant', '核对还需检查 CI。'),
+            ];
+          }
+          return [
+            makeMessage('r1', 'user', '执行每周定时巡检并归档。'),
+            makeMessage('r2', 'assistant', '本周巡检还需补交报告。'),
+          ];
+        },
+        onConsolidated: (res) => {
+          completedTriggers.push(`${res.trigger}:${res.status}`);
+          if (res.trigger === 'clear') {
+            clearDone();
+          }
+        },
+      },
+    });
+
+    try {
+      // 1. `/clear` invalidation triggers immediate consolidation.
+      runtime.onSessionInvalidated(clearSessionId, 'cleared');
+      await clearDonePromise;
+
+      // 2. Scheduled job rotation triggers immediate consolidation even while the Bot's
+      // scheduled-run lease is held by the dispatcher during `rotateReuseSessionIfDue`.
+      const job = scheduledJobsDb.create({
+        userId,
+        name: '周巡检轮转',
+        provider: 'claude',
+        projectPath,
+        sessionId: rotatedNewSessionId,
+        sessionMode: 'reuse',
+        rotateAfterDays: 7,
+        prompt: '周期巡检',
+        options: {},
+        cronExpression: '0 9 * * *',
+        timezone: 'Asia/Shanghai',
+        runAt: null,
+        nextRunAt: new Date(Date.now() + 60_000),
+        botId: bot.botId,
+      });
+
+      const scheduledLease = runtime.scheduledJobBotHook.tryAcquireBotRun(bot.botId, rotatedOldSessionId);
+      assert.ok(scheduledLease);
+      try {
+        await runtime.onScheduledJobRotated({
+          job,
+          previousSessionId: rotatedOldSessionId,
+          newSessionId: rotatedNewSessionId,
+        });
+      } finally {
+        scheduledLease.release();
+      }
+
+      assert.deepEqual(completedTriggers, ['clear:consolidated', 'rotation:consolidated']);
+      const episodeRaw = readFileSync(
+        getBotEpisodeFilePath(projectPath, formatEpisodeDateKey(fixedNow)),
+        'utf8',
+      );
+      assert.match(episodeRaw, /上下文清空前整理 \(sess-clear-trigger\)/);
+      assert.match(episodeRaw, /定时会话轮转整理 \(sess-rotate-old\)/);
+    } finally {
+      runtime.shutdown();
+    }
+  });
+});
+
+test('P1-4 & P2-1 & P2-2: preemption during persist skips workbench/cursor, multi-session timers survive switches, and cursors persist across restarts', async () => {
+  await withIsolatedConsolidatorEnv(async ({ projectPath }) => {
+    const memoryManager = createBotMemoryManager({ externalProviders: [] });
+    const runRegistry = createBotRunRegistry();
+    const fixedNow = new Date(2026, 11, 22, 17, 0, 0);
+
+    const bot = botsService.createBot({
+      projectPath,
+      name: '并发与游标 Bot',
+      workingState: {
+        activeGoals: ['初始目标'],
+        blockers: [],
+        nextWakeupNote: '',
+      },
+    });
+
+    // 1. P1-4: Preempting while `memoryManager.retain` is awaited must NOT overwrite foreground workbench or advance cursor.
+    let retainEntered!: () => void;
+    const retainEnteredPromise = new Promise<void>((resolve) => {
+      retainEntered = resolve;
+    });
+    let releaseRetain!: () => void;
+    const releaseRetainPromise = new Promise<void>((resolve) => {
+      releaseRetain = resolve;
+    });
+    const interceptedMemoryManager: typeof memoryManager = {
+      ...memoryManager,
+      retain: async (input) => {
+        if (input.tier === 'episodic') {
+          retainEntered();
+          await releaseRetainPromise;
+        }
+        return memoryManager.retain(input);
+      },
+    };
+
+    const consolidator1 = createBotAutoConsolidator({
+      idleDelayMs: 60_000,
+      runRegistry,
+      memoryManager: interceptedMemoryManager,
+      fetchSessionMessages: async () => [
+        makeMessage('p1', 'user', '测试抢占窗口'),
+        makeMessage('p2', 'assistant', '测试回复'),
+      ],
+      extractor: async () => ({
+        episodeSummary: '后台抢占测试摘要',
+        statePatch: { activeGoals: ['旧的后台目标，不应覆盖前台'] },
+      }),
+      now: () => fixedNow,
+    });
+
+    try {
+      const inFlight = consolidator1.triggerImmediate(bot.botId, 'sess-p1-4', 'clear');
+      await retainEnteredPromise;
+
+      // Foreground updates workbench & preempts while retain is in flight.
+      botsService.patchWorkingState(bot.botId, { activeGoals: ['前台最新目标'] });
+      consolidator1.preempt(bot.botId, 'sess-p1-4');
+      releaseRetain();
+
+      const preemptedResult = await inFlight;
+      assert.equal(preemptedResult.status, 'preempted');
+      // Foreground workbench MUST be preserved intact.
+      assert.deepEqual(botsService.getBotById(bot.botId)?.workingState.activeGoals, ['前台最新目标']);
+
+      // 2. P2-1 & P2-2: Scheduling session A and switching to session B preserves BOTH sessions' idle timers,
+      // and a fresh consolidator instance (simulated server restart) skips already-consolidated sessions via persisted cursor.
+      const consolidatedSessions: string[] = [];
+      let bothDone!: () => void;
+      const bothDonePromise = new Promise<void>((resolve) => {
+        bothDone = resolve;
+      });
+      let extractorCalls = 0;
+
+      const consolidator2 = createBotAutoConsolidator({
+        idleDelayMs: 30,
+        runRegistry,
+        memoryManager,
+        fetchSessionMessages: async (sid) => [
+          makeMessage(`${sid}-u1`, 'user', `会话 ${sid} 的工作内容`),
+          makeMessage(`${sid}-a1`, 'assistant', `会话 ${sid} 已完成`),
+        ],
+        extractor: async (ctx) => {
+          extractorCalls += 1;
+          return { episodeSummary: `整理完成：${ctx.sessionId}` };
+        },
+        now: () => fixedNow,
+        onConsolidated: (res) => {
+          if (res.status === 'consolidated') {
+            consolidatedSessions.push(res.sessionId);
+            if (consolidatedSessions.length === 2) {
+              bothDone();
+            }
+          }
+        },
+      });
+
+      try {
+        consolidator2.scheduleIdleConsolidation(bot.botId, 'sess-A');
+        // Switching to session B preempts only B, never erasing A's pending timer.
+        consolidator2.preempt(bot.botId, 'sess-B');
+        consolidator2.scheduleIdleConsolidation(bot.botId, 'sess-B');
+        await bothDonePromise;
+        assert.ok(consolidatedSessions.includes('sess-A'));
+        assert.ok(consolidatedSessions.includes('sess-B'));
+        assert.equal(extractorCalls, 2);
+      } finally {
+        consolidator2.shutdown();
+      }
+
+      // Simulate server restart with a brand new consolidator instance: persisted cursor prevents re-extracting sess-A.
+      let restartExtractorCalls = 0;
+      const consolidatorAfterRestart = createBotAutoConsolidator({
+        idleDelayMs: 60_000,
+        runRegistry,
+        memoryManager,
+        fetchSessionMessages: async (sid) => [
+          makeMessage(`${sid}-u1`, 'user', `会话 ${sid} 的工作内容`),
+          makeMessage(`${sid}-a1`, 'assistant', `会话 ${sid} 已完成`),
+        ],
+        extractor: async () => {
+          restartExtractorCalls += 1;
+          return { episodeSummary: '不应重复提炼' };
+        },
+        now: () => fixedNow,
+      });
+
+      try {
+        const res = await consolidatorAfterRestart.triggerImmediate(bot.botId, 'sess-A', 'clear');
+        assert.equal(res.status, 'skipped');
+        assert.equal(res.reason, 'no_new_messages');
+        assert.equal(restartExtractorCalls, 0);
+      } finally {
+        consolidatorAfterRestart.shutdown();
+      }
+    } finally {
+      consolidator1.shutdown();
+      memoryManager.close();
+    }
+  });
+});
+
+test('P1-1: workbench disk write failure aborts without advancing cursor and recovers cleanly across days, trigger changes, and restarts', async () => {
+  await withIsolatedConsolidatorEnv(async ({ projectPath }) => {
+    const memoryManager = createBotMemoryManager({ externalProviders: [] });
+    const runRegistry = createBotRunRegistry();
+    const day1 = new Date(2026, 11, 22, 18, 0, 0);
+    const day2 = new Date(2026, 11, 23, 9, 30, 0);
+
+    const bot = botsService.createBot({
+      projectPath,
+      name: '写盘失败恢复 Bot',
+    });
+
+    const statePath = getBotStateFilePath(projectPath);
+    // Replace `.bot/STATE.md` with a directory so writing STATE.md throws EISDIR (BOT_WORKSPACE_WRITE_FAILED).
+    await rm(statePath, { force: true });
+    mkdirSync(statePath, { recursive: true });
+
+    let extractorCalls = 0;
+    const messages = [
+      makeMessage('w1', 'user', '推进新功能'),
+      makeMessage('w2', 'assistant', '需要跟进验证'),
+    ];
+
+    const day1Consolidator = createBotAutoConsolidator({
+      idleDelayMs: 60_000,
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async () => messages,
+      extractor: async () => {
+        extractorCalls += 1;
+        return {
+          episodeSummary: `写盘失败测试摘要 #${extractorCalls}`,
+          statePatch: { activeGoals: ['磁盘恢复后应落盘的目标'] },
+          durableFacts: [
+            {
+              content: '跨天重试记忆：必须完整落盘且无 opId 冲突。',
+              category: 'decision',
+              importance: 4,
+            },
+          ],
+        };
+      },
+      now: () => day1,
+    });
+
+    const day2Consolidator = createBotAutoConsolidator({
+      idleDelayMs: 60_000,
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async () => messages,
+      extractor: async () => {
+        extractorCalls += 1;
+        // If extractor were wrongly re-run on retry, this divergent summary would collide on opId.
+        return {
+          episodeSummary: `第二天重新生成的不同摘要 #${extractorCalls}`,
+          statePatch: { activeGoals: ['不应使用的第二版目标'] },
+        };
+      },
+      now: () => day2,
+    });
+
+    try {
+      const failedRun = await day1Consolidator.triggerImmediate(bot.botId, 'sess-disk-err', 'clear');
+      assert.equal(failedRun.status, 'failed');
+      assert.equal(extractorCalls, 1);
+
+      // Restore `.bot/STATE.md`, advance to Day 2, switch trigger (`clear` -> `rotation`), and simulate restart
+      // with a brand new consolidator instance -> MUST reuse checkpointed payload without 409 opId conflict!
+      await rm(statePath, { recursive: true, force: true });
+      const recoveredRun = await day2Consolidator.triggerImmediate(bot.botId, 'sess-disk-err', 'rotation');
+      assert.equal(recoveredRun.status, 'consolidated');
+      if (recoveredRun.status === 'consolidated') {
+        assert.equal(recoveredRun.stateUpdated, true);
+        assert.equal(recoveredRun.durableFactsWritten, 1);
+      }
+      assert.equal(extractorCalls, 1, 'retry must reuse checkpointed extraction plan instead of re-invoking extractor');
+      assert.deepEqual(
+        botsService.getBotById(bot.botId)?.workingState.activeGoals,
+        ['磁盘恢复后应落盘的目标'],
+      );
+      assert.equal(existsSync(getBotEpisodeFilePath(projectPath, formatEpisodeDateKey(day1))), true);
+      assert.equal(existsSync(getBotEpisodeFilePath(projectPath, formatEpisodeDateKey(day2))), false);
+      assert.match(readFileSync(getBotMemoryFilePath(projectPath), 'utf8'), /必须完整落盘且无 opId 冲突/);
+
+      // Once recovered, cursor has advanced and pending checkpoint is cleared.
+      const followUp = await day2Consolidator.triggerImmediate(bot.botId, 'sess-disk-err', 'clear');
+      assert.equal(followUp.status, 'skipped');
+      if (followUp.status === 'skipped') {
+        assert.equal(followUp.reason, 'no_new_messages');
+      }
+    } finally {
+      day1Consolidator.shutdown();
+      day2Consolidator.shutdown();
+      memoryManager.close();
+    }
+  });
+});
+
+test('recovery replays a checkpointed batch at its original boundary when history only grew, then consolidates the appended messages in the same run', async () => {
+  await withIsolatedConsolidatorEnv(async ({ projectPath }) => {
+    const memoryManager = createBotMemoryManager({ externalProviders: [] });
+    const runRegistry = createBotRunRegistry();
+    const day1 = new Date(2026, 11, 22, 18, 0, 0);
+    const day2 = new Date(2026, 11, 23, 9, 30, 0);
+    const sessionId = 'sess-append';
+
+    const bot = botsService.createBot({ projectPath, name: '追加消息恢复 Bot' });
+    await breakWorkbenchFile(projectPath);
+
+    const firstBatch = [
+      makeMessage('a1', 'user', '背景'.repeat(100) + '第一批次：排查端口冲突'),
+      makeMessage('a2', 'assistant', '第一批次：已定位原因，等待复现'),
+    ];
+    const appendedBatch = [
+      makeMessage('a3', 'user', '第二批次：补齐回归测试'),
+      makeMessage('a4', 'assistant', '第二批次：回归测试已补齐'),
+    ];
+
+    const extractedBatches: string[][] = [];
+    const day1Consolidator = createBotAutoConsolidator({
+      idleDelayMs: 60_000,
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async () => firstBatch,
+      extractor: async () => ({
+        episodeSummary: '第一批次摘要：端口冲突已定位',
+        statePatch: { activeGoals: ['第一批次目标：等待复现'] },
+        durableFacts: [
+          { content: '第一批次长期记忆：端口排查先看占用进程。', category: 'decision', importance: 4 },
+        ],
+      }),
+      now: () => day1,
+    });
+    const day2Consolidator = createBotAutoConsolidator({
+      idleDelayMs: 60_000,
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async () => [...firstBatch, ...appendedBatch],
+      extractor: async (ctx) => {
+        extractedBatches.push(ctx.messages.map((msg) => msg.id));
+        return {
+          episodeSummary: '第二批次摘要：回归测试已补齐',
+          statePatch: { activeGoals: ['第二批次目标：跑完回归'] },
+          durableFacts: [
+            { content: '第二批次长期记忆：改动后必须补回归。', category: 'preference', importance: 4 },
+          ],
+        };
+      },
+      now: () => day2,
+    });
+
+    try {
+      const failedRun = await day1Consolidator.triggerImmediate(bot.botId, sessionId, 'clear');
+      assert.equal(failedRun.status, 'failed');
+
+      await restoreWorkbenchFile(projectPath);
+      const recoveredRun = await day2Consolidator.triggerImmediate(bot.botId, sessionId, 'rotation');
+      assert.equal(recoveredRun.status, 'consolidated');
+      if (recoveredRun.status === 'consolidated') {
+        assert.equal(recoveredRun.trigger, 'rotation');
+        assert.equal(recoveredRun.durableFactsWritten, 2, 'both the old and the new durable facts land');
+        assert.equal(recoveredRun.stateUpdated, true);
+      }
+
+      // Only the appended messages are extracted; the checkpointed batch is replayed, never re-distilled.
+      assert.deepEqual(extractedBatches, [['a3', 'a4']]);
+
+      // The old batch keeps its original date and trigger and is written exactly once.
+      const day1Episode = readFileSync(getBotEpisodeFilePath(projectPath, formatEpisodeDateKey(day1)), 'utf8');
+      assert.match(day1Episode, /上下文清空前整理 \(sess-append\)/);
+      assert.equal(countOccurrences(day1Episode, '第一批次摘要：端口冲突已定位'), 1);
+      const day2Episode = readFileSync(getBotEpisodeFilePath(projectPath, formatEpisodeDateKey(day2)), 'utf8');
+      assert.match(day2Episode, /定时会话轮转整理 \(sess-append\)/);
+      assert.match(day2Episode, /第二批次摘要：回归测试已补齐/);
+      assert.doesNotMatch(day2Episode, /第一批次摘要/);
+
+      // Old durable facts survive next to the new ones.
+      const memoryMd = readFileSync(getBotMemoryFilePath(projectPath), 'utf8');
+      assert.match(memoryMd, /第一批次长期记忆/);
+      assert.match(memoryMd, /第二批次长期记忆/);
+
+      // Replayed patch lands first, then the appended batch's patch (whose baseline was re-read after the replay).
+      assert.deepEqual(botsService.getBotById(bot.botId)?.workingState.activeGoals, ['第二批次目标：跑完回归']);
+
+      // Exactly one episodic ledger record per batch: no duplicate log writes.
+      const episodic = await memoryManager.listRecords(bot.botId, { tiers: ['episodic'], includeInvalidated: true });
+      assert.equal(episodic.total, 2);
+
+      const finalEntry = readPersistedCursorEntry(projectPath, sessionId);
+      assert.equal(finalEntry.processedCount, 4);
+      assert.equal(finalEntry.pending, undefined);
+
+      const followUp = await day2Consolidator.triggerImmediate(bot.botId, sessionId, 'clear');
+      assert.equal(followUp.status, 'skipped');
+      if (followUp.status === 'skipped') {
+        assert.equal(followUp.reason, 'no_new_messages');
+      }
+    } finally {
+      day1Consolidator.shutdown();
+      day2Consolidator.shutdown();
+      memoryManager.close();
+    }
+  });
+});
+
+test('a checkpoint whose original batch no longer matches (rewritten or truncated history) is dropped instead of replayed', async () => {
+  await withIsolatedConsolidatorEnv(async ({ projectPath }) => {
+    const memoryManager = createBotMemoryManager({ externalProviders: [] });
+    const runRegistry = createBotRunRegistry();
+    const day1 = new Date(2026, 11, 22, 18, 0, 0);
+    const day2 = new Date(2026, 11, 23, 9, 30, 0);
+    const rewrittenSessionId = 'sess-rewritten';
+    const truncatedSessionId = 'sess-truncated';
+
+    const bot = botsService.createBot({ projectPath, name: '历史改写 Bot' });
+    await breakWorkbenchFile(projectPath);
+
+    // Same ID and first 160 characters, but the decision at the end changed.
+    const sharedPrefix = '背景'.repeat(80);
+    const rewrittenBefore = [
+      makeMessage('w1', 'user', sharedPrefix + '保留原计划'),
+      makeMessage('w2', 'assistant', '原始回复'),
+    ];
+    const rewrittenAfter = [
+      makeMessage('w1', 'user', sharedPrefix + '取消原计划'),
+      rewrittenBefore[1]!,
+      makeMessage('w3', 'assistant', '改写后追加的回复'),
+    ];
+    const truncatedAfter = [makeMessage('t2', 'assistant', '截断后仅剩的回复')];
+
+    const oldPlan: BotConsolidationPlan = {
+      episodeSummary: '旧批次摘要：不应套到别的消息上',
+      statePatch: { activeGoals: ['旧批次目标：不应写入'] },
+      durableFacts: [{ content: '旧批次长期记忆：不应写入', category: 'decision', importance: 4 }],
+    };
+    const day1Consolidator = createBotAutoConsolidator({
+      idleDelayMs: 60_000,
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async (sid) => {
+        if (sid === rewrittenSessionId) {
+          return rewrittenBefore;
+        }
+        return [makeMessage('t1', 'user', '已被截掉的第一条'), truncatedAfter[0]!];
+      },
+      extractor: async () => oldPlan,
+      now: () => day1,
+    });
+
+    const extractedBatches: Record<string, string[][]> = {};
+    const day2Consolidator = createBotAutoConsolidator({
+      idleDelayMs: 60_000,
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async (sid) => (sid === rewrittenSessionId ? rewrittenAfter : truncatedAfter),
+      extractor: async (ctx) => {
+        (extractedBatches[ctx.sessionId] ??= []).push(ctx.messages.map((msg) => msg.id));
+        return {
+          episodeSummary: '重新提炼的摘要',
+          statePatch: { activeGoals: ['重新提炼的目标'] },
+          durableFacts: [{ content: '重新提炼的长期记忆', category: 'decision', importance: 4 }],
+        };
+      },
+      now: () => day2,
+    });
+
+    try {
+      for (const sid of [rewrittenSessionId, truncatedSessionId]) {
+        const failedRun = await day1Consolidator.triggerImmediate(bot.botId, sid, 'clear');
+        assert.equal(failedRun.status, 'failed');
+      }
+
+      await restoreWorkbenchFile(projectPath);
+      const rewrittenRun = await day2Consolidator.triggerImmediate(bot.botId, rewrittenSessionId, 'rotation');
+      assert.equal(rewrittenRun.status, 'consolidated');
+      const truncatedRun = await day2Consolidator.triggerImmediate(bot.botId, truncatedSessionId, 'rotation');
+      assert.equal(truncatedRun.status, 'consolidated');
+
+      // The stale plan is dropped; the current delta is distilled from scratch.
+      assert.deepEqual(extractedBatches[rewrittenSessionId], [['w1', 'w2', 'w3']]);
+      assert.deepEqual(extractedBatches[truncatedSessionId], [['t2']]);
+
+      const day2Episode = readFileSync(getBotEpisodeFilePath(projectPath, formatEpisodeDateKey(day2)), 'utf8');
+      assert.match(day2Episode, /重新提炼的摘要/);
+      assert.doesNotMatch(day2Episode, /旧批次摘要/);
+      assert.deepEqual(botsService.getBotById(bot.botId)?.workingState.activeGoals, ['重新提炼的目标']);
+      assert.doesNotMatch(readFileSync(getBotMemoryFilePath(projectPath), 'utf8'), /旧批次长期记忆/);
+
+      const rewrittenEntry = readPersistedCursorEntry(projectPath, rewrittenSessionId);
+      assert.equal(rewrittenEntry.processedCount, 3);
+      assert.equal(rewrittenEntry.pending, undefined);
+      const truncatedEntry = readPersistedCursorEntry(projectPath, truncatedSessionId);
+      assert.equal(truncatedEntry.processedCount, 1);
+      assert.equal(truncatedEntry.pending, undefined);
+    } finally {
+      day1Consolidator.shutdown();
+      day2Consolidator.shutdown();
+      memoryManager.close();
+    }
+  });
+});
+
+test('manual workbench edits made after a checkpoint survive CAS on recovery while the rest of the plan still lands', async () => {
+  await withIsolatedConsolidatorEnv(async ({ projectPath }) => {
+    const memoryManager = createBotMemoryManager({ externalProviders: [] });
+    const runRegistry = createBotRunRegistry();
+    const day1 = new Date(2026, 11, 22, 18, 0, 0);
+    const day2 = new Date(2026, 11, 23, 9, 30, 0);
+    const sessionId = 'sess-manual-edit';
+
+    const bot = botsService.createBot({ projectPath, name: '手改保护 Bot' });
+    await breakWorkbenchFile(projectPath);
+
+    const messages = [
+      makeMessage('e1', 'user', '推进手改保护验证'),
+      makeMessage('e2', 'assistant', '验证进行中'),
+    ];
+    const plan: BotConsolidationPlan = {
+      episodeSummary: '手改保护摘要',
+      statePatch: { activeGoals: ['后台提炼的目标'], nextWakeupNote: '后台提炼的备忘' },
+      durableFacts: [{ content: '手改保护长期记忆', category: 'decision', importance: 4 }],
+    };
+    const day1Consolidator = createBotAutoConsolidator({
+      idleDelayMs: 60_000,
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async () => messages,
+      extractor: async () => plan,
+      now: () => day1,
+    });
+    const day2Consolidator = createBotAutoConsolidator({
+      idleDelayMs: 60_000,
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async () => messages,
+      extractor: async () => {
+        throw new Error('recovery must replay the checkpoint instead of re-extracting');
+      },
+      now: () => day2,
+    });
+
+    try {
+      const failedRun = await day1Consolidator.triggerImmediate(bot.botId, sessionId, 'clear');
+      assert.equal(failedRun.status, 'failed');
+
+      // The user edits the workbench while the batch is stranded.
+      await restoreWorkbenchFile(projectPath);
+      botsService.patchWorkingState(bot.botId, { activeGoals: ['用户手改的目标'], nextWakeupNote: '用户手改的备忘' });
+
+      const recoveredRun = await day2Consolidator.triggerImmediate(bot.botId, sessionId, 'rotation');
+      assert.equal(recoveredRun.status, 'consolidated');
+      if (recoveredRun.status === 'consolidated') {
+        assert.equal(recoveredRun.stateUpdated, false, 'stale patch must not overwrite the manual edit');
+        assert.equal(recoveredRun.durableFactsWritten, 1);
+      }
+      const workingState = botsService.getBotById(bot.botId)?.workingState;
+      assert.deepEqual(workingState?.activeGoals, ['用户手改的目标']);
+      assert.equal(workingState?.nextWakeupNote, '用户手改的备忘');
+
+      // Everything except the stale patch still lands, under the original date.
+      assert.match(
+        readFileSync(getBotEpisodeFilePath(projectPath, formatEpisodeDateKey(day1)), 'utf8'),
+        /手改保护摘要/,
+      );
+      assert.match(readFileSync(getBotMemoryFilePath(projectPath), 'utf8'), /手改保护长期记忆/);
+      const entry = readPersistedCursorEntry(projectPath, sessionId);
+      assert.equal(entry.processedCount, 2);
+      assert.equal(entry.pending, undefined);
+    } finally {
+      day1Consolidator.shutdown();
+      day2Consolidator.shutdown();
+      memoryManager.close();
+    }
+  });
+});
+
+test('a failed final cursor write reports failure without advancing the in-memory cursor, and the retry replays the checkpoint without duplicate writes', async () => {
+  await withIsolatedConsolidatorEnv(async ({ projectPath }) => {
+    const memoryManager = createBotMemoryManager({ externalProviders: [] });
+    const runRegistry = createBotRunRegistry();
+    const fixedNow = new Date(2026, 11, 22, 18, 0, 0);
+    const sessionId = 'sess-cursor-write-error';
+    const cursorsPath = getConsolidationCursorsPath(projectPath);
+
+    const bot = botsService.createBot({ projectPath, name: '游标写失败 Bot' });
+
+    let savedCheckpointJson = '';
+    let breakCursorFileOnce = true;
+    // After the batch is fully persisted, replace the cursor file with a directory so that only
+    // the final cursor commit fails (the store logs and swallows the write error, returning false).
+    const interceptedMemoryManager: typeof memoryManager = {
+      ...memoryManager,
+      retain: async (input) => {
+        const result = await memoryManager.retain(input);
+        if (breakCursorFileOnce && input.tier === 'semantic') {
+          breakCursorFileOnce = false;
+          savedCheckpointJson = readFileSync(cursorsPath, 'utf8');
+          await rm(cursorsPath, { force: true });
+          mkdirSync(cursorsPath, { recursive: true });
+        }
+        return result;
+      },
+    };
+
+    let extractorCalls = 0;
+    const consolidator = createBotAutoConsolidator({
+      idleDelayMs: 60_000,
+      runRegistry,
+      memoryManager: interceptedMemoryManager,
+      fetchSessionMessages: async () => [
+        makeMessage('x1', 'user', '推进游标写失败验证'),
+        makeMessage('x2', 'assistant', '验证进行中'),
+      ],
+      extractor: async () => {
+        extractorCalls += 1;
+        return {
+          episodeSummary: `游标写失败摘要 #${extractorCalls}`,
+          statePatch: { activeGoals: ['游标写失败目标'] },
+          durableFacts: [{ content: '游标写失败长期记忆', category: 'decision', importance: 4 }],
+        };
+      },
+      now: () => fixedNow,
+    });
+
+    try {
+      const failedRun = await consolidator.triggerImmediate(bot.botId, sessionId, 'clear');
+      assert.equal(failedRun.status, 'failed', 'an un-persisted cursor commit must not report success');
+      assert.match(failedRun.reason, /cursor|consolidation/i);
+      assert.ok(savedCheckpointJson.includes('"pending"'), 'sanity: the checkpoint was on disk before the batch was written');
+
+      // While the write keeps failing the in-memory cursor must stay put, so the retry re-attempts
+      // the commit instead of reporting no_new_messages.
+      const retryWhileBroken = await consolidator.triggerImmediate(bot.botId, sessionId, 'rotation');
+      assert.equal(retryWhileBroken.status, 'failed');
+      assert.equal(extractorCalls, 1);
+
+      await rm(cursorsPath, { recursive: true, force: true });
+      writeFileSync(cursorsPath, savedCheckpointJson);
+      const recoveredRun = await consolidator.triggerImmediate(bot.botId, sessionId, 'rotation');
+      assert.equal(recoveredRun.status, 'consolidated');
+      assert.equal(extractorCalls, 1, 'retry replays the checkpointed plan');
+
+      const episodeRaw = readFileSync(getBotEpisodeFilePath(projectPath, formatEpisodeDateKey(fixedNow)), 'utf8');
+      assert.equal(countOccurrences(episodeRaw, '游标写失败摘要 #1'), 1);
+      const semantic = await memoryManager.listRecords(bot.botId, { tiers: ['semantic'], includeInvalidated: true });
+      assert.equal(semantic.total, 1);
+      const entry = readPersistedCursorEntry(projectPath, sessionId);
+      assert.equal(entry.processedCount, 2);
+      assert.equal(entry.pending, undefined);
+    } finally {
+      consolidator.shutdown();
+      memoryManager.close();
+    }
+  });
+});
+
+test('cursor writes that return false (checkpoint or final commit) fail the run without reporting success or advancing', async () => {
+  await withIsolatedConsolidatorEnv(async ({ projectPath }) => {
+    const memoryManager = createBotMemoryManager({ externalProviders: [] });
+    const runRegistry = createBotRunRegistry();
+    const fixedNow = new Date(2026, 11, 22, 18, 0, 0);
+
+    const bot = botsService.createBot({ projectPath, name: '游标返回 false Bot' });
+
+    const originalWrite = botWorkspaceStore.writeConsolidationCursor;
+    let rejectMode: 'pending' | 'final' | null = 'pending';
+    botWorkspaceStore.writeConsolidationCursor = (targetPath, sessionId, cursor, writeOptions) => {
+      if ((rejectMode === 'pending' && cursor.pending) || (rejectMode === 'final' && !cursor.pending)) {
+        return false;
+      }
+      return originalWrite(targetPath, sessionId, cursor, writeOptions);
+    };
+
+    let extractorCalls = 0;
+    const consolidator = createBotAutoConsolidator({
+      idleDelayMs: 60_000,
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async (sid) => [
+        makeMessage(`${sid}-u`, 'user', `推进 ${sid}`),
+        makeMessage(`${sid}-a`, 'assistant', `${sid} 进行中`),
+      ],
+      extractor: async (ctx) => {
+        extractorCalls += 1;
+        return {
+          episodeSummary: `${ctx.sessionId} 摘要 #${extractorCalls}`,
+          statePatch: { activeGoals: [`${ctx.sessionId} 目标`] },
+        };
+      },
+      now: () => fixedNow,
+    });
+
+    try {
+      // 1. Refused checkpoint write: nothing may be written for the batch and the run must fail.
+      const refusedCheckpoint = await consolidator.triggerImmediate(bot.botId, 'sess-false-pending', 'clear');
+      assert.equal(refusedCheckpoint.status, 'failed');
+      assert.equal(extractorCalls, 1);
+      assert.equal(existsSync(getBotEpisodeFilePath(projectPath, formatEpisodeDateKey(fixedNow))), false);
+      assert.equal((await memoryManager.listRecords(bot.botId, { includeInvalidated: true })).total, 0);
+      assert.deepEqual(botsService.getBotById(bot.botId)?.workingState.activeGoals, []);
+
+      // 2. Refused final commit: the batch is written but the run must fail and stay retryable.
+      rejectMode = 'final';
+      const refusedFinal = await consolidator.triggerImmediate(bot.botId, 'sess-false-final', 'rotation');
+      assert.equal(refusedFinal.status, 'failed');
+      rejectMode = null;
+      const finalRetry = await consolidator.triggerImmediate(bot.botId, 'sess-false-final', 'rotation');
+      assert.equal(finalRetry.status, 'consolidated');
+      assert.equal(extractorCalls, 2, 'the refused-commit session replays its checkpoint');
+
+      // 3. The refused-checkpoint session extracts fresh on retry because nothing was checkpointed.
+      const checkpointRetry = await consolidator.triggerImmediate(bot.botId, 'sess-false-pending', 'clear');
+      assert.equal(checkpointRetry.status, 'consolidated');
+      assert.equal(extractorCalls, 3);
+      const episodeRaw = readFileSync(getBotEpisodeFilePath(projectPath, formatEpisodeDateKey(fixedNow)), 'utf8');
+      assert.equal(countOccurrences(episodeRaw, 'sess-false-pending 摘要'), 1);
+      assert.equal(countOccurrences(episodeRaw, 'sess-false-final 摘要'), 1);
+    } finally {
+      botWorkspaceStore.writeConsolidationCursor = originalWrite;
+      consolidator.shutdown();
+      memoryManager.close();
+    }
+  });
+});
+
+test('a failed checkpoint write leaves zero batch writes and stays retryable', async () => {
+  await withIsolatedConsolidatorEnv(async ({ projectPath }) => {
+    const memoryManager = createBotMemoryManager({ externalProviders: [] });
+    const runRegistry = createBotRunRegistry();
+    const fixedNow = new Date(2026, 11, 22, 18, 0, 0);
+    const cursorsPath = getConsolidationCursorsPath(projectPath);
+
+    const bot = botsService.createBot({ projectPath, name: '检查点写失败 Bot' });
+    mkdirSync(path.dirname(cursorsPath), { recursive: true });
+    mkdirSync(cursorsPath, { recursive: true });
+
+    let extractorCalls = 0;
+    const consolidator = createBotAutoConsolidator({
+      idleDelayMs: 60_000,
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async () => [
+        makeMessage('k1', 'user', '推进检查点写失败验证'),
+        makeMessage('k2', 'assistant', '验证进行中'),
+      ],
+      extractor: async () => {
+        extractorCalls += 1;
+        return {
+          episodeSummary: `检查点写失败摘要 #${extractorCalls}`,
+          statePatch: { activeGoals: ['检查点写失败目标'] },
+        };
+      },
+      now: () => fixedNow,
+    });
+
+    try {
+      const failedRun = await consolidator.triggerImmediate(bot.botId, 'sess-checkpoint-write-error', 'clear');
+      assert.equal(failedRun.status, 'failed');
+      assert.equal(extractorCalls, 1);
+      assert.equal(existsSync(getBotEpisodeFilePath(projectPath, formatEpisodeDateKey(fixedNow))), false);
+      assert.equal((await memoryManager.listRecords(bot.botId, { includeInvalidated: true })).total, 0);
+      assert.deepEqual(botsService.getBotById(bot.botId)?.workingState.activeGoals, []);
+
+      await rm(cursorsPath, { recursive: true, force: true });
+      const recoveredRun = await consolidator.triggerImmediate(bot.botId, 'sess-checkpoint-write-error', 'clear');
+      assert.equal(recoveredRun.status, 'consolidated');
+      assert.equal(extractorCalls, 2, 'nothing was checkpointed, so the retry extracts again');
+      const episodeRaw = readFileSync(getBotEpisodeFilePath(projectPath, formatEpisodeDateKey(fixedNow)), 'utf8');
+      assert.equal(countOccurrences(episodeRaw, '## '), 1);
+    } finally {
+      consolidator.shutdown();
+      memoryManager.close();
+    }
+  });
+});
+
+test('lost checkpoint reuses committed operations across days and finishes missing facts', async () => {
+  await withIsolatedConsolidatorEnv(async ({ projectPath }) => {
+    const bot = botsService.createBot({ projectPath, name: '账本恢复 Bot' });
+    const sessionId = 'lost-checkpoint';
+    const memoryManager = createBotMemoryManager({ externalProviders: [] });
+    const options = {
+      runRegistry: createBotRunRegistry(),
+      fetchSessionMessages: async () => [makeMessage('lost-1', 'user', '记录这次决定')],
+    };
+    const first = createBotAutoConsolidator({
+      ...options,
+      now: () => new Date(2026, 11, 22),
+      memoryManager: {
+        ...memoryManager,
+        retain: async (input) => {
+          const result = await memoryManager.retain(input);
+          if (input.tier === 'semantic') {
+            throw new Error('interrupted after first fact');
+          }
+          return result;
+        },
+      },
+      extractor: async () => ({
+        episodeSummary: '已提交摘要',
+        durableFacts: [{ content: '已提交决定', category: 'decision' }],
+      }),
+    });
+    const retry = createBotAutoConsolidator({
+      ...options,
+      now: () => new Date(2026, 11, 23),
+      memoryManager,
+      extractor: async () => ({
+        episodeSummary: '另一份摘要',
+        durableFacts: [
+          { content: '重新措辞的决定', category: 'decision' },
+          { content: '尚未提交的偏好', category: 'preference' },
+        ],
+      }),
+    });
+    try {
+      const interrupted = await first.triggerImmediate(bot.botId, sessionId, 'clear');
+      assert.equal(interrupted.status, 'failed');
+      assert.match(interrupted.reason, /interrupted after first fact/);
+      const pending = readPersistedCursorEntry(projectPath, sessionId).pending as { baseOpKey: string };
+      await assert.rejects(
+        memoryManager.readCommittedBatch(bot.botId, 'other-session', pending.baseOpKey),
+        { code: 'BOT_MEMORY_OP_CONFLICT', statusCode: 409 },
+      );
+      await rm(getConsolidationCursorsPath(projectPath));
+      memoryManager.close(bot.botId);
+      const result = await retry.triggerImmediate(bot.botId, sessionId, 'rotation');
+      assert.equal(result.status, 'consolidated');
+      const { records } = await memoryManager.listRecords(bot.botId);
+      assert.deepEqual(records.map((r) => r.content).sort(), ['已提交摘要', '已提交决定', '尚未提交的偏好'].sort());
+      assert.equal(existsSync(getBotEpisodeFilePath(projectPath, '2026-12-23')), false);
+      assert.equal(readPersistedCursorEntry(projectPath, sessionId).processedCount, 1);
+      assert.equal((await retry.triggerImmediate(bot.botId, sessionId, 'clear')).status, 'skipped');
+    } finally {
+      first.shutdown();
+      retry.shutdown();
+      memoryManager.close();
+    }
+  });
+});
+
+test('cursor positions must be non-negative safe integers', async () => {
+  await withIsolatedConsolidatorEnv(async ({ projectPath }) => {
+    const sessionId = 'invalid-offset';
+    mkdirSync(path.join(projectPath, '.bot'), { recursive: true });
+    for (const processedCount of [1.5, -1, Number.MAX_SAFE_INTEGER + 1, 0, 1]) {
+      writeFileSync(getConsolidationCursorsPath(projectPath), JSON.stringify({
+        [sessionId]: { processedCount, lastMessageKey: 'id:1', updatedAtMs: 1 },
+      }));
+      const cursor = botWorkspaceStore.readConsolidationCursor(projectPath, sessionId);
+      assert.equal(cursor?.processedCount, [0, 1].includes(processedCount) ? processedCount : undefined);
+    }
+  });
+});
+
+test('a corrupt on-disk checkpoint (path-fragment dateKey, malformed plan) is not replayed and never writes outside .bot/episodes', async () => {
+  await withIsolatedConsolidatorEnv(async ({ projectPath }) => {
+    const memoryManager = createBotMemoryManager({ externalProviders: [] });
+    const runRegistry = createBotRunRegistry();
+    const day1 = new Date(2026, 11, 22, 18, 0, 0);
+    const day2 = new Date(2026, 11, 23, 9, 30, 0);
+    const sessionId = 'sess-corrupt-checkpoint';
+
+    const bot = botsService.createBot({ projectPath, name: '损坏检查点 Bot' });
+    // Turn the day-1 episode path into a directory so the first run stops right after writing its
+    // checkpoint, before any episode/ledger/workbench write for the batch.
+    const day1EpisodePath = getBotEpisodeFilePath(projectPath, formatEpisodeDateKey(day1));
+    mkdirSync(day1EpisodePath, { recursive: true });
+
+    const messages = [
+      makeMessage('z1', 'user', '推进损坏检查点验证'),
+      makeMessage('z2', 'assistant', '验证进行中'),
+    ];
+    const day1Consolidator = createBotAutoConsolidator({
+      idleDelayMs: 60_000,
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async () => messages,
+      extractor: async () => ({ episodeSummary: '损坏前的旧摘要', statePatch: { activeGoals: ['旧目标'] } }),
+      now: () => day1,
+    });
+
+    let extractorCalls = 0;
+    const day2Consolidator = createBotAutoConsolidator({
+      idleDelayMs: 60_000,
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async () => messages,
+      extractor: async () => {
+        extractorCalls += 1;
+        return { episodeSummary: '损坏后重新提炼的摘要', statePatch: { activeGoals: ['重新提炼的目标'] } };
+      },
+      now: () => day2,
+    });
+
+    try {
+      const failedRun = await day1Consolidator.triggerImmediate(bot.botId, sessionId, 'clear');
+      assert.equal(failedRun.status, 'failed');
+      assert.equal(
+        (await memoryManager.listRecords(bot.botId, { includeInvalidated: true })).total,
+        0,
+        'sanity: the batch itself was never written',
+      );
+
+      const cursorsPath = getConsolidationCursorsPath(projectPath);
+      const cursors = JSON.parse(readFileSync(cursorsPath, 'utf8')) as Record<string, { pending: Record<string, unknown> }>;
+      assert.equal(cursors[sessionId]?.pending?.dateKey, formatEpisodeDateKey(day1), 'sanity: a checkpoint was written');
+      cursors[sessionId]!.pending.dateKey = '../escape';
+      cursors[sessionId]!.pending.plan = { episodeSummary: '损坏前的旧摘要', statePatch: { activeGoals: 'corrupt' } };
+      writeFileSync(cursorsPath, JSON.stringify(cursors, null, 2));
+
+      await rm(day1EpisodePath, { recursive: true, force: true });
+      const recoveredRun = await day2Consolidator.triggerImmediate(bot.botId, sessionId, 'rotation');
+      assert.equal(recoveredRun.status, 'consolidated');
+      assert.equal(extractorCalls, 1, 'the corrupt checkpoint is discarded and the batch distilled again');
+
+      assert.equal(existsSync(path.join(projectPath, '.bot', 'escape.md')), false, 'no episode write outside .bot/episodes');
+      const episodesDir = path.dirname(getBotEpisodeFilePath(projectPath, '2026-12-22'));
+      assert.deepEqual(readdirSync(episodesDir).sort(), [`${formatEpisodeDateKey(day2)}.md`]);
+      assert.match(readFileSync(getBotEpisodeFilePath(projectPath, formatEpisodeDateKey(day2)), 'utf8'), /重新提炼的摘要/);
+      assert.deepEqual(botsService.getBotById(bot.botId)?.workingState.activeGoals, ['重新提炼的目标']);
+      const entry = readPersistedCursorEntry(projectPath, sessionId);
+      assert.equal(entry.processedCount, 2);
+      assert.equal(entry.pending, undefined);
+    } finally {
+      day1Consolidator.shutdown();
+      day2Consolidator.shutdown();
+      memoryManager.close();
+    }
+  });
+});
+
+test('corrupt pending checkpoints (unreal date, bad timestamp, malformed plan/baseline) are rejected with a log while the cursor position survives', async () => {
+  await withIsolatedConsolidatorEnv(async ({ projectPath }) => {
+    const sessionId = 'sess-store-validation';
+    const cursorsPath = getConsolidationCursorsPath(projectPath);
+    mkdirSync(path.dirname(cursorsPath), { recursive: true });
+
+    const validPending = {
+      baseOpKey: 'consolidate:bot-1:sess-store-validation:0:2:0123456789abcdef',
+      dateKey: '2026-12-22',
+      timestampMs: new Date(2026, 11, 22, 18, 0, 0).getTime(),
+      trigger: 'idle',
+      plan: {
+        episodeSummary: '合法摘要',
+        episodeBullets: ['要点一', '要点二'],
+        statePatch: { activeGoals: ['目标'], blockers: ['阻塞'], nextWakeupNote: '备忘' },
+        durableFacts: [{ content: '事实', category: 'preference', importance: 4, tags: ['auto-consolidated'] }],
+      },
+      baselineWorkingState: { activeGoals: [], blockers: [], nextWakeupNote: '' },
+    };
+    const writeCheckpoint = (pending: unknown): void => {
+      writeFileSync(cursorsPath, JSON.stringify({
+        [sessionId]: { processedCount: 0, lastMessageKey: '', updatedAtMs: 1, pending },
+      }));
+    };
+
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map((arg) => (typeof arg === 'string' ? arg : JSON.stringify(arg))).join(' '));
+    };
+    try {
+      // A fully valid checkpoint is accepted with every nested field intact.
+      writeCheckpoint(validPending);
+      assert.deepEqual(botWorkspaceStore.readConsolidationCursor(projectPath, sessionId)?.pending, validPending);
+
+      assert.equal(warnings.length, 0);
+
+      const rejectedCases: Array<[string, unknown]> = [
+        ['unreal calendar date', { ...validPending, dateKey: '2026-02-30' }],
+        ['month out of range', { ...validPending, dateKey: '2026-13-01' }],
+        ['path fragment in dateKey', { ...validPending, dateKey: '../escape' }],
+        ['dateKey with trailing time', { ...validPending, dateKey: '2026-12-22T18:00' }],
+        ['non-integer timestampMs', { ...validPending, timestampMs: 1.5 }],
+        ['timestampMs beyond Date range', { ...validPending, timestampMs: 9e15 }],
+        ['string timestampMs', { ...validPending, timestampMs: '1766392800000' }],
+        ['statePatch with non-array activeGoals', { ...validPending, plan: { ...validPending.plan, statePatch: { activeGoals: 'oops' } } }],
+        ['statePatch with non-string blockers', { ...validPending, plan: { ...validPending.plan, statePatch: { blockers: [1] } } }],
+        ['statePatch with non-string wakeup note', { ...validPending, plan: { ...validPending.plan, statePatch: { nextWakeupNote: 7 } } }],
+        ['episodeBullets with non-string item', { ...validPending, plan: { ...validPending.plan, episodeBullets: ['ok', 7] } }],
+        ['durableFacts not an array', { ...validPending, plan: { ...validPending.plan, durableFacts: 'x' } }],
+        ['durableFact with non-string content', { ...validPending, plan: { ...validPending.plan, durableFacts: [{ content: 1, category: 'preference' }] } }],
+        ['durableFact with unknown category', { ...validPending, plan: { ...validPending.plan, durableFacts: [{ content: '事实', category: 'bogus' }] } }],
+        ['durableFact importance out of range', { ...validPending, plan: { ...validPending.plan, durableFacts: [{ content: '事实', category: 'preference', importance: 9 }] } }],
+        ['durableFact tags not an array', { ...validPending, plan: { ...validPending.plan, durableFacts: [{ content: '事实', category: 'preference', tags: 'auto' }] } }],
+        ['missing baselineWorkingState', { ...validPending, baselineWorkingState: undefined }],
+        ['malformed baselineWorkingState', { ...validPending, baselineWorkingState: { activeGoals: 'x', blockers: [], nextWakeupNote: '' } }],
+        ['baselineWorkingState missing blockers', { ...validPending, baselineWorkingState: { activeGoals: [], nextWakeupNote: '' } }],
+      ];
+      for (const [label, pending] of rejectedCases) {
+        warnings.length = 0;
+        writeCheckpoint(pending);
+        const cursor = botWorkspaceStore.readConsolidationCursor(projectPath, sessionId);
+        assert.equal(cursor?.pending, undefined, `${label}: pending must be rejected`);
+        assert.equal(cursor?.processedCount, 0, `${label}: cursor position survives`);
+        assert.equal(cursor?.lastMessageKey, '', `${label}: cursor position survives`);
+        assert.equal(
+          warnings.filter((line) => line.includes('pending consolidation checkpoint')).length,
+          1,
+          `${label}: rejection must be logged`,
+        );
+      }
+
+      // The episode sink re-checks dateKey so a file can only ever land inside .bot/episodes.
+      const entry = {
+        opId: 'op-escape',
+        trigger: 'idle' as const,
+        sessionId: 'sess-store-validation',
+        summary: '不应写出目录的摘要',
+      };
+      warnings.length = 0;
+      assert.equal(botWorkspaceStore.appendEpisodeEntry(projectPath, 'Bot', { ...entry, dateKey: '../escape' }), false);
+      assert.equal(botWorkspaceStore.appendEpisodeEntry(projectPath, 'Bot', { ...entry, dateKey: '2026-02-30' }), false);
+      assert.equal(existsSync(path.join(projectPath, '.bot', 'escape.md')), false);
+      assert.equal(warnings.filter((line) => line.includes('dateKey')).length, 2, 'each refused episode write is logged');
+
+      assert.equal(botWorkspaceStore.appendEpisodeEntry(projectPath, 'Bot', { ...entry, dateKey: '2026-12-22' }), true);
+      assert.equal(existsSync(getBotEpisodeFilePath(projectPath, '2026-12-22')), true);
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+});
+
+test('P0 head+tail transcript window & tool outcome hints: preserves initial problem AND final conclusions on >12k-char transcripts and prefers latest user rules in fallback', async () => {
+  await withIsolatedConsolidatorEnv(async ({ projectPath }) => {
+    const memoryManager = createBotMemoryManager({ externalProviders: [] });
+    const runRegistry = createBotRunRegistry();
+    const fixedNow = new Date(2026, 11, 23, 10, 0, 0);
+
+    const bot = botsService.createBot({
+      projectPath,
+      name: '长对话整理 Bot',
+      defaultProvider: 'codex',
+    });
+
+    const longMessages: NormalizedMessage[] = [
+      makeMessage('h1', 'user', 'HEAD_PROBLEM_ANCHOR: 排查生产部署端口偶发 502。默认先保留旧脚本。'),
+      makeMessage('h2', 'assistant', '收到，我先检查 Nginx 与 PM2 配置。'),
+    ];
+    for (let i = 0; i < 18; i++) {
+      longMessages.push(
+        makeMessage(`mid-u-${i}`, 'user', `MIDDLE_NOISE_${i}: ${'排查中间日志输出 '.repeat(55)}`),
+        makeMessage(`mid-a-${i}`, 'assistant', `MIDDLE_REPLY_${i}: ${'继续对比堆栈与环境变量 '.repeat(55)}`),
+      );
+    }
+    longMessages.push(
+      {
+        id: 'tool-err-1',
+        provider: 'codex',
+        sessionId: 'sess-long',
+        kind: 'tool_use',
+        role: 'assistant',
+        toolName: 'Bash',
+        toolInput: { command: 'curl -f http://127.0.0.1:3030/healthz' },
+        toolResult: {
+          content: 'curl: (7) Failed to connect to 127.0.0.1 port 3030: Connection refused',
+          isError: true,
+        },
+        timestamp: new Date().toISOString(),
+      },
+      {
+        id: 'tool-ok-1',
+        provider: 'codex',
+        sessionId: 'sess-long',
+        kind: 'tool_use',
+        role: 'assistant',
+        toolName: 'Edit',
+        toolInput: { file_path: 'docs/nginx-subpath-template.conf' },
+        toolResult: {
+          content: 'Updated upstream keepalive port to 3030 and verified reload.',
+          isError: false,
+        },
+        timestamp: new Date().toISOString(),
+      },
+      makeMessage('t1', 'user', 'TAIL_LATEST_PREFERENCE: 以后反向代理健康检查统一走 /api/health，务必禁止裸连旧端口。'),
+      makeMessage('t2', 'assistant', 'TAIL_FINAL_CONCLUSION: 已将 upstream 修正为 3030 并通过 /api/health 验证，502 彻底消除。'),
+    );
+
+    let capturedUserPrompt = '';
+    const consolidator = createBotAutoConsolidator({
+      idleDelayMs: 60_000,
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async () => longMessages,
+      runAgentPrompt: async (req) => {
+        capturedUserPrompt = req.userPrompt;
+        // Force fallback on the first run to also verify fallback tail-first preference extraction!
+        throw new Error('simulate timeout to verify both prompt construction and tail-first fallback');
+      },
+      now: () => fixedNow,
+    });
+
+    try {
+      const res = await consolidator.triggerImmediate(bot.botId, 'sess-long', 'clear');
+      assert.equal(res.status, 'consolidated');
+
+      // 1. Agent prompt kept head context, middle omission marker, tool status/outcomes, and tail resolution.
+      assert.match(capturedUserPrompt, /HEAD_PROBLEM_ANCHOR/);
+      assert.match(capturedUserPrompt, /intermediate messages omitted/);
+      assert.match(capturedUserPrompt, /\[Tool:ERROR\] Bash.*curl -f http:\/\/127\.0\.0\.1:3030\/healthz.*Connection refused/);
+      assert.match(capturedUserPrompt, /\[Tool:OK\] Edit.*docs\/nginx-subpath-template\.conf.*Updated upstream keepalive/);
+      assert.match(capturedUserPrompt, /TAIL_LATEST_PREFERENCE/);
+      assert.match(capturedUserPrompt, /TAIL_FINAL_CONCLUSION/);
+
+      // 2. Fallback extractor prioritized the latest preference at the tail of the conversation.
+      const memoryMd = readFileSync(getBotMemoryFilePath(projectPath), 'utf8');
+      assert.match(memoryMd, /反向代理健康检查统一走 \/api\/health/);
+    } finally {
+      consolidator.shutdown();
+      memoryManager.close();
+    }
+  });
+});
+
+test('P1 memory metabolism: consolidator injects [id=<recordId>], supersedes conflicting preferences, invalidates obsolete facts, filters hallucinated IDs, and recovers checkpoints idempotently', async () => {
+  await withIsolatedConsolidatorEnv(async ({ projectPath }) => {
+    const memoryManager = createBotMemoryManager({ externalProviders: [] });
+    const runRegistry = createBotRunRegistry();
+    const fixedNow = new Date(2026, 11, 23, 11, 0, 0);
+
+    const bot = botsService.createBot({
+      projectPath,
+      name: '新陈代谢 Bot',
+      defaultProvider: 'codex',
+    });
+
+    // Seed 3 semantic records:
+    // - oldPkgPref: in MEMORY.md, to be superseded by new rule
+    // - obsoleteTempRule: in MEMORY.md, to be retired via invalidatedRecordIds
+    // - episodicHiddenRecord: NOT in MEMORY.md, must be protected against hallucinated ID deletion!
+    const oldPkgPref = await memoryManager.retain({
+      botId: bot.botId,
+      tier: 'semantic',
+      category: 'preference',
+      content: '依赖安装默认使用 yarn install',
+      importance: 4,
+    });
+    const obsoleteTempRule = await memoryManager.retain({
+      botId: bot.botId,
+      tier: 'semantic',
+      category: 'decision',
+      content: '临时冻结支付模块发版窗口',
+      importance: 4,
+    });
+    const episodicHiddenRecord = await memoryManager.retain({
+      botId: bot.botId,
+      tier: 'episodic',
+      category: 'experience',
+      content: '未在 MEMORY.md 展示的中期经验，绝不能被幻觉 ID 误删',
+      importance: 5,
+    });
+
+    const messages: NormalizedMessage[] = [
+      makeMessage('u1', 'user', '改一下规矩：以后依赖安装统一用 npm ci --include=dev，不再用 yarn；另外支付模块发版冻结已经解除了，那条临时规则直接作废。'),
+      makeMessage('a1', 'assistant', '明白，已切换为 npm ci --include=dev 并解除支付模块发版冻结。'),
+    ];
+
+    let capturedPrompt = '';
+    const consolidator = createBotAutoConsolidator({
+      idleDelayMs: 60_000,
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async () => messages,
+      runAgentPrompt: async (req) => {
+        capturedPrompt = req.userPrompt;
+        return {
+          provider: req.provider,
+          mode: 'codex-auxiliary-resident',
+          text: JSON.stringify({
+            skip: false,
+            episodeReason: 'unfinished_task',
+            episodeSummary: '切换依赖安装命令为 npm ci --include=dev 并作废支付模块冻结规则。',
+            episodeBullets: ['替换依赖安装规范', '解除支付发版冻结'],
+            statePatch: null,
+            durableFacts: [
+              {
+                content: '依赖安装统一使用 npm ci --include=dev',
+                category: 'preference',
+                importance: 5,
+                supersedesRecordId: oldPkgPref.record.recordId,
+              },
+              {
+                content: '即使携带幻觉 supersedesRecordId 也应剥离旧 ID 后正常保留新事实',
+                category: 'decision',
+                importance: 4,
+                supersedesRecordId: episodicHiddenRecord.record.recordId,
+              },
+            ],
+            invalidatedRecordIds: [
+              obsoleteTempRule.record.recordId,
+              episodicHiddenRecord.record.recordId,
+              'hallucinated-non-existent-id',
+            ],
+          }),
+        };
+      },
+      now: () => fixedNow,
+    });
+
+    try {
+      const result = await consolidator.triggerImmediate(bot.botId, 'sess-metabolism', 'clear');
+      assert.equal(result.status, 'consolidated');
+      if (result.status === 'consolidated') {
+        assert.equal(result.durableFactsWritten, 2);
+        assert.equal(result.invalidatedFactsCount, 1);
+      }
+
+      // 1. Prompt exposed `[id=<recordId>]` anchors for active MEMORY.md items.
+      assert.match(capturedPrompt, new RegExp(`\\[id=${oldPkgPref.record.recordId}\\]`));
+      assert.match(capturedPrompt, new RegExp(`\\[id=${obsoleteTempRule.record.recordId}\\]`));
+
+      // 2. MEMORY.md removed both superseded yarn rule and invalidated freeze rule, keeping only the 2 active facts.
+      const memoryMd = readFileSync(getBotMemoryFilePath(projectPath), 'utf8');
+      assert.doesNotMatch(memoryMd, /yarn install/);
+      assert.doesNotMatch(memoryMd, /临时冻结支付模块发版窗口/);
+      assert.match(memoryMd, /依赖安装统一使用 npm ci --include=dev/);
+      assert.match(memoryMd, /剥离旧 ID 后正常保留新事实/);
+
+      // 3. Out-of-whitelist episodic record survived untouched (hallucinated ID stripped).
+      const allActive = await memoryManager.listRecords(bot.botId, { includeInvalidated: false });
+      const activeIds = new Set(allActive.records.map((r) => r.recordId));
+      assert.equal(activeIds.has(oldPkgPref.record.recordId), false);
+      assert.equal(activeIds.has(obsoleteTempRule.record.recordId), false);
+      assert.equal(activeIds.has(episodicHiddenRecord.record.recordId), true, 'out-of-whitelist record must never be deleted');
+
+      // 4. Lost cursor/checkpoint recovery: wiping consolidation-cursors.json and re-running on a
+      //    fresh consolidator replays committed facts (with supersedesRecordId) and invalidations
+      //    from the ledger without 409 BOT_MEMORY_OP_CONFLICT.
+      await rm(getConsolidationCursorsPath(projectPath), { force: true });
+      const recoveryConsolidator = createBotAutoConsolidator({
+        idleDelayMs: 60_000,
+        runRegistry,
+        memoryManager,
+        fetchSessionMessages: async () => messages,
+        runAgentPrompt: async (req) => ({
+          provider: req.provider,
+          mode: 'codex-auxiliary-resident',
+          text: JSON.stringify({
+            skip: false,
+            episodeReason: 'unfinished_task',
+            episodeSummary: '重提炼摘要即使不同也必须按已提交账本幂等重放。',
+            episodeBullets: [],
+            statePatch: null,
+            durableFacts: [],
+            invalidatedRecordIds: [],
+          }),
+        }),
+        now: () => fixedNow,
+      });
+      try {
+        const replayed = await recoveryConsolidator.triggerImmediate(bot.botId, 'sess-metabolism', 'clear');
+        assert.equal(replayed.status, 'consolidated');
+        if (replayed.status === 'consolidated') {
+          assert.equal(replayed.durableFactsWritten, 2);
+          assert.equal(replayed.invalidatedFactsCount, 1);
+        }
+      } finally {
+        recoveryConsolidator.shutdown();
+      }
+    } finally {
+      consolidator.shutdown();
+      memoryManager.close();
+    }
+  });
+});
+
+test('compact consolidation: filters /compact, compact notices, and isCompactSummary rows, persists compact trigger label/checkpoint, and yields to foreground preempt', async () => {
+  await withIsolatedConsolidatorEnv(async ({ projectPath }) => {
+    const memoryManager = createBotMemoryManager({ externalProviders: [] });
+    const runRegistry = createBotRunRegistry();
+    const fixedNow = new Date(2026, 11, 23, 15, 0, 0);
+
+    const bot = botsService.createBot({
+      projectPath,
+      name: '压缩整理 Bot',
+      defaultProvider: 'claude',
+    });
+
+    // 1. Noise-only delta (pure /compact + compaction boundary notice + engine summary)
+    //    must yield null from rule extractor, empty transcript in Agent prompt, and skip while advancing cursor.
+    const noiseOnlyMessages: NormalizedMessage[] = [
+      makeMessage('c-1', 'user', '/compact'),
+      makeMessage('c-2', 'user', '/compact 保留接口约定'),
+      {
+        ...makeMessage('c-3', 'assistant', 'Compacted · manual · 40k → 8k tokens'),
+        compact: { phase: 'done', trigger: 'manual', preTokens: 40_000, postTokens: 8_000 },
+      },
+      {
+        ...makeMessage('c-4', 'assistant', '这是一段历史全量压缩摘要：以前决定统一使用 yarn install。'),
+        isCompactSummary: true,
+      },
+    ];
+
+    assert.equal(
+      defaultExtractConsolidationPlan({
+        bot,
+        sessionId: 'sess-compact-noise',
+        trigger: 'compact',
+        messages: noiseOnlyMessages,
+        alreadyPatchedStateInDelta: false,
+      }),
+      null,
+      'rule extractor must ignore /compact commands, compact notices, and isCompactSummary rows',
+    );
+
+    const noisePrompt = buildAgentConsolidationPrompts({
+      bot,
+      sessionId: 'sess-compact-noise',
+      trigger: 'compact',
+      messages: noiseOnlyMessages,
+      alreadyPatchedStateInDelta: false,
+    });
+    assert.doesNotMatch(noisePrompt.userPrompt, /历史全量压缩摘要/);
+    assert.doesNotMatch(noisePrompt.userPrompt, /Compacted · manual/);
+    assert.doesNotMatch(noisePrompt.userPrompt, /\[User\] \/compact/);
+
+    const noiseConsolidator = createBotAutoConsolidator({
+      idleDelayMs: 60_000,
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async () => noiseOnlyMessages,
+      extractor: (ctx) => defaultExtractConsolidationPlan(ctx),
+      now: () => fixedNow,
+    });
+    try {
+      const skipped = await noiseConsolidator.triggerImmediate(bot.botId, 'sess-compact-noise', 'compact');
+      assert.equal(skipped.status, 'skipped');
+      assert.equal(skipped.trigger, 'compact');
+      assert.equal(skipped.reason, 'not_substantive');
+      assert.equal(readPersistedCursorEntry(projectPath, 'sess-compact-noise').processedCount, 4);
+    } finally {
+      noiseConsolidator.shutdown();
+    }
+
+    // 2. Mixed delta: real conversation + compaction noise -> only real conversation is distilled,
+    //    episode uses `上下文压缩后整理`, and compact checkpoint survives persistence validation.
+    const mixedMessages: NormalizedMessage[] = [
+      makeMessage('m-1', 'user', '以后所有后端接口错误响应统一带 requestId 字段。'),
+      makeMessage('m-2', 'assistant', '明白，已在网关错误处理中间件统一补充 requestId。'),
+      ...noiseOnlyMessages,
+    ];
+    const mixedPrompt = buildAgentConsolidationPrompts({
+      bot,
+      sessionId: 'sess-compact-mixed',
+      trigger: 'compact',
+      messages: mixedMessages,
+      alreadyPatchedStateInDelta: false,
+    });
+    assert.match(mixedPrompt.userPrompt, /requestId/);
+    assert.doesNotMatch(mixedPrompt.userPrompt, /历史全量压缩摘要/);
+    assert.doesNotMatch(mixedPrompt.userPrompt, /Compacted · manual/);
+
+    let capturedAgentPrompt = '';
+    const mixedConsolidator = createBotAutoConsolidator({
+      idleDelayMs: 60_000,
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async () => mixedMessages,
+      runAgentPrompt: async (req) => {
+        capturedAgentPrompt = req.userPrompt;
+        return {
+          provider: req.provider,
+          mode: 'claude-ephemeral',
+          text: JSON.stringify({
+            skip: false,
+            episodeReason: 'unfinished_task',
+            episodeSummary: '对齐后端接口错误响应必须携带 requestId。',
+            episodeBullets: ['错误中间件统一附带 requestId'],
+            statePatch: null,
+            durableFacts: [
+              {
+                content: '后端接口错误响应统一带 requestId 字段',
+                category: 'decision',
+                importance: 4,
+                supersedesRecordId: null,
+              },
+            ],
+            invalidatedRecordIds: [],
+          }),
+        };
+      },
+      now: () => fixedNow,
+    });
+    try {
+      const consolidated = await mixedConsolidator.triggerImmediate(bot.botId, 'sess-compact-mixed', 'compact');
+      assert.equal(consolidated.status, 'consolidated');
+      assert.equal(consolidated.trigger, 'compact');
+      assert.doesNotMatch(capturedAgentPrompt, /历史全量压缩摘要/);
+      assert.match(capturedAgentPrompt, /requestId/);
+
+      const episodeMd = readFileSync(getBotEpisodeFilePath(projectPath, formatEpisodeDateKey(fixedNow)), 'utf8');
+      assert.match(episodeMd, /上下文压缩后整理 \(sess-compact-mixed\)/);
+
+      // Checkpoint with `trigger: 'compact'` is accepted by workspace store validation.
+      botWorkspaceStore.writeConsolidationCursor(projectPath, 'sess-compact-cp', {
+        processedCount: 0,
+        lastMessageKey: '',
+        updatedAtMs: fixedNow.getTime(),
+        pending: {
+          baseOpKey: 'consolidate:bot:sess-compact-cp:0:2:abcdef',
+          dateKey: formatEpisodeDateKey(fixedNow),
+          timestampMs: fixedNow.getTime(),
+          trigger: 'compact',
+          plan: { episodeSummary: '压缩检查点摘要' },
+          baselineWorkingState: { activeGoals: [], blockers: [], nextWakeupNote: '' },
+        },
+      });
+      assert.equal(botWorkspaceStore.readConsolidationCursor(projectPath, 'sess-compact-cp')?.pending?.trigger, 'compact');
+    } finally {
+      mixedConsolidator.shutdown();
+    }
+
+    // 3. Foreground preemption aborts an in-flight `compact` consolidation cleanly with zero writes.
+    let releaseExtractor!: () => void;
+    let extractorStarted!: () => void;
+    const startedPromise = new Promise<void>((resolve) => { extractorStarted = resolve; });
+    const gatePromise = new Promise<void>((resolve) => { releaseExtractor = resolve; });
+    const preemptConsolidator = createBotAutoConsolidator({
+      idleDelayMs: 60_000,
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async () => [
+        makeMessage('p-1', 'user', '排查长会话压缩时的并发抢占保护'),
+        makeMessage('p-2', 'assistant', '确认抢占信号会立刻中止后台整理'),
+      ],
+      extractor: async (_ctx, signal) => {
+        extractorStarted();
+        await Promise.race([
+          gatePromise,
+          new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true })),
+        ]);
+        return { episodeSummary: '不应落盘的被抢占摘要' };
+      },
+      now: () => fixedNow,
+    });
+    try {
+      const inFlight = preemptConsolidator.triggerImmediate(bot.botId, 'sess-compact-preempt', 'compact');
+      await startedPromise;
+      assert.equal(preemptConsolidator.preempt(bot.botId), true);
+      releaseExtractor();
+      const result = await inFlight;
+      assert.equal(result.status, 'preempted');
+      assert.equal(result.trigger, 'compact');
+      const episodeMd = readFileSync(getBotEpisodeFilePath(projectPath, formatEpisodeDateKey(fixedNow)), 'utf8');
+      assert.doesNotMatch(episodeMd, /不应落盘的被抢占摘要/);
+      assert.equal(botWorkspaceStore.readConsolidationCursor(projectPath, 'sess-compact-preempt'), null);
+    } finally {
+      preemptConsolidator.shutdown();
+      memoryManager.close();
+    }
+  });
+});
+
+test('background consolidation caps high reasoning effort to low and defaults antigravity to low', async () => {
+  assert.equal(resolveConsolidationEffort('codex', 'max'), 'low');
+  assert.equal(resolveConsolidationEffort('codex', 'high'), 'low');
+  assert.equal(resolveConsolidationEffort('codex', 'medium'), 'low');
+  assert.equal(resolveConsolidationEffort('codex', 'xhigh'), 'low');
+  assert.equal(resolveConsolidationEffort('codex', 'minimal'), 'minimal');
+  assert.equal(resolveConsolidationEffort('codex', 'none'), 'none');
+  assert.equal(resolveConsolidationEffort('codex', null), null);
+  assert.equal(resolveConsolidationEffort('claude', 'default'), null);
+  assert.equal(resolveConsolidationEffort('zcode', 'enabled'), 'enabled');
+  assert.equal(resolveConsolidationEffort('zcode', 'disabled'), 'disabled');
+  assert.equal(resolveConsolidationEffort('zcode', null), null);
+  assert.equal(resolveConsolidationEffort('antigravity', null), 'low');
+  assert.equal(resolveConsolidationEffort('antigravity', 'high'), 'low');
+
+  await withIsolatedConsolidatorEnv(async ({ projectPath }) => {
+    const memoryManager = createBotMemoryManager({ externalProviders: [] });
+    const runRegistry = createBotRunRegistry();
+    const fixedNow = new Date(2026, 11, 23, 16, 0, 0);
+
+    const bot = botsService.createBot({
+      projectPath,
+      name: '降档测试 Bot',
+      defaultProvider: 'antigravity',
+      defaultEffort: 'high',
+    });
+
+    const capturedEfforts: Array<string | null | undefined> = [];
+    const consolidator = createBotAutoConsolidator({
+      idleDelayMs: 60_000,
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async () => [
+        makeMessage('e1', 'user', '核对 tunnel 配置是否恢复'),
+        makeMessage('e2', 'assistant', '已确认 omlX 隧道恢复正常。'),
+      ],
+      runAgentPrompt: async (req) => {
+        capturedEfforts.push(req.effort);
+        return {
+          provider: req.provider,
+          mode: 'antigravity-oneshot',
+          text: JSON.stringify({
+            skip: false,
+            episodeReason: 'none',
+            episodeSummary: '确认 oMLX 隧道转发恢复正常。',
+            episodeBullets: [],
+            statePatch: null,
+            durableFacts: [],
+            invalidatedRecordIds: [],
+          }),
+        };
+      },
+      now: () => fixedNow,
+    });
+
+    try {
+      const result = await consolidator.triggerImmediate(bot.botId, 'sess-effort-cap', 'clear');
+      assert.equal(result.status, 'skipped');
+      assert.equal(existsSync(getBotEpisodeFilePath(projectPath, formatEpisodeDateKey(fixedNow))), false);
+      assert.equal(botWorkspaceStore.readConsolidationCursor(projectPath, 'sess-effort-cap')?.processedCount, 2);
+      await consolidator.triggerImmediate(bot.botId, 'sess-effort-cap', 'clear');
+      assert.deepEqual(capturedEfforts, ['low']);
+    } finally {
+      consolidator.shutdown();
+      memoryManager.close();
+    }
+  });
+});
+
+test('idle extraction errors defer without advancing cursor for transient retries, then fall back cleanly at the retry ceiling', async () => {
+  await withIsolatedConsolidatorEnv(async ({ projectPath }) => {
+    const memoryManager = createBotMemoryManager({ externalProviders: [] });
+    const runRegistry = createBotRunRegistry();
+    const fixedNow = new Date(2026, 11, 23, 17, 0, 0);
+
+    const bot = botsService.createBot({
+      projectPath,
+      name: '空闲重试 Bot',
+      defaultProvider: 'antigravity',
+    });
+
+    const messages = [
+      makeMessage('r1', 'user', '排查 tunnel。以后巡检默认跳过桌面托管应用。'),
+      makeMessage('r2', 'assistant', '收到，已核对完成。'),
+    ];
+
+    // Part 1: transient failure on attempt 1 keeps cursor at 0, then attempt 2 succeeds with LLM extraction.
+    let transientCalls = 0;
+    const waitIdleResult = async (
+      consolidator: ReturnType<typeof createBotAutoConsolidator>,
+      sessionId: string,
+      results: Array<{ status: string; trigger: string }>,
+    ): Promise<{ status: string; trigger: string }> => {
+      const beforeCount = results.length;
+      consolidator.scheduleIdleConsolidation(bot.botId, sessionId);
+      const deadline = Date.now() + 2_000;
+      while (results.length <= beforeCount && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.ok(results.length > beforeCount, 'idle consolidation did not finish in time');
+      return results[results.length - 1]!;
+    };
+
+    const transientResults: Array<{ status: string; trigger: string }> = [];
+    const transientConsolidator = createBotAutoConsolidator({
+      idleDelayMs: 5,
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async () => messages,
+      runAgentPrompt: async (req) => {
+        transientCalls += 1;
+        if (transientCalls === 1) {
+          throw new Error('simulated transient upstream 503');
+        }
+        return {
+          provider: req.provider,
+          mode: 'antigravity-oneshot',
+          text: JSON.stringify({
+            skip: false,
+            episodeSummary: '完成 tunnel 巡检并沉淀桌面应用巡检规范。',
+            episodeBullets: [],
+            statePatch: null,
+            durableFacts: [{ content: '巡检默认跳过桌面托管应用', category: 'preference', importance: 4, supersedesRecordId: null }],
+            invalidatedRecordIds: [],
+          }),
+        };
+      },
+      now: () => fixedNow,
+      onConsolidated: (res) => {
+        transientResults.push({ status: res.status, trigger: res.trigger });
+      },
+    });
+
+    try {
+      const attempt1 = await waitIdleResult(transientConsolidator, 'sess-idle-recover', transientResults);
+      assert.equal(attempt1.status, 'failed');
+      const cursorAfterFail1 = botWorkspaceStore.readConsolidationCursor(projectPath, 'sess-idle-recover');
+      assert.equal(cursorAfterFail1?.processedCount, 0, 'cursor must not advance on deferred idle failure');
+      assert.equal(cursorAfterFail1?.consecutiveFailures, 1);
+      assert.equal(existsSync(getBotEpisodeFilePath(projectPath, formatEpisodeDateKey(fixedNow))), false);
+
+      const attempt2 = await waitIdleResult(transientConsolidator, 'sess-idle-recover', transientResults);
+      assert.equal(attempt2.status, 'consolidated');
+      const cursorAfterRecover = botWorkspaceStore.readConsolidationCursor(projectPath, 'sess-idle-recover');
+      assert.equal(cursorAfterRecover?.processedCount, 2);
+      assert.equal(cursorAfterRecover?.consecutiveFailures, undefined, 'successful run resets consecutiveFailures');
+      assert.equal(existsSync(getBotEpisodeFilePath(projectPath, formatEpisodeDateKey(fixedNow))), false);
+      assert.match(readFileSync(getBotMemoryFilePath(projectPath), 'utf8'), /巡检默认跳过桌面托管应用/);
+    } finally {
+      transientConsolidator.shutdown();
+    }
+
+    // Part 2: 3 consecutive idle failures hit the ceiling, apply conservative fallback (no raw episode),
+    // and advance the cursor so the session is never wedged permanently.
+    const ceilingResults: Array<{ status: string; trigger: string }> = [];
+    const ceilingConsolidator = createBotAutoConsolidator({
+      idleDelayMs: 5,
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async () => [
+        makeMessage('c1', 'user', '以后发布前务必先执行 typecheck 检查。'),
+        makeMessage('c2', 'assistant', '好的，已记下。'),
+      ],
+      runAgentPrompt: async () => {
+        throw new Error('persistent engine outage');
+      },
+      now: () => fixedNow,
+      onConsolidated: (res) => {
+        ceilingResults.push({ status: res.status, trigger: res.trigger });
+      },
+    });
+
+    try {
+      const fail1 = await waitIdleResult(ceilingConsolidator, 'sess-idle-ceiling', ceilingResults);
+      assert.equal(fail1.status, 'failed');
+      assert.equal(botWorkspaceStore.readConsolidationCursor(projectPath, 'sess-idle-ceiling')?.processedCount, 0);
+      assert.equal(botWorkspaceStore.readConsolidationCursor(projectPath, 'sess-idle-ceiling')?.consecutiveFailures, 1);
+
+      const fail2 = await waitIdleResult(ceilingConsolidator, 'sess-idle-ceiling', ceilingResults);
+      assert.equal(fail2.status, 'failed');
+      assert.equal(botWorkspaceStore.readConsolidationCursor(projectPath, 'sess-idle-ceiling')?.processedCount, 0);
+      assert.equal(botWorkspaceStore.readConsolidationCursor(projectPath, 'sess-idle-ceiling')?.consecutiveFailures, 2);
+
+      const attempt3 = await waitIdleResult(ceilingConsolidator, 'sess-idle-ceiling', ceilingResults);
+      assert.equal(attempt3.status, 'consolidated');
+      const finalCursor = botWorkspaceStore.readConsolidationCursor(projectPath, 'sess-idle-ceiling');
+      assert.equal(finalCursor?.processedCount, 2, 'cursor advances once retry ceiling falls back');
+      assert.equal(finalCursor?.consecutiveFailures, undefined);
+      assert.match(readFileSync(getBotMemoryFilePath(projectPath), 'utf8'), /务必先执行 typecheck 检查/);
+      assert.equal(existsSync(getBotEpisodeFilePath(projectPath, formatEpisodeDateKey(fixedNow))), false);
+    } finally {
+      ceilingConsolidator.shutdown();
+      memoryManager.close();
+    }
+  });
+});
+
+test('parseAgentConsolidationOutput drops low-importance (< 4) durableFacts while keeping high-value ones', () => {
+  const plan = parseAgentConsolidationOutput(
+    JSON.stringify({
+      skip: false,
+      episodeSummary: '盘点了外部旧目录，最终决定放弃导入。',
+      episodeBullets: ['外部旧库有 13 个任务', '用户确认不导入'],
+      statePatch: null,
+      durableFacts: [
+        {
+          content: '外部旧库表结构包含 13 个旧任务。',
+          category: 'observation',
+          importance: 3,
+          supersedesRecordId: null,
+        },
+        {
+          content: '所有常驻服务统一交由 PM2 托管，不手工后台启动。',
+          category: 'decision',
+          importance: 4,
+          supersedesRecordId: null,
+        },
+      ],
+      invalidatedRecordIds: [],
+    }),
+    'idle',
+  );
+
+  assert.ok(plan);
+  assert.equal(plan.episodeSummary, '');
+  assert.equal(plan.episodeBullets, undefined);
+  assert.equal(plan.durableFacts?.length, 1);
+  assert.equal(plan.durableFacts?.[0]?.content, '所有常驻服务统一交由 PM2 托管，不手工后台启动。');
+  assert.equal(plan.durableFacts?.[0]?.importance, 4);
+});
+
+test('BotAutoConsolidator excludes importance < 4 durableFacts from MEMORY.md while preserving episode records', async () => {
+  await withIsolatedConsolidatorEnv(async ({ projectPath }) => {
+    const bot = botsService.createBot({
+      projectPath,
+      name: '记忆门槛测试 Bot',
+      defaultProvider: 'antigravity',
+      defaultModel: 'gemini-helium',
+    });
+    const runRegistry = createBotRunRegistry();
+    const memoryManager = createBotMemoryManager({ externalProviders: [] });
+    const fixedNow = new Date(2026, 11, 23, 19, 45, 0);
+
+    const consolidator = createBotAutoConsolidator({
+      runRegistry,
+      memoryManager,
+      fetchSessionMessages: async () => [
+        makeMessage('m1', 'user', '看一下旧目录，算了不导入了，以后服务统一用 PM2 管。'),
+        makeMessage('m2', 'assistant', '好的，已记下。'),
+      ],
+      extractor: async (): Promise<BotConsolidationPlan> => ({
+        episodeSummary: '确认放弃旧目录导入，并约定服务统一由 PM2 托管。',
+        durableFacts: [
+          {
+            content: '旧目录里有 13 个历史脚本。',
+            category: 'observation',
+            importance: 3,
+          },
+          {
+            content: '常驻服务统一由 PM2 托管。',
+            category: 'decision',
+            importance: 4,
+          },
+        ],
+      }),
+      now: () => fixedNow,
+    });
+
+    try {
+      const result = await consolidator.triggerImmediate(bot.botId, 'sess-importance-gate', 'clear');
+      assert.equal(result.status, 'consolidated');
+      if (result.status === 'consolidated') {
+        assert.equal(result.episodeWritten, true);
+        assert.equal(result.durableFactsWritten, 1);
+      }
+
+      const memoryText = readFileSync(getBotMemoryFilePath(projectPath), 'utf8');
+      assert.doesNotMatch(memoryText, /旧目录里有 13 个历史脚本/);
+      assert.match(memoryText, /常驻服务统一由 PM2 托管/);
+
+      const episodeText = readFileSync(getBotEpisodeFilePath(projectPath, formatEpisodeDateKey(fixedNow)), 'utf8');
+      assert.match(episodeText, /确认放弃旧目录导入/);
+    } finally {
+      consolidator.shutdown();
+      memoryManager.close();
+    }
+  });
+});
+
+test('invalid consolidation settings warn without printing the stored payload', async (t) => {
+  await withIsolatedConsolidatorEnv(async () => {
+    const warn = t.mock.method(console, 'warn', () => {});
+    appConfigDb.set('bot_consolidation_settings', 'malformed-payload');
+    assert.equal(getBotConsolidationSettingsView().mode, 'bot_default');
+    assert.match(JSON.stringify(warn.mock.calls), /Invalid settings JSON/);
+    assert.doesNotMatch(JSON.stringify(warn.mock.calls), /malformed-payload/);
+  });
+});
+
+test('bot consolidation settings service persists custom engine override, validates provider, and resets to bot_default', async () => {
+  await withIsolatedConsolidatorEnv(async () => {
+    assert.deepEqual(getBotConsolidationSettingsView(), {
+      mode: 'bot_default',
+      provider: null,
+      model: null,
+      effort: null,
+    });
+
+    assert.throws(
+      () => updateBotConsolidationSettings({ mode: 'custom', provider: null }),
+      (error: unknown) => (error as { code?: string }).code === 'INVALID_BOT_CONSOLIDATION_SETTINGS',
+    );
+
+    const saved = updateBotConsolidationSettings({
+      mode: 'custom',
+      provider: 'codex',
+      model: 'gpt-5.4-mini',
+      effort: 'medium',
+    });
+    assert.deepEqual(saved, {
+      mode: 'custom',
+      provider: 'codex',
+      model: 'gpt-5.4-mini',
+      effort: 'medium',
+    });
+    assert.deepEqual(getBotConsolidationSettingsView(), saved);
+
+    const reset = resetBotConsolidationSettings();
+    assert.deepEqual(reset, {
+      mode: 'bot_default',
+      provider: null,
+      model: null,
+      effort: null,
+    });
+    assert.deepEqual(getBotConsolidationSettingsView(), reset);
+  });
+});
+
+test('createAgentConsolidationExtractor honors custom global engine override and omits sourceSessionId across providers', async () => {
+  await withIsolatedConsolidatorEnv(async ({ projectPath }) => {
+    const bot = botsService.createBot({
+      projectPath,
+      name: '跨引擎整理测试 Bot',
+      defaultProvider: 'antigravity',
+      defaultModel: 'gemini-helium',
+      defaultEffort: 'high',
+    });
+
+    const capturedRequests: Array<{
+      provider: string;
+      model?: string | null;
+      effort?: string | null;
+      sourceSessionId?: string;
+    }> = [];
+
+    const extractor = createAgentConsolidationExtractor({
+      getConsolidationSettings: () => ({
+        mode: 'custom',
+        provider: 'codex',
+        model: 'gpt-5.4-mini',
+        effort: 'medium',
+      }),
+      runPrompt: async (req) => {
+        capturedRequests.push({
+          provider: req.provider,
+          model: req.model,
+          effort: req.effort,
+          sourceSessionId: req.sourceSessionId,
+        });
+        return {
+          text: JSON.stringify({
+            skip: false,
+            episodeReason: 'unfinished_task',
+            episodeSummary: '等待下一次跨引擎验证。',
+            episodeBullets: [],
+            statePatch: null,
+            durableFacts: [],
+            invalidatedRecordIds: [],
+          }),
+          provider: 'codex',
+          mode: 'codex-auxiliary-resident',
+        };
+      },
+    });
+
+    const plan = await extractor(
+      {
+        bot,
+        sessionId: 'app-sess-agy-1',
+        trigger: 'idle',
+        messages: [
+          makeMessage('u1', 'user', '确认发版流程'),
+          makeMessage('a1', 'assistant', '已确认发版流程。'),
+        ],
+        alreadyPatchedStateInDelta: false,
+      },
+      new AbortController().signal,
+    );
+
+    assert.ok(plan);
+    assert.equal(capturedRequests.length, 1);
+    assert.deepEqual(capturedRequests[0], {
+      provider: 'codex',
+      model: 'gpt-5.4-mini',
+      effort: 'medium',
+      sourceSessionId: undefined,
+    });
+  });
+});
+
+test('automatic episodes require explicit unfinished work even when the agent returns a summary', () => {
+  for (const episodeReason of [undefined, 'none']) {
+    const output = {
+      skip: false,
+      episodeReason,
+      episodeSummary: '核实了智能审批文档，一次性查询，无决策、无后续跟进。',
+      episodeBullets: ['列出反模式和待验证项'],
+    };
+    assert.equal(parseAgentConsolidationOutput(JSON.stringify(output), 'idle'), null);
+  }
+  assert.equal(parseAgentConsolidationOutput(JSON.stringify({
+    episodeReason: 'pending_decision', episodeSummary: '等待用户选择迁移窗口。',
+  }), 'idle')?.episodeSummary, '等待用户选择迁移窗口。');
+});
+
+test('empty summary preserves independent updates and drops orphan bullets', () => {
+  const parse = (patch: object) => parseAgentConsolidationOutput(JSON.stringify({
+    skip: false, episodeReason: 'none', episodeSummary: '', episodeBullets: ['查询结束'], ...patch,
+  }), 'clear', new Set(['old']));
+  assert.deepEqual(parse({ statePatch: { blockers: [] } }), {
+    episodeSummary: '', statePatch: { blockers: [] },
+  });
+  assert.deepEqual(parse({ invalidatedRecordIds: ['old', 'unknown'] }), {
+    episodeSummary: '', invalidatedRecordIds: ['old'],
+  });
+  const facts = [{ content: '默认用中文回答', importance: 5 }];
+  assert.equal(parse({ durableFacts: facts })?.durableFacts?.length, 1);
+  assert.equal(parse({ durableFacts: [{ content: '查询完毕' }] }), null);
+  assert.equal(parse({ skip: true, durableFacts: facts }), null);
+});

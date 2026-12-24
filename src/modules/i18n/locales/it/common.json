@@ -248,12 +248,13 @@
   },
   "versionUpdate": {
     "title": "Aggiornamento disponibile",
+    "upToDate": "Stai usando la versione più recente",
     "buttons": {
       "close": "Chiudi",
       "later": "Più tardi"
     },
     "ariaLabels": {
-      "closeModal": "Chiudi finestra aggiornamento versione",
+      "closeModal": "Chiudi",
       "showSidebar": "Mostra barra laterale",
       "settings": "Impostazioni",
       "updateAvailable": "Aggiornamento disponibile",

@@ -6,7 +6,6 @@ import type {
   BotCoordinatorProvider,
   BotRow,
   BotStatus,
-  BotStorageCleanupRow,
 } from '@/shared/types.js';
 import { normalizeProjectPath } from '@/shared/utils.js';
 
@@ -94,7 +93,7 @@ export const botsDb = {
       input.defaultProvider ?? 'zcode',
       input.defaultModel ?? null,
       input.defaultEffort ?? null,
-      input.permissionMode ?? 'default',
+      input.permissionMode ?? 'acceptEdits',
       input.soulPrompt ?? '',
       input.workingStateJson ?? '{"activeGoals":[],"blockers":[],"nextWakeupNote":""}',
     );
@@ -120,18 +119,30 @@ export const botsDb = {
     return normalizeBotRow(row ?? null);
   },
 
-  listByProjectPath(projectPath: string, options: { includeArchived?: boolean } = {}): BotRow[] {
+  /**
+   * Returns the Bot bound to `projectPath` (enforcing the 1-workspace ↔ 1-Bot invariant).
+   */
+  getByProjectPath(projectPath: string, options: { includeArchived?: boolean } = {}): BotRow | null {
     const normalizedProjectPath = normalizeProjectPath(projectPath);
     const whereStatus = options.includeArchived ? '' : "AND status <> 'archived'";
-    const rows = getConnection()
+    const row = getConnection()
       .prepare(
         `SELECT ${BOT_COLUMNS}
          FROM bots
-         WHERE project_path = ? ${whereStatus}
-         ORDER BY created_at ASC, rowid ASC`,
+         WHERE project_path = ? ${whereStatus}`,
       )
-      .all(normalizedProjectPath) as BotRow[];
-    return rows.map((row) => normalizeBotRow(row));
+      .get(normalizedProjectPath) as BotRow | undefined;
+    return normalizeBotRow(row ?? null);
+  },
+
+  listByProjectPath(projectPath: string, options: { includeArchived?: boolean } = {}): BotRow[] {
+    const bot = this.getByProjectPath(projectPath, options);
+    return bot ? [bot] : [];
+  },
+
+  /** Creation must check aliases even when the Bot or its parent project is archived. */
+  listBoundWorkspacePaths(): string[] {
+    return getConnection().prepare('SELECT project_path FROM bots').pluck().all() as string[];
   },
 
   /**
@@ -204,6 +215,92 @@ export const botsDb = {
       return null;
     }
     return this.getById(botId);
+  },
+
+  /**
+   * Conditionally updates `working_state_json` only when the persisted value still equals
+   * `expectedWorkingStateJson` (compare-and-swap), preventing background consolidation from
+   * clobbering concurrent foreground workbench edits.
+   */
+  compareAndSwapWorkingStateJson(
+    botId: string,
+    expectedWorkingStateJson: string,
+    nextWorkingStateJson: string,
+  ): BotRow | null {
+    const db = getConnection();
+    const result = db
+      .prepare(
+        `UPDATE bots
+         SET working_state_json = ?, updated_at = CURRENT_TIMESTAMP
+         WHERE bot_id = ? AND working_state_json = ?`,
+      )
+      .run(nextWorkingStateJson, botId, expectedWorkingStateJson);
+
+    if (result.changes === 0) {
+      return null;
+    }
+    return this.getById(botId);
+  },
+
+  /**
+   * Deletes one `bots` row by `bot_id` (used to roll back failed `createBot` workspace initialization).
+   */
+  deleteById(botId: string): boolean {
+    const result = getConnection()
+      .prepare('DELETE FROM bots WHERE bot_id = ?')
+      .run(botId);
+    return result.changes > 0;
+  },
+
+  /**
+   * Atomically deletes a single `archived` Bot in one SQLite transaction:
+   * - Refuses active Bots (`status: 'not_archived'`) so deletion is strictly a two-step flow;
+   * - Unbinds historical `sessions` (`bot_id = NULL, bot_l0_snapshot = NULL`) so chats remain intact;
+   * - Deletes bound `scheduled_jobs` (cascading `scheduled_job_runs`) and removes the `bots` row
+   *   so the workspace `project_path` is immediately freed for future Bots.
+   */
+  deleteArchivedBot(botId: string):
+    | { status: 'not_found' }
+    | { status: 'not_archived'; bot: BotRow }
+    | { status: 'deleted'; bot: BotRow; unboundSessionIds: string[]; deletedJobCount: number } {
+    const db = getConnection();
+
+    return db.transaction(() => {
+      const existing = db
+        .prepare(`SELECT ${BOT_COLUMNS} FROM bots WHERE bot_id = ?`)
+        .get(botId) as BotRow | undefined;
+      if (!existing) {
+        return { status: 'not_found' as const };
+      }
+      const normalizedBot = normalizeBotRow(existing);
+      if (normalizedBot.status !== 'archived') {
+        return { status: 'not_archived' as const, bot: normalizedBot };
+      }
+
+      const boundSessions = db
+        .prepare('SELECT session_id FROM sessions WHERE bot_id = ?')
+        .all(botId) as Array<{ session_id: string }>;
+      const unboundSessionIds = boundSessions.map((row) => row.session_id);
+
+      db.prepare(
+        `UPDATE sessions
+         SET bot_id = NULL, bot_l0_snapshot = NULL, updated_at = CURRENT_TIMESTAMP
+         WHERE bot_id = ?`,
+      ).run(botId);
+
+      const deletedJobs = db
+        .prepare('DELETE FROM scheduled_jobs WHERE bot_id = ?')
+        .run(botId);
+
+      db.prepare('DELETE FROM bots WHERE bot_id = ?').run(botId);
+
+      return {
+        status: 'deleted' as const,
+        bot: normalizedBot,
+        unboundSessionIds,
+        deletedJobCount: deletedJobs.changes,
+      };
+    })();
   },
 
   /**
@@ -340,9 +437,8 @@ export const botsDb = {
   },
 
   /**
-   * Atomically prepares a project force-delete before the project row is removed:
-   * persists every Bot id into `bot_storage_cleanup_queue` (so disk cleanup can be
-   * retried idempotently after I/O failures or restarts) and deletes bound scheduled jobs.
+   * Atomically prepares a project force-delete before the project row is removed
+   * by deleting all `scheduled_jobs` bound to any Bot under `projectPath`.
    */
   prepareProjectForceDelete(
     projectPath: string,
@@ -359,17 +455,6 @@ export const botsDb = {
         return { botIds: [], deletedJobCount: 0 };
       }
 
-      const enqueueCleanup = db.prepare(
-        `INSERT INTO bot_storage_cleanup_queue (bot_id, project_path, last_error)
-         VALUES (?, ?, NULL)
-         ON CONFLICT(bot_id) DO UPDATE SET
-           project_path = excluded.project_path,
-           updated_at = CURRENT_TIMESTAMP`,
-      );
-      for (const botId of botIds) {
-        enqueueCleanup.run(botId, normalizedProjectPath);
-      }
-
       const placeholders = botIds.map(() => '?').join(', ');
       const deleted = db
         .prepare(`DELETE FROM scheduled_jobs WHERE bot_id IN (${placeholders})`)
@@ -377,39 +462,5 @@ export const botsDb = {
 
       return { botIds, deletedJobCount: deleted.changes };
     })();
-  },
-
-  /** Lists Bot disk directories still waiting to be purged after project force-delete. */
-  listPendingStorageCleanups(): BotStorageCleanupRow[] {
-    const rows = getConnection()
-      .prepare(
-        `SELECT bot_id, project_path, last_error, created_at, updated_at
-         FROM bot_storage_cleanup_queue
-         ORDER BY created_at ASC, rowid ASC`,
-      )
-      .all() as BotStorageCleanupRow[];
-    return rows.map((row) => ({
-      ...row,
-      created_at: normalizeTimestamp(row.created_at),
-      updated_at: normalizeTimestamp(row.updated_at),
-    }));
-  },
-
-  /** Removes a Bot from the pending disk cleanup queue after its directory is purged. */
-  markStorageCleanupCompleted(botId: string): void {
-    getConnection()
-      .prepare('DELETE FROM bot_storage_cleanup_queue WHERE bot_id = ?')
-      .run(botId);
-  },
-
-  /** Records the latest I/O error for a pending disk cleanup so operators/startup can retry it. */
-  recordStorageCleanupFailure(botId: string, errorMessage: string): void {
-    getConnection()
-      .prepare(
-        `UPDATE bot_storage_cleanup_queue
-         SET last_error = ?, updated_at = CURRENT_TIMESTAMP
-         WHERE bot_id = ?`,
-      )
-      .run(errorMessage.slice(0, 500), botId);
   },
 };

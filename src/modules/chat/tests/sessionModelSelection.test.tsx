@@ -1,16 +1,38 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
-import { beforeEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
+import { resetUserPreferences, writeUserPreference } from '@/shared/userSettings';
 import { useChatProviderState } from '@/modules/chat/hooks/useChatProviderState';
 
 const save = vi.hoisted(() => vi.fn());
+const savePermissionMode = vi.hoisted(() => vi.fn(async () => new Response(null, { status: 200 })));
 vi.mock('@/shared/hooks/useProviderCapabilities', () => ({
   useProviderCapabilitiesMap: () => ({ capabilities: {} }),
 }));
 vi.mock('@/shared/api', () => ({
-  api: { providers: { setSessionActiveModel: save } },
+  api: {
+    providers: {
+      setSessionActiveModel: save,
+      setSessionActivePermissionMode: savePermissionMode,
+    },
+    user: {
+      savePreferences: vi.fn(async () => new Response(null, { status: 204 })),
+    },
+  },
   authenticatedFetch: async (url: string) => {
     if (url.endsWith('/active-model')) {
+      if (url.includes('/bot-default/')) {
+        return Response.json({
+          success: true,
+          data: { model: 'original', permissionMode: 'default' },
+        });
+      }
+      if (url.includes('/bot-accept/')) {
+        return Response.json({
+          success: true,
+          data: { model: 'original', permissionMode: 'acceptEdits' },
+        });
+      }
       return Response.json({ success: true, data: { model: url.includes('/two/') ? 'other' : 'original' } });
     }
     if (url.endsWith('/active-effort')) return Response.json({ success: true, data: { effort: 'high' } });
@@ -23,7 +45,13 @@ vi.mock('@/shared/api', () => ({
 
 beforeEach(() => {
   localStorage.clear();
+  resetUserPreferences();
   save.mockReset();
+  savePermissionMode.mockClear();
+});
+
+afterEach(() => {
+  resetUserPreferences();
 });
 
 async function startSelection() {
@@ -91,4 +119,42 @@ test('a failed earlier request does not cancel or flag the latest successful pic
   expect(result.current.currentProviderModel).toBe('last');
   expect(result.current.modelSaveFailed).toBe(false);
   expect(localStorage.getItem('claude-model')).toBe('last');
+});
+
+test('Bot sessions inherit server permissionMode instead of leaking global provider bypassPermissions, and composer switches persist to server', async () => {
+  // Set the real production preference store key (`claudePermissions.permissionMode`) to bypassPermissions.
+  writeUserPreference('claudePermissions', { permissionMode: 'bypassPermissions' });
+
+  // Control check: a regular non-Bot session with no local override DOES inherit the global preference.
+  const regularView = renderHook(() => useChatProviderState({
+    selectedSession: { id: 'one', __provider: 'claude' },
+    selectedProject: null,
+  }));
+  expect(regularView.result.current.permissionMode).toBe('bypassPermissions');
+  regularView.unmount();
+
+  const { result, rerender } = renderHook(
+    (id: string) => useChatProviderState({
+      selectedSession: { id, __provider: 'claude', botId: 'bot-1' },
+      selectedProject: null,
+    }),
+    { initialProps: 'bot-default' },
+  );
+
+  // Immediately fail-safe to default before /active-model settles (never leaks global bypassPermissions).
+  expect(result.current.permissionMode).toBe('default');
+  await waitFor(() => expect(result.current.currentProviderModel).toBe('original'));
+  expect(result.current.permissionMode).toBe('default');
+
+  // Switching to a Bot session whose server-stored permissionMode is acceptEdits restores it cleanly.
+  rerender('bot-accept');
+  await waitFor(() => expect(result.current.permissionMode).toBe('acceptEdits'));
+
+  // Explicit user switch in the composer persists locally AND syncs to the server immediately.
+  act(() => {
+    result.current.selectPermissionMode('bypassPermissions');
+  });
+  expect(result.current.permissionMode).toBe('bypassPermissions');
+  expect(localStorage.getItem('permissionMode-bot-accept')).toBe('bypassPermissions');
+  expect(savePermissionMode).toHaveBeenCalledWith('claude', 'bot-accept', 'bypassPermissions');
 });

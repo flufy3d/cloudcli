@@ -251,26 +251,19 @@
   },
   "versionUpdate": {
     "title": "Güncelleme Mevcut",
+    "upToDate": "En son sürümü kullanıyorsunuz",
     "buttons": {
       "close": "Kapat",
       "later": "Daha Sonra"
     },
     "ariaLabels": {
-      "closeModal": "Sürüm yükseltme modalını kapat",
+      "closeModal": "Kapat",
       "showSidebar": "Kenar çubuğunu göster",
       "settings": "Ayarlar",
       "updateAvailable": "Güncelleme mevcut",
       "closeSidebar": "Kenar çubuğunu kapat",
       "resizeSidebar": "Kenar çubuğunu yeniden boyutlandır"
-    },
-    "startingUpdate": "Güncelleme başlatılıyor...",
-    "updateStartedRestarting": "Güncelleme başladı. Sunucu, güncellemeyi uygulamak için yeniden başlıyor gibi görünüyor.",
-    "unexpectedResponse": "Güncelleme beklenmeyen bir yanıt döndürdü (HTTP {{status}}). Aşağıdaki komutla elle güncelleyin.",
-    "connectionInterrupted": "Sunucuyla bağlantı kesildi — büyük olasılıkla güncellemeyi uygulamak için yeniden başlıyor.",
-    "unknownError": "Bilinmeyen hata",
-    "refreshNow": "Pencere şimdi yenileniyor...",
-    "refreshIn_one": "Pencere {{count}} saniye içinde yenilenecek. Güncelleme uygulanmazsa ortamı YENİDEN BAŞLATIN.",
-    "refreshIn_other": "Pencere {{count}} saniye içinde yenilenecek. Güncelleme uygulanmazsa ortamı YENİDEN BAŞLATIN."
+    }
   },
   "commandPalette": {
     "title": "Komut paleti",

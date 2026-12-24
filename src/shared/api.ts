@@ -1,4 +1,9 @@
-import type { SignedMediaRequest, PathExistenceRequest } from '@/shared/types';
+import type {
+  PathExistenceRequest,
+  ScheduledJobCreatePayload,
+  ScheduledJobUpdatePayload,
+  SignedMediaRequest,
+} from '@/shared/types';
 import {
   expireAuthSession,
   getStoredAuthToken,
@@ -8,6 +13,26 @@ import { collectStoredOutputAssets, IS_PLATFORM } from '@/shared/utils';
 import { readVoiceConfig, voiceConfigHeaders } from '@/shared/voiceConfig';
 
 export { expireAuthSession, isAuthTokenExpired, TOKEN_EXPIRY_SKEW_MS } from '@/shared/authToken';
+
+type ApiEnvelope<T> = {
+  success?: boolean;
+  data?: T;
+  error?: { message?: string };
+};
+
+/** Settings uses this to unwrap Bot API responses and report server errors. */
+export async function readApiPayload<T>(response: Response, fallbackMessage: string): Promise<T> {
+  let payload: ApiEnvelope<T> | null;
+  try {
+    payload = await response.json();
+  } catch (cause) {
+    throw Object.assign(new Error(fallbackMessage), { cause });
+  }
+  if (!response.ok || !payload || payload.success === false || !payload.data) {
+    throw new Error(payload?.error?.message || fallbackMessage);
+  }
+  return payload.data;
+}
 
 // Headers are a plain record rather than the full `HeadersInit` union so the
 // defaults below can be merged with a caller's headers by spreading.
@@ -397,36 +422,8 @@ export const api = {
   scheduledJobs: {
     list: (filter: { projectPath?: string; sessionId?: string; botId?: string } = {}) =>
       get(`/api/scheduled-jobs${query({ projectPath: filter.projectPath, sessionId: filter.sessionId, botId: filter.botId })}`),
-    create: (body: {
-      name: string;
-      prompt: string;
-      sessionMode: 'reuse' | 'new';
-      sessionId?: string;
-      botId?: string;
-      /** Reuse jobs only; omitted or null never rotates. */
-      rotateAfterDays?: number | null;
-      provider?: string;
-      projectPath?: string;
-      options?: unknown;
-      cronExpression?: string;
-      /** ISO instant for a one-off task; mutually exclusive with cronExpression. */
-      runAt?: string;
-      timezone: string;
-    }) => post('/api/scheduled-jobs', body),
-    update: (id: string, body: {
-      name?: string;
-      prompt?: string;
-      options?: unknown;
-      cronExpression?: string;
-      timezone?: string;
-      /** ISO instant to re-arm as a one-off; null returns the job to its cron. */
-      runAt?: string | null;
-      sessionMode?: 'reuse' | 'new';
-      sessionId?: string;
-      /** Reuse jobs only; null turns rotation off. */
-      rotateAfterDays?: number | null;
-      enabled?: boolean;
-    }) => patch(`/api/scheduled-jobs/${encodeURIComponent(id)}`, body),
+    create: (body: ScheduledJobCreatePayload) => post('/api/scheduled-jobs', body),
+    update: (id: string, body: ScheduledJobUpdatePayload) => patch(`/api/scheduled-jobs/${encodeURIComponent(id)}`, body),
     remove: (id: string) => del(`/api/scheduled-jobs/${encodeURIComponent(id)}`),
     runNow: (id: string) => post(`/api/scheduled-jobs/${encodeURIComponent(id)}/run`),
     runs: (id: string) => get(`/api/scheduled-jobs/${encodeURIComponent(id)}/runs`),
@@ -440,6 +437,8 @@ export const api = {
 
   // Multi-instance Bots control plane & per-Bot memory ledger (`/api/bots`)
   bots: {
+    followups: (botId: string, body: Record<string, unknown>) =>
+      post(`/api/bots/${encodeURIComponent(botId)}/followups`, body),
     list: (filter: { projectPath?: string; includeArchived?: boolean } = {}, options: ApiRequestOptions = {}) =>
       get(
         `/api/bots${query({
@@ -460,6 +459,12 @@ export const api = {
       post(`/api/bots/${encodeURIComponent(botId)}/resume`),
     archive: (botId: string) =>
       post(`/api/bots/${encodeURIComponent(botId)}/archive`),
+    delete: (botId: string, options: { cleanWorkspaceMeta?: boolean } = {}) =>
+      del(
+        `/api/bots/${encodeURIComponent(botId)}${query({
+          cleanWorkspaceMeta: options.cleanWorkspaceMeta ? 'true' : undefined,
+        })}`,
+      ),
     openSession: (botId: string, body: { reuseLatest?: boolean; initialMessage?: string } = {}) =>
       post(`/api/bots/${encodeURIComponent(botId)}/sessions`, body),
     listMemory: (
@@ -492,6 +497,58 @@ export const api = {
       ),
     rebuildMemory: (botId: string) =>
       post(`/api/bots/${encodeURIComponent(botId)}/memory/rebuild`),
+    getEmbeddingSettings: (options: ApiRequestOptions = {}) =>
+      get('/api/bots/settings/embedding', options),
+    updateEmbeddingSettings: (body: Record<string, unknown>) =>
+      put('/api/bots/settings/embedding', body),
+    resetEmbeddingSettings: () =>
+      del('/api/bots/settings/embedding'),
+    testEmbeddingSettings: (body: Record<string, unknown>) =>
+      post('/api/bots/settings/embedding/test', body),
+    fetchEmbeddingModels: (body: Record<string, unknown>) =>
+      post('/api/bots/settings/embedding/models', body),
+    getConsolidationSettings: (options: ApiRequestOptions = {}) =>
+      get('/api/bots/settings/consolidation', options),
+    updateConsolidationSettings: (body: Record<string, unknown>) =>
+      put('/api/bots/settings/consolidation', body),
+    resetConsolidationSettings: () =>
+      del('/api/bots/settings/consolidation'),
+  },
+
+  // Bot IM Channels management (`/api/im-channels`)
+  imChannels: {
+    health: (options: ApiRequestOptions = {}) =>
+      get('/api/im-channels/health', options),
+    listByBot: (botId: string, options: ApiRequestOptions = {}) =>
+      get(`/api/im-channels/bots/${encodeURIComponent(botId)}/connections`, options),
+    create: (botId: string, body: Record<string, unknown>) =>
+      post(`/api/im-channels/bots/${encodeURIComponent(botId)}/connections`, body),
+    update: (connectionId: string, body: Record<string, unknown>) =>
+      patch(`/api/im-channels/connections/${encodeURIComponent(connectionId)}`, body),
+    delete: (connectionId: string) =>
+      del(`/api/im-channels/connections/${encodeURIComponent(connectionId)}`),
+    testConnection: (connectionId: string) =>
+      post(`/api/im-channels/connections/${encodeURIComponent(connectionId)}/test`),
+    testDraft: (body: Record<string, unknown>) =>
+      post('/api/im-channels/test-draft', body),
+    listBindings: (connectionId: string, options: ApiRequestOptions = {}) =>
+      get(`/api/im-channels/connections/${encodeURIComponent(connectionId)}/bindings`, options),
+    createBinding: (connectionId: string, body: Record<string, unknown>) =>
+      post(`/api/im-channels/connections/${encodeURIComponent(connectionId)}/bindings`, body),
+    deleteBinding: (connectionId: string, bindingId: string) =>
+      del(`/api/im-channels/connections/${encodeURIComponent(connectionId)}/bindings/${encodeURIComponent(bindingId)}`),
+    listConversations: (connectionId: string, options: ApiRequestOptions = {}) =>
+      get(`/api/im-channels/connections/${encodeURIComponent(connectionId)}/conversations`, options),
+    resetConversation: (connectionId: string, conversationId: string) =>
+      post(`/api/im-channels/connections/${encodeURIComponent(connectionId)}/conversations/${encodeURIComponent(conversationId)}/reset`),
+    listInbox: (connectionId: string, limit = 30, options: ApiRequestOptions = {}) =>
+      get(`/api/im-channels/connections/${encodeURIComponent(connectionId)}/inbox${query({ limit })}`, options),
+    listIssues: (connectionId: string, limit = 30, options: ApiRequestOptions = {}) =>
+      get(`/api/im-channels/connections/${encodeURIComponent(connectionId)}/issues${query({ limit })}`, options),
+    acknowledgeInboxIssue: (connectionId: string, inboxId: string) =>
+      post(`/api/im-channels/connections/${encodeURIComponent(connectionId)}/inbox/${encodeURIComponent(inboxId)}/acknowledge`),
+    acknowledgeOutboxIssue: (connectionId: string, outboxId: string) =>
+      post(`/api/im-channels/connections/${encodeURIComponent(connectionId)}/outbox/${encodeURIComponent(outboxId)}/acknowledge`),
   },
 
   // Workspace file tree

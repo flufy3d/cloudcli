@@ -1,4 +1,5 @@
 export {
+  deliverFollowup,
   // Used by notification tests and delivery workflows to create channel payloads.
   buildNotificationPayload,
   // Used by provider runtimes and Settings to create normalized notification events.
@@ -13,6 +14,8 @@ export {
   notifyBackgroundWorkCompleted,
   // Used by the chat gateway to report an approval card from any engine.
   notifyPermissionRequired,
+  // Used by the chat gateway to report a mid-turn question row (Codex's request_user_input_async) from any engine.
+  notifyAsyncQuestion,
 } from '@/modules/notifications/services/notification-orchestrator.service.js';
 // The event type settings re-publishes through its boundary.
 export type { NotificationEvent } from '@/modules/notifications/services/notification-orchestrator.service.js';

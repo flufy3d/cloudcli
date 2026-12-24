@@ -801,21 +801,6 @@ export function createExecutionKernel(dependencies: KernelDependencies) {
         if (shouldRunPostCreate) {
           const commands = readWorktreePostCreateCommands(task.project_path);
           const scriptRoot = path.join(created.worktreePath, path.relative(repositoryRoot, realpathSync(task.project_path)));
-          let scriptApproved = false;
-          if (commands.length && !active.cancelRequested && taskPermission(task) !== 'bypassPermissions') {
-            executionsDb.updateRun(runId, { state: 'waiting_approval' });
-            task = executionsDb.updateTask(taskId, { state: 'waiting_approval' })!;
-            try {
-              await requestApproval(task, 'postCreate', JSON.stringify({ cwd: scriptRoot, commands }), remaining());
-              scriptApproved = true;
-            } catch (error) {
-              await rollback();
-              await finalize({ state: active.cancelRequested ? 'cancelled' : 'failed', stopConfirmed: true, error: String(error) });
-              return;
-            }
-            executionsDb.updateRun(runId, { state: 'preparing' });
-            task = executionsDb.updateTask(taskId, { state: 'preparing' })!;
-          }
           for (const command of commands) {
             if (active.cancelRequested) {
               await rollback();
@@ -823,7 +808,7 @@ export function createExecutionKernel(dependencies: KernelDependencies) {
               return;
             }
             await verifyTask(task);
-            if ((!scriptApproved && taskPermission(task) !== 'bypassPermissions') || !getExecutionSettings().allowWorktreePostCreate || realpathSync(scriptRoot) !== scriptRoot ||
+            if (!getExecutionSettings().allowWorktreePostCreate || realpathSync(scriptRoot) !== scriptRoot ||
               JSON.stringify(commands) !== JSON.stringify(readWorktreePostCreateCommands(projectPath))) {
               throw new AppError('初始化授权或脚本已更改', { code: 'POST_CREATE_CHANGED', statusCode: 409 });
             }
@@ -1042,7 +1027,7 @@ export function createExecutionKernel(dependencies: KernelDependencies) {
         requested: rawInput.permissionMode,
         coordinatorPermissionMode: caller.coordinatorPermissionMode,
       })
-      : (rawInput.permissionMode ?? 'default');
+      : (rawInput.permissionMode ?? 'acceptEdits');
 
     const notifyMode: ExecutionNotifyMode = rawInput.notifyMode ?? (
       caller.callerType === 'session'
@@ -1388,7 +1373,12 @@ export function createExecutionKernel(dependencies: KernelDependencies) {
   };
 
   /** Hook injected into `chat-websocket.service.ts` to take over manual chat turns inside worker sessions. */
-  const beforeInteractiveSend = async (workerSessionId: string, prompt: string, cancel?: () => Promise<boolean>): Promise<ManualChatLease | null> => {
+  const beforeInteractiveSend = async (
+    workerSessionId: string,
+    prompt: string,
+    cancel?: () => Promise<boolean>,
+    requestedPermissionMode?: string,
+  ): Promise<ManualChatLease | null> => {
     initialize();
     const initial = executionsDb.getTaskByWorkerSessionId(workerSessionId);
     if (!initial) return null;
@@ -1412,7 +1402,12 @@ export function createExecutionKernel(dependencies: KernelDependencies) {
       }
       requireEnabled();
       await verifyTask(task);
-      const permissionMode = taskPermission(task);
+      const parsedRequested = requestedPermissionMode !== undefined
+        ? permissionModeSchema.safeParse(requestedPermissionMode)
+        : null;
+      const permissionMode = parsedRequested?.success
+        ? parsedRequested.data
+        : taskPermission(task);
       sessionsDb.setSessionPermissionMode(workerSessionId, permissionMode);
 
       const runId = randomUUID();

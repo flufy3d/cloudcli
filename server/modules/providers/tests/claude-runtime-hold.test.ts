@@ -940,6 +940,11 @@ const titledAs: Array<[string, string, string | null]> = [
   ['leading whitespace does not hide a command', '  /compact ', null],
   ['a short path that is no command is kept as typed', '/tmp 里面的日志怎么清', '/tmp 里面的日志怎么清'],
   ['an absolute path is kept as typed', '/Users/me/docs/ 看看这里的文档', '/Users/me/docs/ 看看这里的文档'],
+  [
+    'a Bot context envelope is stripped before requesting an engine title',
+    '[CloudCLI Bot Context botId=bot-1 botName=Bot mode=interactive]\nShort-Term Workbench:\nActive Goals: G1\n[/CloudCLI Bot Context]\n\n排查首轮记忆快照',
+    '排查首轮记忆快照',
+  ],
 ];
 
 for (const [name, prompt, expected] of titledAs) {
@@ -1345,6 +1350,25 @@ test('turning on bypass permissions waits for background work before starting a 
     processes[1].end();
     await second.done;
   });
+});
+
+test('downgrading from a bypass-launched held process refuses reuse and starts a fresh process', async () => {
+  await withRun(async ({ script, nextTurn, processes }) => {
+    await holdForBackgroundBash(script);
+    const downgradeOptions = { permissionMode: 'default' };
+    await assert.rejects(nextTurn('im clamped turn', downgradeOptions).done, { code: 'PROVIDER_INPUT_DEFERRED' });
+    script.emit(taskNotification('b1', 'toolu_bg', 'completed'));
+    script.emit(result());
+    await script.drain();
+    const second = nextTurn('im clamped turn', downgradeOptions);
+    await until(() => processes.length >= 2);
+    assert.equal(processes.length, 2);
+    assert.deepEqual(script.switches, [], 'bypass-launched process must not be downgraded in-place');
+    processes[1].emit(init());
+    processes[1].emit(result());
+    processes[1].end();
+    await second.done;
+  }, { permissionMode: 'bypassPermissions' });
 });
 
 test('a held process outlasts 23h59m of silence and is let go after 24 hours', async (t) => {

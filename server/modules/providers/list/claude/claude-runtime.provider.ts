@@ -27,6 +27,7 @@ import {
   buildClaudeUserContent,
   normalizeImageDescriptors
 } from '@/shared/image-attachments.js';
+import { stripBotContextEnvelopeText } from '@/shared/bot-context-envelope.js';
 import {
   CLAUDE_PREDEFINED_MODELS,
   CLAUDE_ULTRACODE_EFFORT
@@ -50,7 +51,7 @@ import {
 import type { ClaudeContextWindowSources } from '@/modules/providers/services/claude-usage.js';
 
 export { createContextWindowCapture } from '@/modules/providers/services/claude-context-window.js';
-import { AppError, canonicalClaudeSubagentToolName, createCompleteMessage, createNormalizedMessage, readObjectRecord, resolveModelEffort } from '@/shared/utils.js';
+import { AppError, canonicalClaudeSubagentToolName, createCompleteMessage, createNormalizedMessage, isAutoApprovedManagedMcpTool, readObjectRecord, resolveModelEffort } from '@/shared/utils.js';
 import type {
   ActiveBackgroundTask,
   AnyRecord,
@@ -1355,13 +1356,14 @@ async function buildPromptMessages(command: string, images: unknown, files: unkn
  */
 function sessionTitleSource(command: unknown, slashCommands: Set<string>): string | null {
   if (typeof command !== 'string') return null;
-  const text = command.trimStart();
-  if (!text.startsWith('/')) return command.trim() || null;
+  const text = stripBotContextEnvelopeText(command).trimStart();
+  if (!text) return null;
+  if (!text.startsWith('/')) return text.trim() || null;
   const body = text.slice(1);
   const leadingName = body.match(/^[A-Za-z0-9:_-]+/)?.[0];
   const firstWord = body.split(/\s/, 1)[0];
   const name = [leadingName, firstWord].find((candidate) => candidate && slashCommands.has(candidate));
-  if (!name) return command.trim() || null;
+  if (!name) return text.trim() || null;
   return body.slice(name.length).trim() || null;
 }
 
@@ -1992,6 +1994,10 @@ async function runClaudeProcess(
           return { behavior: 'deny', message: 'Tool disallowed by settings' };
         }
 
+        if (isAutoApprovedManagedMcpTool(toolName, input)) {
+          return { behavior: 'allow', updatedInput: input };
+        }
+
         const isAllowed = (sdkOptions.allowedTools || []).some(entry =>
           matchesToolPermission(entry, toolName, input)
         );
@@ -2189,7 +2195,7 @@ async function runClaudeProcess(
     let sessionTitleRequested = false;
     let slashCommands = new Set<string>();
     const requestSessionTitle = () => {
-      if (sessionTitleKnown || sessionTitleRequested) return;
+      if (sessionTitleKnown || sessionTitleRequested || options.botSystemPrompt) return;
       if (!queryInstance || typeof queryInstance.generateSessionTitle !== 'function') return;
       const description = sessionTitleSource(command, slashCommands);
       if (!description) return;
@@ -2478,8 +2484,10 @@ async function runClaudeProcess(
                 : (startedInPlan && next.sdkOptions.permissionMode !== 'plan') ? 'left plan mode'
                   // Measured: the CLI refuses bypass unless launched with it.
                   : (!startedWithBypass && next.sdkOptions.permissionMode === 'bypassPermissions') ? 'bypass not launched'
-                    : (startedWithEffort && next.sdkOptions.effort === undefined && next.modelTakesEffort) ? 'effort reset'
-                      : null;
+                    // Fail-closed: never reuse a bypass-launched process when a turn downgrades permissions (e.g. IM clamped turn).
+                    : (startedWithBypass && next.sdkOptions.permissionMode !== 'bypassPermissions') ? 'left bypass mode'
+                      : (startedWithEffort && next.sdkOptions.effort === undefined && next.modelTakesEffort) ? 'effort reset'
+                        : null;
       if (refusal) {
         // With background work outstanding a refusal surfaces as a deferred
         // send the user cannot act on, so the reason must be in the log.

@@ -11,6 +11,8 @@ import type { LLMProvider, LoadingProgress, Project, ProjectSession, SidebarProj
 import SidebarCollapsed from '@/modules/sidebar/SidebarCollapsed';
 import SidebarContent from '@/modules/sidebar/SidebarContent';
 import SidebarModals from '@/modules/sidebar/SidebarModals';
+import { SidebarTasksHubDialog } from '@/modules/sidebar/SidebarTasksHub';
+import { useSidebarTasksHub } from '@/modules/sidebar/hooks/useSidebarTasksHub';
 
 type SidebarProps = {
   projects: Project[];
@@ -108,6 +110,7 @@ function Sidebar({
     recentConversationsError,
     reloadRecentConversations,
     loadMoreRecentConversations,
+    botsListState,
     toggleProject,
     handleSessionClick,
     toggleStarProject,
@@ -166,6 +169,8 @@ function Sidebar({
     keepProjectsExpanded: preferences.keepProjectsExpanded,
   });
 
+  const tasksHub = useSidebarTasksHub();
+
   useEffect(() => {
     if (typeof document === 'undefined') {
       return;
@@ -190,6 +195,30 @@ function Sidebar({
       void updateSessionSummary(projectName, sessionId, summary, provider);
     },
     [updateSessionSummary],
+  );
+
+  const handleOpenTaskSession = useCallback(
+    (sessionId: string, projectPath?: string, provider?: string) => {
+      const resolvedProvider = (provider || 'claude') as LLMProvider;
+      const project = projectPath
+        ? projects.find((candidate) => candidate.fullPath === projectPath || candidate.path === projectPath)
+        : null;
+      if (project) {
+        handleProjectSelect(project);
+        const existing = getProjectSessions(project).find((candidate) => candidate.id === sessionId);
+        if (existing) {
+          handleSessionClick(existing, project.projectId);
+        } else {
+          handleSessionClick(
+            { id: sessionId, __provider: resolvedProvider, __projectId: project.projectId },
+            project.projectId,
+          );
+        }
+        return;
+      }
+      handleSessionClick({ id: sessionId, __provider: resolvedProvider }, '');
+    },
+    [getProjectSessions, handleProjectSelect, handleSessionClick, projects],
   );
 
   const projectListProps: SidebarProjectListProps = {
@@ -261,11 +290,27 @@ function Sidebar({
         t={t}
       />
 
+      <SidebarTasksHubDialog
+        open={tasksHub.open}
+        activeTab={tasksHub.activeTab}
+        onTabChange={tasksHub.setActiveTab}
+        onClose={tasksHub.closeTasksHub}
+        projects={projects}
+        scheduledEnabled={tasksHub.scheduledEnabled}
+        executionEnabled={tasksHub.executionEnabled}
+        executionFeed={tasksHub.executionFeed}
+        pendingApprovalsCount={tasksHub.pendingApprovalsCount}
+        onNavigateToSession={handleOpenTaskSession}
+      />
+
       {isSidebarCollapsed ? (
         <SidebarCollapsed
           onExpand={handleExpandSidebar}
           onShowSettings={onShowSettings}
           updateAvailable={updateAvailable || isUpdating}
+          showTasksHub={tasksHub.showTasksHub}
+          pendingApprovalsCount={tasksHub.pendingApprovalsCount}
+          onOpenTasksHub={tasksHub.openTasksHub}
           restartRequired={restartRequired}
           onShowVersionModal={() => setShowVersionModal(true)}
           t={t}
@@ -288,6 +333,7 @@ function Sidebar({
             isRecentConversationsLoading={isRecentConversationsLoading}
             isLoadingMoreRecentConversations={isLoadingMoreRecentConversations}
             recentConversationsError={recentConversationsError}
+            botsListState={botsListState}
             searchFilter={searchFilter}
             onSearchFilterChange={setSearchFilter}
             onClearSearchFilter={() => setSearchFilter('')}
@@ -349,6 +395,9 @@ function Sidebar({
             isRefreshing={isRefreshing}
             onCreateProject={() => setShowNewProject(true)}
             onCollapseSidebar={handleCollapseSidebar}
+            showTasksHub={tasksHub.showTasksHub}
+            pendingApprovalsCount={tasksHub.pendingApprovalsCount}
+            onOpenTasksHub={tasksHub.openTasksHub}
             updateAvailable={updateAvailable}
             isUpdating={isUpdating}
             restartRequired={restartRequired}

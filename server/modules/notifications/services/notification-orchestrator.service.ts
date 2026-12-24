@@ -46,6 +46,8 @@ export type NotificationEvent = {
 type NotificationChannel = {
   id: string;
   isEnabled: (preferences: NotificationPreferencesSnapshot) => boolean;
+  /** Optional per-channel event filter (e.g. suppress user-aborted stops on human-facing push/desktop). */
+  acceptsEvent?: (event: NotificationEvent) => boolean;
   /** Webhook 等自带开关的通道：去重窗口不适用于它们（接收方按事件 id 去重）。 */
   bypassesDedupe?: boolean;
   send: (input: { userId: string | number; event: NotificationEvent; payload: NotificationPayload }) => unknown;
@@ -274,13 +276,119 @@ function buildRunStoppedBody(event: NotificationEventInput): string | null {
   return event.meta?.stopReason === 'aborted' ? `Stopped — ${preview}` : preview;
 }
 
+/**
+ * Builds the "a question waits" body from the asking row's question titles:
+ * one question pushes its title alone, several push the first with the rest
+ * counted. Titles go through the reply-preview cap — a model-written title is
+ * unbounded text, and an oversized push payload fails wholesale at the web-push
+ * protocol limit. Null when the meta carries no usable titles (tests,
+ * hand-built events), which falls back to the generic wording in CODE_MAP.
+ */
+function buildAsyncQuestionBody(event: NotificationEventInput): string | null {
+  const questions = Array.isArray(event.meta?.questions) ? event.meta.questions as Array<{ title?: unknown }> : [];
+  const titles = questions
+    .map((question) => (typeof question?.title === 'string' ? formatReplyPreview(question.title) ?? '' : ''))
+    .filter(Boolean);
+  if (titles.length === 0) {
+    return null;
+  }
+  return titles.length === 1 ? titles[0] : `${titles[0]} (+${titles.length - 1} more)`;
+}
+
+/**
+ * Shortens deep absolute file paths so the filename and parent directory stay
+ * readable on narrow lock screens instead of being truncated mid-prefix.
+ */
+function shortenPermissionPath(rawPath: string): string {
+  const normalized = rawPath.replace(/\\/g, '/').trim();
+  const segments = normalized.split('/').filter(Boolean);
+  if (segments.length <= 3) {
+    return normalized;
+  }
+  return `…/${segments.slice(-2).join('/')}`;
+}
+
+function readNonEmptyStringField(record: Record<string, unknown> | null, keys: string[]): string | null {
+  if (!record) return null;
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === 'string' && value.trim()) {
+      return value.trim();
+    }
+  }
+  return null;
+}
+
+/**
+ * Builds a concise, provider-prefix-free body for a `permission.required` push
+ * from the tool name and its input. Only the short formatted string leaves the
+ * server — raw `toolInput` is never serialized into the push payload.
+ */
+function buildPermissionRequiredBody(event: NotificationEventInput): string {
+  const rawToolName = typeof event.meta?.toolName === 'string' ? event.meta.toolName.trim() : '';
+  const toolInput = event.meta?.toolInput && typeof event.meta.toolInput === 'object' && !Array.isArray(event.meta.toolInput)
+    ? event.meta.toolInput as Record<string, unknown>
+    : null;
+  const lower = rawToolName.toLowerCase();
+
+  const command = readNonEmptyStringField(toolInput, ['command', 'cmd']);
+  if (command || ['bash', 'shell', 'command', 'execute_command', 'run_command', 'terminal'].includes(lower)) {
+    const preview = command ? formatReplyPreview(command) : null;
+    return preview ? `请求执行：${preview}` : '请求执行命令';
+  }
+
+  if (['edit', 'multiedit', 'write', 'notebookedit', 'apply_patch', 'str_replace', 'delete_file'].includes(lower)) {
+    const file = readNonEmptyStringField(toolInput, ['file_path', 'filePath', 'path', 'target_file', 'notebook_path']);
+    const verb = lower === 'delete_file' ? '请求删除' : lower === 'write' ? '请求写入' : '请求编辑';
+    const preview = file ? formatReplyPreview(shortenPermissionPath(file)) : null;
+    return preview ? `${verb}：${preview}` : `${verb}文件`;
+  }
+
+  if (['read', 'glob', 'grep', 'ls', 'list_dir'].includes(lower)) {
+    const target = readNonEmptyStringField(toolInput, ['file_path', 'filePath', 'path', 'pattern', 'query']);
+    const preview = target ? formatReplyPreview(shortenPermissionPath(target)) : null;
+    return preview ? `请求读取：${preview}` : '请求读取文件';
+  }
+
+  if (['webfetch', 'websearch', 'web_search', 'fetch'].includes(lower)) {
+    const target = readNonEmptyStringField(toolInput, ['url', 'query']);
+    const preview = target ? formatReplyPreview(target) : null;
+    return preview ? `请求访问：${preview}` : '请求联网访问';
+  }
+
+  if (lower === 'exitplanmode') {
+    return '计划已就绪，请确认执行';
+  }
+
+  if (lower === 'askuserquestion') {
+    const questions = Array.isArray(toolInput?.questions) ? toolInput.questions as Array<{ question?: unknown; header?: unknown }> : [];
+    const firstQuestion = questions
+      .map((item) => readNonEmptyStringField(item && typeof item === 'object' ? item as Record<string, unknown> : null, ['question', 'header']))
+      .find(Boolean);
+    const preview = firstQuestion ? formatReplyPreview(firstQuestion) : null;
+    return preview ? `等待确认：${preview}` : '有待确认的问题';
+  }
+
+  const displayName = rawToolName.startsWith('mcp__')
+    ? (rawToolName.split('__').slice(2).join('__') || rawToolName)
+    : rawToolName;
+  const fallbackTarget = readNonEmptyStringField(toolInput, ['file_path', 'filePath', 'path', 'url', 'query', 'prompt', 'description']);
+  const fallbackPreview = fallbackTarget ? formatReplyPreview(fallbackTarget) : null;
+  if (displayName && fallbackPreview) {
+    return `请求调用 ${displayName}：${fallbackPreview}`;
+  }
+  if (displayName) {
+    return `请求授权：${displayName}`;
+  }
+  return '有工具等待你的授权';
+}
+
 /** Used by notification tests and delivery workflows to create channel payloads. */
 export function buildNotificationPayload(event: NotificationEventInput): NotificationPayload {
   const normalizedEvent = normalizeNotificationSession(event);
   const CODE_MAP: Record<string, string> = {
-    'permission.required': normalizedEvent.meta?.toolName
-      ? `Action Required: Tool "${String(normalizedEvent.meta.toolName)}" needs approval`
-      : 'Action Required: A tool needs your approval',
+    'permission.required': buildPermissionRequiredBody(normalizedEvent),
+    'question.asked': buildAsyncQuestionBody(normalizedEvent) ?? 'Action Required: A question needs your answer',
     'run.stopped': (normalizedEvent.meta?.stopReason || 'Run Stopped: The run has stopped') as string,
     'run.background_completed': 'Background work finished',
     'run.failed': normalizedEvent.meta?.error
@@ -293,14 +401,18 @@ export function buildNotificationPayload(event: NotificationEventInput): Notific
   };
   const providerLabel = PROVIDER_LABELS[normalizedEvent.provider] || 'Assistant';
   const sessionName = resolveSessionName(normalizedEvent);
-  // A reply-carrying stop is the full body: the snippet speaks for itself
-  // and the session name is already the push title.
-  const stoppedBody = normalizedEvent.code === 'run.stopped' ? buildRunStoppedBody(normalizedEvent) : null;
+  // A reply-carrying stop or permission summary is the full body: the action
+  // snippet speaks for itself without an engine-name prefix.
+  const directBody = normalizedEvent.code === 'run.stopped'
+    ? buildRunStoppedBody(normalizedEvent)
+    : normalizedEvent.code === 'permission.required'
+      ? CODE_MAP['permission.required']
+      : null;
   const message = CODE_MAP[normalizedEvent.code] || 'You have a new notification';
 
   return {
     title: sessionName || 'CloudCLI',
-    body: stoppedBody ?? `${providerLabel}: ${message}`,
+    body: directBody ?? `${providerLabel}: ${message}`,
     data: {
       sessionId: normalizedEvent.sessionId || null,
       code: normalizedEvent.code,
@@ -313,7 +425,7 @@ export function buildNotificationPayload(event: NotificationEventInput): Notific
 
 //----------------- DELIVERY ------------
 
-function sendWebPushPayload(userId: string | number, payload: NotificationPayload): Promise<unknown> {
+function sendWebPushPayload(userId: string | number, payload: NotificationPayload): Promise<{ attempted: number; sent: number } | void> {
   const subscriptions = pushSubscriptionsDb.getSubscriptions(userId);
   if (!subscriptions.length) return Promise.resolve();
 
@@ -349,7 +461,28 @@ function sendWebPushPayload(userId: string | number, payload: NotificationPayloa
         }
       }
     });
+    return { attempted: results.length, sent: results.filter(r => r.status === 'fulfilled').length };
   });
+}
+
+/** Sends a redacted workbench update through the owner's configured interactive channels. */
+export async function deliverFollowup(userId: number) {
+  const event = createNotificationEvent({
+    provider: 'bot',
+    code: 'agent.notification',
+    meta: { message: '主动跟进有新消息，请查看 Bot 工作台' },
+  });
+  const preferences = notificationPreferencesDb.getPreferences(userId);
+  if (!isNotificationEventEnabled(preferences, event)) return 'local';
+  const payload = buildNotificationPayload(event);
+  const desktop = preferences?.channels?.desktop ? sendDesktopNotificationToClients(userId, payload) : null;
+  const push = preferences?.channels?.webPush ? await sendWebPushPayload(userId, payload) : null;
+  if (desktop?.sent || push?.sent) return 'accepted';
+  return desktop?.attempted || push?.attempted ? 'failed' : 'local';
+}
+
+function isUserAbortedStop(event: NotificationEvent): boolean {
+  return event.code === 'run.stopped' && event.meta?.stopReason === 'aborted';
 }
 
 const notificationChannels: NotificationChannel[] = [
@@ -358,11 +491,13 @@ const notificationChannels: NotificationChannel[] = [
     // TODO: Web push still uses push_subscriptions. Do not remove that table until
     // browser push subscriptions are migrated into notification_channel_endpoints.
     isEnabled: (preferences) => Boolean(preferences?.channels?.webPush),
+    acceptsEvent: (event) => !isUserAbortedStop(event),
     send: ({ userId, payload }) => sendWebPushPayload(userId, payload)
   },
   {
     id: 'desktop',
     isEnabled: (preferences) => Boolean(preferences?.channels?.desktop),
+    acceptsEvent: (event) => !isUserAbortedStop(event),
     send: ({ userId, payload }) => sendDesktopNotificationToClients(userId, payload)
   },
   {
@@ -403,6 +538,9 @@ export function notifyUserIfEnabled({
   const payload = buildNotificationPayload(normalizedEvent);
   for (const channel of notificationChannels) {
     if (duplicate && !channel.bypassesDedupe) {
+      continue;
+    }
+    if (channel.acceptsEvent && !channel.acceptsEvent(normalizedEvent)) {
       continue;
     }
     if (!channel.isEnabled(preferences)) {
@@ -448,10 +586,12 @@ export function notifyPermissionRequired({
   provider,
   sessionId = null,
   toolName = null,
+  toolInput = null,
   requestId,
   sessionName = null
 }: NotificationTarget & {
   toolName?: string | null;
+  toolInput?: unknown;
   requestId: string;
 }): void {
   notifyUserIfEnabled({
@@ -461,10 +601,48 @@ export function notifyPermissionRequired({
       sessionId,
       kind: 'action_required',
       code: 'permission.required',
-      meta: { toolName, sessionName },
+      meta: { toolName, toolInput, sessionName },
       severity: 'warning',
       requiresUserAction: true,
       dedupeKey: `${provider}:permission:${sessionId || 'none'}:${requestId}`
+    })
+  });
+}
+
+/**
+ * Tells the user a question the engine asked mid-turn without stopping for the
+ * answer (Codex's `request_user_input_async`) is waiting on the page. The turn
+ * keeps running, so unlike an approval card nothing else will push for it:
+ * without this the question reaches an offline user only when the whole run
+ * stops. One call per asking row, whatever the number of questions on it; the
+ * row's id in the dedupe key collapses a re-sent row inside the dedupe window.
+ *
+ * Used by the chat gateway writer, which sees every engine's rows — a future
+ * engine carrying the same `asyncQuestions` field is notified with no wiring
+ * of its own.
+ */
+export function notifyAsyncQuestion({
+  userId,
+  provider,
+  sessionId = null,
+  rowId,
+  questions,
+  sessionName = null
+}: NotificationTarget & {
+  rowId: string;
+  questions: Array<{ id: string; title: string }>;
+}): void {
+  notifyUserIfEnabled({
+    userId,
+    event: createNotificationEvent({
+      provider,
+      sessionId,
+      kind: 'action_required',
+      code: 'question.asked',
+      meta: { rowId, questions, sessionName },
+      severity: 'warning',
+      requiresUserAction: true,
+      dedupeKey: `${provider}:async_question:${sessionId || 'none'}:${rowId}`
     })
   });
 }

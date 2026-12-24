@@ -397,12 +397,9 @@ async function readClearedContextSegment(
     transcriptPath: segment.jsonlPath ?? undefined,
   });
 
-  // A reader that parses a per-session file cannot find this part without its
-  // path — it would fall back to the session's current transcript and read
-  // the wrong conversation. The path is missing only for a session cleared
-  // before the indexer saw its file, and only until the indexer does.
-  const readsTranscriptFile = provider === 'claude' || provider === 'codex';
-  const full = readsTranscriptFile && !segment.jsonlPath
+  // Claude needs the indexed path. Codex and Antigravity can also
+  // locate an unindexed segment by its native id.
+  const full = provider === 'claude' && !segment.jsonlPath
     ? null
     : await sessionHistoryCache.getFullHistory({
       sessionId: `${sessionId}\u0000${segment.providerSessionId}`,
@@ -411,7 +408,12 @@ async function readClearedContextSegment(
     }) ?? await loadFull();
 
   const messages: NormalizedMessage[] = (full?.messages ?? [])
-    .map((message) => ({ ...message, transcriptAnchorId: undefined }));
+    .map((message) => ({
+      ...message,
+      // Codex ordinals and Antigravity step indices restart in each segment.
+      id: provider === 'codex' || provider === 'antigravity' ? `${segment.providerSessionId}:${message.id}` : message.id,
+      transcriptAnchorId: undefined,
+    }));
   messages.push(createNormalizedMessage({
     // Stable across reads, so the client can tell it already has this row.
     id: `context_cleared_${segment.providerSessionId}`,
@@ -699,7 +701,11 @@ export const sessionsService = {
     provider: LLMProvider,
     projectPath: string,
     initialMessage: string,
-    options: { clientRequestId?: string | null; worktree?: { path: string; branch: string | null } } = {},
+    options: {
+      clientRequestId?: string | null;
+      sessionId?: string | null;
+      worktree?: { path: string; branch: string | null };
+    } = {},
   ): CreateAppSessionResult {
     const normalizedProjectPath = projectPath.trim();
     if (!normalizedProjectPath) {
@@ -721,7 +727,7 @@ export const sessionsService = {
       }
     }
 
-    const sessionId = randomUUID();
+    const sessionId = options.sessionId?.trim() || randomUUID();
     const sessionName = buildCloudCliSessionName(initialMessage);
     sessionsDb.createAppSession(sessionId, provider, normalizedProjectPath, sessionName, options.worktree);
 
@@ -958,9 +964,11 @@ export const sessionsService = {
       });
     }
 
-    const hasBackgroundWork = (providerRegistry.resolveProvider(provider).runtime.listBackgroundWork?.() ?? [])
+    const runtime = providerRegistry.resolveProvider(provider).runtime;
+    const hasResidentSession = provider === 'codex' || provider === 'antigravity';
+    const hasBackgroundWork = (runtime.listBackgroundWork?.() ?? [])
       .some((entry) => entry.sessionId === sessionId);
-    if (chatRunRegistry.isProcessing(sessionId) || hasBackgroundWork) {
+    if (chatRunRegistry.isProcessing(sessionId) || hasBackgroundWork || (hasResidentSession && runtime.hasSessionWork?.(sessionId))) {
       throw new AppError('Wait for the session to finish, or stop it, before clearing its context.', {
         code: 'SESSION_BUSY',
         statusCode: 409,
@@ -972,7 +980,9 @@ export const sessionsService = {
     // through. Index what was written since the session began, so the path is
     // on the row before the row lets go of it. Best effort: the indexer also
     // records the path when it meets the file later.
-    if (session.provider_session_id && !session.jsonl_path) {
+    // Codex and Antigravity locate transcripts by engine id. Keep the busy check,
+    // detach and resident release synchronous so no new turn can intervene.
+    if (!hasResidentSession && session.provider_session_id && !session.jsonl_path) {
       try {
         await providerRegistry.resolveProvider(provider).sessionSynchronizer
           .synchronize(new Date(session.created_at));
@@ -983,6 +993,7 @@ export const sessionsService = {
 
     const cleared = sessionsDb.clearProviderSessionContext(sessionId);
     if (cleared) {
+      if (hasResidentSession) runtime.releaseSession?.(sessionId);
       sessionInvalidationHook?.(sessionId, 'cleared');
       // The cached transcript is the one the session just left.
       sessionHistoryCache.invalidate(sessionId);

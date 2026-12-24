@@ -272,6 +272,59 @@ export type ScheduledJobRun = {
   finishedAt: string | null;
 };
 
+/** Form submission payload emitted by `ScheduledJobForm` and consumed by `ScheduledJobsPanel`. */
+export type ScheduledJobFormInput = {
+  name: string;
+  prompt: string;
+  provider: LLMProvider;
+  sessionMode: 'reuse' | 'new';
+  /** Only set for `reuse` jobs; `null` creates and binds a fresh session on first run. */
+  sessionId?: string | null;
+  options: ScheduledJob['options'];
+  /** Set for a recurring job; `runAt` is set instead for a one-off. */
+  cronExpression?: string;
+  runAt?: string;
+  timezone: string;
+  /** Only sent for a `reuse` job; `null` turns rotation off. */
+  rotateAfterDays?: number | null;
+};
+
+/** Request payload for `POST /api/scheduled-jobs`, shared by `api.scheduledJobs.create` and `useScheduledJobs`. */
+export type ScheduledJobCreatePayload = {
+  name: string;
+  prompt: string;
+  sessionMode: 'reuse' | 'new';
+  sessionId?: string;
+  botId?: string;
+  /** Reuse jobs only; omitted or null never rotates. */
+  rotateAfterDays?: number | null;
+  provider?: string;
+  projectPath?: string;
+  options?: unknown;
+  /** A cron expression, or `runAt` for a one-off — exactly one of the two. */
+  cronExpression?: string;
+  runAt?: string;
+  timezone: string;
+};
+
+/** Partial patch payload for `PATCH /api/scheduled-jobs/:id`, shared by `api.scheduledJobs.update` and `useScheduledJobs`. */
+export type ScheduledJobUpdatePayload = {
+  name?: string;
+  /** Ignored when bound to an existing session; allowed for `new` and unbound `reuse` jobs. */
+  provider?: string;
+  prompt?: string;
+  options?: unknown;
+  cronExpression?: string;
+  timezone?: string;
+  /** ISO instant to re-arm as a one-off; null returns the job to its cron. */
+  runAt?: string | null;
+  sessionMode?: 'reuse' | 'new';
+  sessionId?: string | null;
+  /** Reuse jobs only; null turns rotation off. */
+  rotateAfterDays?: number | null;
+  enabled?: boolean;
+};
+
 /** A single conversation inside a project, as returned by the sessions API and rendered in the sidebar and chat. */
 export type ProjectSession = {
   id: string;
@@ -650,6 +703,49 @@ export type ChatMessage = {
   /** User rows: Bot context badge stripped from the `[CloudCLI Bot Context]` envelope on the server. */
   botContextBadge?: BotContextBadge;
 }
+
+//----------------- BOT REPLY MEMORY BADGE ------------
+
+/** Read-only `cloudcli-bot` MCP tool names surfaced on the Bot reply avatar header badge. */
+export type BotMemoryReadOnlyToolName = 'bot_memory_recall' | 'bot_memory_read' | 'bot_state_get';
+
+/** One recalled memory entry parsed from a `bot_memory_recall` tool result for the Bot reply badge. */
+export type BotMemoryRecallBadgeHit = {
+  content: string;
+  source?: string;
+  category?: string;
+  score?: number;
+};
+
+/**
+ * Aggregated read-only memory/knowledge tool call displayed inside the expandable
+ * badge beside the Bot's reply avatar. Consumed by `botMemoryToolBadge.ts`,
+ * `BotMemoryToolsBadge.tsx`, `MessageComponent.tsx`, `ToolGroupContainer.tsx`,
+ * `ChatMessagesPane.tsx`, and `TranscriptExportDocument.tsx`.
+ */
+export type BotMemoryToolEntry = {
+  id: string;
+  tool: BotMemoryReadOnlyToolName;
+  status: 'running' | 'done' | 'error';
+  /** Short human-readable argument preview (e.g. search query or `qmd://...` URI). */
+  query?: string;
+  uri?: string;
+  title?: string;
+  found?: boolean;
+  fromLine?: number;
+  returnedLines?: number;
+  truncated?: boolean;
+  documentContent?: string;
+  hits?: BotMemoryRecallBadgeHit[];
+  activeGoals?: string[];
+  blockers?: string[];
+  nextWakeupNote?: string;
+  totalActiveMemories?: number;
+  /** Fallback text when the tool returned an error or unstructured output. */
+  rawOutput?: string;
+};
+
+// ---------------------------
 
 /** The user's locally persisted Claude preferences (default permission mode and allowed/disallowed tool lists, plus project sort order) read from and written back to browser storage. */
 export type ClaudeSettings = {
@@ -1537,7 +1633,7 @@ export type AgentContext = {
 };
 
 /** Identifier of a top-level section in the settings dialog; use it whenever a tab is stored, compared or requested so deep links, the sidebar and the command palette all agree on the same set of names. */
-export type SettingsMainTab = 'agents' | 'sessions' | 'appearance' | 'git' | 'api' | 'voice' | 'browser' | 'scheduled' | 'executions' | 'notifications' | 'plugins' | 'diagnostics' | 'about';
+export type SettingsMainTab = 'agents' | 'bots' | 'sessions' | 'appearance' | 'git' | 'api' | 'voice' | 'browser' | 'scheduled' | 'executions' | 'notifications' | 'plugins' | 'diagnostics' | 'about';
 
 /** The coding-agent CLI a settings screen is configuring, aliasing LLMProvider so agent-scoped settings read as being about an agent rather than a chat model. */
 export type AgentProvider = LLMProvider;
@@ -1716,6 +1812,21 @@ export type SidebarProjectListProps = SessionRowActions & {
   /** Opens the bulk delete confirmation for the ids the list resolved as still deletable. */
   onDeleteSelectedSessions: (sessionIds: string[]) => void;
   t: TFunction;
+};
+
+/** Active panel tab inside the sidebar's global Tasks Hub dialog (`scheduled` or `executions`). */
+export type SidebarTasksHubTab = 'scheduled' | 'executions';
+
+/** Persistent Bots tab list data and view filters held by `useSidebarController` and consumed by `SidebarBotsList` so tab switches preserve state without re-showing the loading spinner. */
+export type SidebarBotsListState = {
+  bots: BotSummary[];
+  loading: boolean;
+  error: string | null;
+  reload: () => Promise<void>;
+  includeArchived: boolean;
+  onIncludeArchivedChange: (next: boolean) => void;
+  expandedBotIds: ReadonlySet<string>;
+  onExpandedBotIdsChange: (updater: (prev: Set<string>) => Set<string>) => void;
 };
 
 /**
@@ -2200,6 +2311,8 @@ export type BotWorkingState = {
 
 /** Bot summary served by `/api/bots` list, detail, and mutation endpoints. */
 export type BotSummary = {
+  /** Owner-scoped unread badge on the Bot list and session toolbar. */
+  followupUnread?: number;
   botId: string;
   projectPath: string;
   slug: string;
@@ -2212,6 +2325,8 @@ export type BotSummary = {
   permissionMode: string;
   soulPrompt: string;
   workingState: BotWorkingState;
+  /** Optional I/O or format error reported when syncing workspace Markdown files failed for this Bot. */
+  workspaceSyncError?: string | null;
   createdAt: string;
   updatedAt: string;
   scheduledJobCount: number;
@@ -2258,6 +2373,7 @@ export type OpenBotSessionResponse = {
   projectPath: string;
   sessionName: string;
   botId: string;
+  permissionMode?: string;
   reused: boolean;
 };
 
@@ -2292,5 +2408,222 @@ export type UpdateBotPayload = {
 
 /** Request body for `PATCH /api/bots/:botId/working-state`. */
 export type BotPatchWorkingStatePayload = Partial<BotWorkingState>;
+
+/** Origin of the active Bot memory embedding configuration (`ui`, `disabled`, `env`, or `none`). */
+export type BotEmbeddingSettingsSource = 'ui' | 'disabled' | 'env' | 'none';
+
+/** Redacted view of Bot memory embedding settings returned by `/api/bots/settings/embedding`. */
+export type BotEmbeddingSettingsView = {
+  enabled: boolean;
+  endpointUrl: string;
+  model: string;
+  timeoutMs: number;
+  minVectorCosine: number;
+  hasApiKey: boolean;
+  apiKeyPreview: string;
+  source: BotEmbeddingSettingsSource;
+  envConfigured: boolean;
+};
+
+/** Mode selecting whether background Bot memory consolidation follows each Bot or uses a fixed engine. */
+export type BotConsolidationEngineMode = 'bot_default' | 'custom';
+
+/** Global Bot memory consolidation engine settings returned by `/api/bots/settings/consolidation`. */
+export type BotConsolidationSettingsView = {
+  mode: BotConsolidationEngineMode;
+  provider: BotCoordinatorProvider | null;
+  model: string | null;
+  effort: string | null;
+};
+
+/** Payload accepted by `PUT /api/bots/settings/consolidation`. */
+export type UpdateBotConsolidationSettingsPayload = {
+  mode: BotConsolidationEngineMode;
+  provider?: BotCoordinatorProvider | null;
+  model?: string | null;
+  effort?: string | null;
+};
+
+/** Payload accepted by `PUT /api/bots/settings/embedding`. */
+export type UpdateBotEmbeddingSettingsPayload = {
+  enabled: boolean;
+  endpointUrl: string;
+  model: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  timeoutMs?: number;
+  minVectorCosine?: number;
+};
+
+/** Payload accepted by `POST /api/bots/settings/embedding/test`. */
+export type TestBotEmbeddingPayload = {
+  endpointUrl: string;
+  model: string;
+  apiKey?: string;
+  useStoredApiKey?: boolean;
+  timeoutMs?: number;
+};
+
+/** Connectivity probe result returned by `POST /api/bots/settings/embedding/test`. */
+export type TestBotEmbeddingResult = {
+  ok: boolean;
+  latencyMs: number;
+  model: string;
+  dimensions?: number;
+  error?: string;
+};
+
+/** Payload accepted by `POST /api/bots/settings/embedding/models`. */
+export type FetchBotEmbeddingModelsPayload = {
+  endpointUrl: string;
+  apiKey?: string;
+  useStoredApiKey?: boolean;
+  timeoutMs?: number;
+};
+
+/** Result returned by `POST /api/bots/settings/embedding/models`. */
+export type FetchBotEmbeddingModelsResult = {
+  models: string[];
+  modelsUrl: string;
+};
+
+// ---------------------------
+
+//----------------- IM CHANNELS ----------------
+/** Supported IM platform identifier for Bot IM channel connections. */
+export type ImPlatform = 'slack';
+
+/** Live connection status of a configured Bot IM channel. */
+export type ImConnectionStatus = 'unconfigured' | 'disconnected' | 'connecting' | 'connected' | 'error' | 'disabled';
+
+/** Remote permission ceiling allowed for IM-triggered Bot turns. */
+export type ImRemotePermissionMode = 'default' | 'acceptEdits';
+
+/** Safe public summary of a Bot IM connection returned by `/api/im-channels`. */
+export type ImConnectionSummary = {
+  connectionId: string;
+  platform: ImPlatform;
+  displayName: string;
+  externalInstallationId: string;
+  workspaceId: string;
+  botId: string;
+  enabled: boolean;
+  status: ImConnectionStatus;
+  lastError: string | null;
+  credentialRef: string;
+  credentialMask: string;
+  groupMode: 'disabled' | 'allowlist_mention';
+  allowedChannelIds: string[];
+  remotePermissionMode: ImRemotePermissionMode;
+  approvalTimeoutMs: number;
+  maxQueueDepth: number;
+  inboxTtlMs: number;
+  configVersion: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+/** Authorized external IM user identity binding for a connection. */
+export type ImIdentityBindingRecord = {
+  bindingId: string;
+  connectionId: string;
+  workspaceId: string;
+  externalUserId: string;
+  principalUserId: number;
+  scope: 'dm_only' | 'dm_and_allowlisted_channels';
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+};
+
+/** Active or invalidated IM conversation mapped to a CloudCLI Bot session. */
+export type ImConversationRecord = {
+  conversationId: string;
+  connectionId: string;
+  workspaceId: string;
+  channelId: string;
+  conversationKind: 'dm' | 'channel_thread' | 'group_room';
+  canonicalThreadKey: string;
+  botId: string;
+  sessionId: string;
+  status: 'active' | 'invalidated' | 'needs_reconciliation';
+  createdAt: string;
+  updatedAt: string;
+};
+
+/** Result of testing a Slack IM connection (`auth.test`). */
+export type ImConnectionTestResult = {
+  ok: boolean;
+  platform: ImPlatform;
+  workspaceId?: string;
+  teamName?: string;
+  botUserId?: string;
+  botId?: string;
+  appId?: string;
+  error?: string;
+};
+
+/** Overall health and auto-connect state of the isolated IM channels subsystem. */
+export type ImModuleHealthStatus = {
+  status: 'ready' | 'disabled_error' | 'disabled_by_env';
+  reason?: string;
+  autoConnectEnabled: boolean;
+};
+
+/** Admin-reviewable `im_inbox` item requiring manual reconciliation after a mid-run restart. */
+export type ImInboxIssueRecord = {
+  inboxId: string;
+  connectionId: string;
+  channelId: string;
+  externalUserId: string;
+  sessionId: string | null;
+  runId: string | null;
+  status: string;
+  errorCode: string | null;
+  errorMessage: string | null;
+  createdAt: number;
+  updatedAt: number;
+};
+
+/** Admin-reviewable `im_outbox` item that failed permanent delivery. */
+export type ImOutboxIssueRecord = {
+  outboxId: string;
+  inboxId: string;
+  connectionId: string;
+  segmentKey: string;
+  channelId: string;
+  status: string;
+  attemptCount: number;
+  lastError: string | null;
+  createdAt: number;
+  updatedAt: number;
+};
+
+/** Request payload for creating a Bot Slack IM connection. */
+export type CreateImConnectionPayload = {
+  platform: ImPlatform;
+  displayName: string;
+  workspaceId: string;
+  botToken: string;
+  appToken: string;
+  signingSecret?: string;
+  enabled?: boolean;
+  remotePermissionMode: ImRemotePermissionMode;
+  approvalTimeoutMs?: number;
+  maxQueueDepth?: number;
+};
+
+/** Request payload for updating an existing Bot IM connection. */
+export type UpdateImConnectionPayload = {
+  displayName?: string;
+  workspaceId?: string;
+  botToken?: string;
+  appToken?: string;
+  signingSecret?: string;
+  enabled?: boolean;
+  remotePermissionMode?: ImRemotePermissionMode;
+  approvalTimeoutMs?: number;
+  maxQueueDepth?: number;
+};
 
 // ---------------------------

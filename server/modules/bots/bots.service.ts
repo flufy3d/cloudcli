@@ -1,8 +1,12 @@
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
 import { botsDb, projectsDb, scheduledJobsDb, sessionsDb } from '@/modules/database/index.js';
 import { isProjectForceDeleting } from '@/modules/projects/index.js';
 import type { ProjectDeleteLifecycleHook } from '@/modules/projects/index.js';
 import { providerCapabilitiesService, sessionsService } from '@/modules/providers/index.js';
-import { broadcastScheduledJobsChanged, broadcastSessionUpserted } from '@/modules/websocket/index.js';
+import { broadcastBotsChanged, broadcastScheduledJobsChanged, broadcastSessionUpserted } from '@/modules/websocket/index.js';
 import type {
   BotCoordinatorProvider,
   BotMemoryCategory,
@@ -11,13 +15,14 @@ import type {
   BotRecord,
   BotRow,
   BotStatus,
-  BotStorageCleanupRow,
   BotWorkingState,
+  PatchBotWorkingStateInput,
 } from '@/shared/types.js';
-import { AppError, normalizeProjectPath } from '@/shared/utils.js';
+import { AppError, getErrorCode, normalizeProjectPath } from '@/shared/utils.js';
 
 import type { BotMemoryManager } from './bot-memory-manager.service.js';
 import { botMemoryManager } from './bot-memory-manager.service.js';
+import { botWorkspaceStore } from './bot-workspace.store.js';
 
 /**
  * Strict UTF-8 serialized JSON size ceiling for a Bot's L1 `working_state_json`.
@@ -53,10 +58,11 @@ const EMPTY_WORKING_STATE: BotWorkingState = {
  */
 export type BotDeactivationHook = (
   botId: string,
-  reason: 'archived' | 'project_archived' | 'project_force_deleted',
+  reason: 'archived' | 'deleted' | 'project_archived' | 'project_force_deleted',
 ) => void | Promise<void>;
 
 let botDeactivationHook: BotDeactivationHook | null = null;
+let botActivationHook: ((bot: BotRecord) => void) | null = null;
 
 /**
  * Registers (or clears with `null`) the runtime deactivation callback invoked
@@ -65,6 +71,16 @@ let botDeactivationHook: BotDeactivationHook | null = null;
  */
 export function setBotDeactivationHook(hook: BotDeactivationHook | null): void {
   botDeactivationHook = hook;
+}
+
+/**
+ * Registers (or clears with `null`) the internal activation callback invoked
+ * immediately after a Bot is created or resumed so workspace file watchers
+ * attach before the Bot's first conversation turn.
+ * Consumed by `bots-runtime.service.ts`.
+ */
+export function setBotActivationHook(hook: ((bot: BotRecord) => void) | null): void {
+  botActivationHook = hook;
 }
 
 /**
@@ -105,15 +121,6 @@ export type UpdateBotInput = {
 };
 
 /**
- * Partial patch accepted by `botsService.patchWorkingState` and `bot_state_patch` / REST.
- */
-export type PatchBotWorkingStateInput = {
-  activeGoals?: string[];
-  blockers?: string[];
-  nextWakeupNote?: string;
-};
-
-/**
  * Enriched Bot view served by `/api/bots` list and detail endpoints, pairing
  * L0/L1 state with live scheduled-job and session counts.
  */
@@ -133,6 +140,7 @@ export type OpenBotSessionResult = {
   projectPath: string;
   sessionName: string;
   botId: string;
+  permissionMode: string;
   reused: boolean;
 };
 
@@ -224,7 +232,7 @@ function validatePermissionMode(
   permissionMode: string | undefined,
   options: { allowUnattendedElevation?: boolean; existingMode?: string } = {},
 ): string {
-  const resolved = permissionMode?.trim() || 'default';
+  const resolved = permissionMode?.trim() || 'acceptEdits';
   const capabilities = providerCapabilitiesService.getProviderCapabilities(provider);
   if (!capabilities.permissionModes.includes(resolved)) {
     throw new AppError(
@@ -254,6 +262,28 @@ function validatePermissionMode(
   return resolved;
 }
 
+function isPendingPersonaProposalBlocker(blocker: string): boolean {
+  const normalized = blocker.trim().toLowerCase();
+  if (!normalized) {
+    return false;
+  }
+  const mentionsPersonaDraft =
+    normalized.includes('soulprompt')
+    || normalized.includes('soul_prompt')
+    || normalized.includes('bot_profile_propose')
+    || ((normalized.includes('人设') || normalized.includes('角色') || normalized.includes('persona'))
+      && (normalized.includes('草案') || normalized.includes('提案') || normalized.includes('draft') || normalized.includes('proposal')));
+  const mentionsPendingConfirm =
+    normalized.includes('确认')
+    || normalized.includes('审阅')
+    || normalized.includes('套用')
+    || normalized.includes('应用')
+    || normalized.includes('confirm')
+    || normalized.includes('apply')
+    || normalized.includes('approval');
+  return mentionsPersonaDraft && mentionsPendingConfirm;
+}
+
 function validateSoulPrompt(soulPrompt: string | undefined): string {
   const value = soulPrompt ?? '';
   if (value.length > BOT_SOUL_PROMPT_MAX_CHARS) {
@@ -265,20 +295,36 @@ function validateSoulPrompt(soulPrompt: string | undefined): string {
   return value;
 }
 
-function normalizeBotSlug(rawSlug: string | undefined, fallbackName: string): string {
-  const candidate = (rawSlug?.trim() || fallbackName.trim())
+function sanitizeSlugCandidate(raw: string): string {
+  return raw
+    .trim()
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 64);
+}
 
-  if (!candidate || !SLUG_PATTERN.test(candidate)) {
-    throw new AppError('Bot slug must contain lowercase ASCII letters, digits, hyphens, or underscores.', {
-      code: 'INVALID_BOT_SLUG',
-      statusCode: 400,
-    });
+function normalizeBotSlug(rawSlug: string | undefined, fallbackName: string): string {
+  const explicit = rawSlug?.trim();
+  if (explicit) {
+    const candidate = sanitizeSlugCandidate(explicit);
+    if (!candidate || !SLUG_PATTERN.test(candidate)) {
+      throw new AppError('Bot slug must contain lowercase ASCII letters, digits, hyphens, or underscores.', {
+        code: 'INVALID_BOT_SLUG',
+        statusCode: 400,
+      });
+    }
+    return candidate;
   }
-  return candidate;
+
+  const derived = sanitizeSlugCandidate(fallbackName);
+  if (derived && SLUG_PATTERN.test(derived)) {
+    return derived;
+  }
+
+  // Non-ASCII display names (e.g. pure Chinese names like "阿菲") fall back to a
+  // stable ASCII identifier when no explicit slug was supplied.
+  return `bot-${randomBytes(4).toString('hex')}`;
 }
 
 function mapBotRow(row: BotRow): BotRecord {
@@ -305,6 +351,120 @@ function isUniqueConstraintError(error: unknown): boolean {
   return message.includes('UNIQUE constraint failed');
 }
 
+function isProjectUniqueConstraintError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.includes('UNIQUE constraint failed: bots.project_path');
+}
+
+/**
+ * Ensures an active Bot's workspace files (`AGENTS.md`, `MEMORY.md`, `.bot/STATE.md`) exist
+ * and mirrors any direct user/agent edits on disk back into the SQLite cache row.
+ * Archived Bots remain strictly read-only.
+ *
+ * By default, filesystem errors are isolated per Bot (logged + surfaced as `workspaceSyncError`)
+ * so one corrupted or unwritable workspace never crashes `listBotsByProjectWithSummary` or other Bots.
+ * Pass `throwOnWorkspaceError: true` during `createBot` so failed initialization rolls back the DB row.
+ */
+function hydrateBotFromWorkspace(
+  row: BotRow,
+  options: { throwOnWorkspaceError?: boolean } = {},
+): BotRecord {
+  const base = mapBotRow(row);
+  if (base.status !== 'active') {
+    return base;
+  }
+
+  let initialized = false;
+  try {
+    initialized = botWorkspaceStore.initializeWorkspace({
+      projectPath: base.projectPath,
+      botName: base.name,
+      soulPrompt: base.soulPrompt,
+      workingState: base.workingState,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn('[BotsService] Workspace initialization/sync failed for Bot:', {
+      botId: base.botId,
+      projectPath: base.projectPath,
+      error: message,
+    });
+    if (options.throwOnWorkspaceError) {
+      throw new AppError(`Failed to initialize Bot workspace "${base.projectPath}": ${message}`, {
+        code: 'BOT_WORKSPACE_INIT_FAILED',
+        statusCode: 500,
+      });
+    }
+    return {
+      ...base,
+      workspaceSyncError: message,
+    };
+  }
+
+  if (!initialized) {
+    return base;
+  }
+
+  let soulPrompt = base.soulPrompt;
+  let workingState = base.workingState;
+  let workspaceSyncError: string | null = null;
+  const dbPatch: { soulPrompt?: string; workingStateJson?: string } = {};
+
+  const diskPersona = botWorkspaceStore.readPersona(base.projectPath, BOT_SOUL_PROMPT_MAX_CHARS);
+  if (diskPersona !== null && diskPersona !== base.soulPrompt) {
+    soulPrompt = diskPersona;
+    dbPatch.soulPrompt = diskPersona;
+  }
+
+  const diskState = botWorkspaceStore.readWorkingState(base.projectPath);
+  if (diskState !== null) {
+    try {
+      const serialized = serializeValidatedWorkingState(diskState);
+      if (serialized !== row.working_state_json) {
+        workingState = parseWorkingStateJson(serialized);
+        dbPatch.workingStateJson = serialized;
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn('[BotsService] Invalid .bot/STATE.md ignored; keeping last valid DB snapshot:', {
+        botId: base.botId,
+        projectPath: base.projectPath,
+        error: message,
+      });
+      workspaceSyncError = message;
+    }
+  }
+
+  if (dbPatch.soulPrompt !== undefined || dbPatch.workingStateJson !== undefined) {
+    const updated = botsDb.update(base.botId, dbPatch);
+    if (updated) {
+      return {
+        ...mapBotRow(updated),
+        ...(workspaceSyncError ? { workspaceSyncError } : {}),
+      };
+    }
+  }
+
+  return {
+    ...base,
+    soulPrompt,
+    workingState,
+    ...(workspaceSyncError ? { workspaceSyncError } : {}),
+  };
+}
+
+// Resolve the existing prefix even for a workspace that has not been created yet.
+// Keep this comparison key separate from the project's path used by foreign keys.
+function workspaceIdentity(directory: string): string {
+  try {
+    return fs.realpathSync.native(directory);
+  } catch (error) {
+    const parent = path.dirname(directory);
+    if (getErrorCode(error) !== 'ENOENT' || parent === directory) throw error;
+    return path.join(workspaceIdentity(parent), path.basename(directory));
+  }
+}
+
 /**
  * Application service managing project-scoped Bots, L1 working state validation,
  * transactional pause/archive cascades, and project lifecycle hooks.
@@ -320,7 +480,7 @@ export const botsService = {
         statusCode: 400,
       });
     }
-    const projectPath = normalizeProjectPath(rawProjectPath);
+    const projectPath = normalizeProjectPath(path.resolve(rawProjectPath));
     if (isProjectForceDeleting(projectPath)) {
       throw new AppError('Cannot create a Bot while its project is being permanently deleted.', {
         code: 'PROJECT_FORCE_DELETING',
@@ -335,6 +495,30 @@ export const botsService = {
       });
     }
 
+    const identity = workspaceIdentity(projectPath);
+    const existingInWorkspace = botsDb.listBoundWorkspacePaths().some((bound) => {
+      if (bound === projectPath) return true;
+      try {
+        return workspaceIdentity(bound) === identity;
+      } catch (error) {
+        // An unavailable mount or broken link must not block unrelated workspaces.
+        // The exact stored path remains reserved even when it cannot be resolved.
+        const code = getErrorCode(error);
+        if (!code || !['ENOTDIR', 'ELOOP', 'EACCES', 'EPERM', 'ESTALE', 'EIO'].includes(code)) throw error;
+        console.warn('[Bots] Cannot resolve existing workspace alias:', { bound, code });
+        return false;
+      }
+    });
+    if (existingInWorkspace) {
+      throw new AppError(
+        `Workspace "${projectPath}" is already bound to another Bot. Each workspace can only have one Bot.`,
+        {
+          code: 'BOT_PROJECT_CONFLICT',
+          statusCode: 409,
+        },
+      );
+    }
+
     const slug = normalizeBotSlug(input.slug, name);
     const defaultProvider = validateCoordinatorProvider(input.defaultProvider);
     const permissionMode = validatePermissionMode(defaultProvider, input.permissionMode, {
@@ -347,6 +531,7 @@ export const botsService = {
       nextWakeupNote: input.workingState?.nextWakeupNote ?? '',
     });
 
+    let createdBotId: string | null = null;
     try {
       const created = botsDb.create({
         projectPath,
@@ -361,8 +546,33 @@ export const botsService = {
         soulPrompt,
         workingStateJson,
       });
-      return mapBotRow(created);
+      createdBotId = created.bot_id;
+      const hydrated = hydrateBotFromWorkspace(created, { throwOnWorkspaceError: true });
+      botActivationHook?.(hydrated);
+      broadcastBotsChanged(hydrated.botId, 'created');
+      return hydrated;
     } catch (error) {
+      // Roll back the inserted DB row when workspace file initialization fails so the user
+      // can fix the directory issue and retry without hitting BOT_PROJECT_CONFLICT.
+      if (createdBotId) {
+        try {
+          botsDb.deleteById(createdBotId);
+        } catch (rollbackError) {
+          console.error('[BotsService] Failed to roll back Bot row after workspace init failure:', {
+            botId: createdBotId,
+            error: rollbackError instanceof Error ? rollbackError.message : String(rollbackError),
+          });
+        }
+      }
+      if (isProjectUniqueConstraintError(error)) {
+        throw new AppError(
+          `Workspace "${projectPath}" is already bound to another Bot. Each workspace can only have one Bot.`,
+          {
+            code: 'BOT_PROJECT_CONFLICT',
+            statusCode: 409,
+          },
+        );
+      }
       if (isUniqueConstraintError(error)) {
         throw new AppError(`Bot slug "${slug}" already exists in this project.`, {
           code: 'BOT_SLUG_CONFLICT',
@@ -375,14 +585,14 @@ export const botsService = {
 
   getBotById(botId: string): BotRecord | null {
     const row = botsDb.getById(botId);
-    return row ? mapBotRow(row) : null;
+    return row ? hydrateBotFromWorkspace(row) : null;
   },
 
   listBotsByProject(
     projectPath: string,
     options: { includeArchived?: boolean } = {},
   ): BotRecord[] {
-    return botsDb.listByProjectPath(projectPath, options).map(mapBotRow);
+    return botsDb.listByProjectPath(projectPath, options).map((row) => hydrateBotFromWorkspace(row));
   },
 
   /**
@@ -399,7 +609,7 @@ export const botsService = {
       ? botsDb.listByProjectPath(trimmedPath, options)
       : botsDb.listAll(options);
     return rows.map((row) => {
-      const record = mapBotRow(row);
+      const record = hydrateBotFromWorkspace(row);
       const jobs = scheduledJobsDb.listByBotId(record.botId);
       const sessions = sessionsDb.getSessionsByBotId(record.botId, { includeArchived: false });
       return {
@@ -423,7 +633,7 @@ export const botsService = {
         statusCode: 404,
       });
     }
-    const record = mapBotRow(row);
+    const record = hydrateBotFromWorkspace(row);
     const jobs = scheduledJobsDb.listByBotId(record.botId);
     const sessions = sessionsDb.getSessionsByBotId(record.botId, { includeArchived: false });
     return {
@@ -479,14 +689,17 @@ export const botsService = {
           sessionId: existing.session_id,
           provider: existing.provider as BotCoordinatorProvider,
           projectPath: existing.project_path ?? bot.projectPath,
-          sessionName: existing.custom_name?.trim() || bot.name,
+          sessionName: existing.custom_name?.trim() || '',
           botId: bot.botId,
+          permissionMode: existing.permission_mode?.trim() || bot.permissionMode,
           reused: true,
         };
       }
     }
 
-    const initialMessage = options.initialMessage?.trim() || bot.name;
+    // Leave empty sessions untitled instead of stamping bot.name onto every conversation;
+    // the first real user turn populates the session title cleanly.
+    const initialMessage = options.initialMessage?.trim() ?? '';
     let createdSessionId: string | null = null;
     try {
       const created = sessionsService.createAppSession(
@@ -522,6 +735,7 @@ export const botsService = {
         projectPath: bot.projectPath,
         sessionName: created.sessionName,
         botId: bot.botId,
+        permissionMode: bot.permissionMode,
         reused: false,
       };
     } catch (error) {
@@ -613,21 +827,23 @@ export const botsService = {
         statusCode: 400,
       });
     }
-    return memoryManager.invalidate({
+    const invalidated = await memoryManager.invalidate({
       botId,
       targetRecordId: trimmedRecordId,
       opId: options.opId,
     });
+    broadcastBotsChanged(botId, 'memory_invalidated');
+    return invalidated;
   },
 
   /**
-   * Atomically rebuilds one Bot's derived FTS5 index from its append-only `ledger.jsonl`
+   * Atomically rebuilds one Bot's derived FTS5 ledger index and workspace Markdown hybrid index
    * (`POST /api/bots/:botId/memory/rebuild`).
    */
   async rebuildBotMemoryIndex(
     botId: string,
     memoryManager: BotMemoryManager = botMemoryManager,
-  ): Promise<{ indexedCount: number; appliedOffset: number }> {
+  ): Promise<{ indexedCount: number; appliedOffset: number; workspaceChunkCount?: number }> {
     if (!botsDb.getById(botId)) {
       throw new AppError(`Bot not found: ${botId}`, {
         code: 'BOT_NOT_FOUND',
@@ -682,18 +898,42 @@ export const botsService = {
       : undefined;
 
     let nextWorkingStateJson: string | undefined;
-    if (patch.workingState !== undefined) {
-      if (existing.status !== 'active') {
-        throw new AppError(`Bot "${existing.name}" is ${existing.status} and working state is read-only.`, {
-          code: 'BOT_INACTIVE',
-          statusCode: 409,
-        });
-      }
-      const currentWorking = parseWorkingStateJson(existing.working_state_json);
+    const currentWorking = parseWorkingStateJson(existing.working_state_json);
+    const shouldPruneProposalBlockers =
+      nextSoulPrompt !== undefined
+      && nextSoulPrompt.trim().length > 0
+      && patch.workingState?.blockers === undefined;
+    const prunedBlockers = shouldPruneProposalBlockers
+      ? currentWorking.blockers.filter((item) => !isPendingPersonaProposalBlocker(item))
+      : currentWorking.blockers;
+    const blockersPruned = prunedBlockers.length !== currentWorking.blockers.length;
+    if (patch.workingState !== undefined || blockersPruned) {
       nextWorkingStateJson = serializeValidatedWorkingState({
-        activeGoals: patch.workingState.activeGoals ?? currentWorking.activeGoals,
-        blockers: patch.workingState.blockers ?? currentWorking.blockers,
-        nextWakeupNote: patch.workingState.nextWakeupNote ?? currentWorking.nextWakeupNote,
+        activeGoals: patch.workingState?.activeGoals ?? currentWorking.activeGoals,
+        blockers: patch.workingState?.blockers ?? prunedBlockers,
+        nextWakeupNote: patch.workingState?.nextWakeupNote ?? currentWorking.nextWakeupNote,
+      });
+    }
+
+    const targetName = nextName ?? existing.name;
+    const nextWorkingStateObj = nextWorkingStateJson !== undefined
+      ? parseWorkingStateJson(nextWorkingStateJson)
+      : undefined;
+
+    // Persist workspace Markdown files BEFORE mutating SQLite so a disk write failure
+    // never leaves the database diverged from the workspace source of truth.
+    try {
+      if (nextSoulPrompt !== undefined) {
+        botWorkspaceStore.writePersona(existing.project_path, targetName, nextSoulPrompt);
+      }
+      if (nextWorkingStateObj !== undefined) {
+        botWorkspaceStore.writeWorkingState(existing.project_path, targetName, nextWorkingStateObj);
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new AppError(`Failed to persist Bot workspace files: ${message}`, {
+        code: 'BOT_WORKSPACE_WRITE_FAILED',
+        statusCode: 500,
       });
     }
 
@@ -715,8 +955,24 @@ export const botsService = {
           statusCode: 404,
         });
       }
-      return mapBotRow(updated);
+      const mapped = mapBotRow(updated);
+      broadcastBotsChanged(mapped.botId, 'updated');
+      return mapped;
     } catch (error) {
+      // Best-effort rollback of workspace files if the subsequent DB update failed (e.g. slug conflict).
+      try {
+        if (nextSoulPrompt !== undefined) {
+          botWorkspaceStore.writePersona(existing.project_path, existing.name, existing.soul_prompt);
+        }
+        if (nextWorkingStateObj !== undefined) {
+          botWorkspaceStore.writeWorkingState(existing.project_path, existing.name, currentWorking);
+        }
+      } catch (rollbackError) {
+        console.warn('[BotsService] Failed to roll back workspace files after DB update error:', {
+          botId,
+          error: rollbackError instanceof Error ? rollbackError.message : String(rollbackError),
+        });
+      }
       if (isUniqueConstraintError(error)) {
         throw new AppError(`Bot slug "${nextSlug ?? ''}" already exists in this project.`, {
           code: 'BOT_SLUG_CONFLICT',
@@ -728,10 +984,39 @@ export const botsService = {
   },
 
   /**
+   * Validates that merging a proposed L1 working-state patch onto the Bot's current
+   * workbench stays within the 2048-byte UTF-8 ceiling without mutating the database.
+   * Used by `/mcp/bots` (`bot_profile_propose`) so validation lives solely in the service layer.
+   */
+  validateProposedWorkingState(botId: string, patch: PatchBotWorkingStateInput): void {
+    const existing = botsDb.getById(botId);
+    if (!existing) {
+      throw new AppError(`Bot not found: ${botId}`, {
+        code: 'BOT_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+    const current = parseWorkingStateJson(existing.working_state_json);
+    serializeValidatedWorkingState({
+      activeGoals: patch.activeGoals !== undefined ? patch.activeGoals : current.activeGoals,
+      blockers: patch.blockers !== undefined ? patch.blockers : current.blockers,
+      nextWakeupNote: patch.nextWakeupNote !== undefined ? patch.nextWakeupNote : current.nextWakeupNote,
+    });
+  },
+
+  /**
    * Merges whitelisted L1 working-state fields in place while strictly enforcing
    * the 2048-byte serialized UTF-8 ceiling.
+   *
+   * When `options.expectedWorkingState` is provided (e.g. from `BotAutoConsolidator`),
+   * performs a compare-and-swap check against the latest persisted state so stale
+   * background extractions never overwrite concurrent foreground updates (`409 BOT_WORKING_STATE_CONFLICT`).
    */
-  patchWorkingState(botId: string, patch: PatchBotWorkingStateInput): BotRecord {
+  patchWorkingState(
+    botId: string,
+    patch: PatchBotWorkingStateInput,
+    options: { expectedWorkingState?: BotWorkingState } = {},
+  ): BotRecord {
     const existing = botsDb.getById(botId);
     if (!existing) {
       throw new AppError(`Bot not found: ${botId}`, {
@@ -746,7 +1031,19 @@ export const botsService = {
       });
     }
 
-    const current = parseWorkingStateJson(existing.working_state_json);
+    const currentRecord = hydrateBotFromWorkspace(existing);
+    const current = currentRecord.workingState;
+    const currentSerialized = serializeValidatedWorkingState(current);
+    if (options.expectedWorkingState !== undefined) {
+      const expectedSerialized = serializeValidatedWorkingState(options.expectedWorkingState);
+      if (currentSerialized !== expectedSerialized) {
+        throw new AppError('Bot working state changed concurrently; refusing stale overwrite.', {
+          code: 'BOT_WORKING_STATE_CONFLICT',
+          statusCode: 409,
+        });
+      }
+    }
+
     const nextState: BotWorkingState = {
       activeGoals: patch.activeGoals !== undefined ? patch.activeGoals : current.activeGoals,
       blockers: patch.blockers !== undefined ? patch.blockers : current.blockers,
@@ -754,14 +1051,47 @@ export const botsService = {
     };
 
     const serialized = serializeValidatedWorkingState(nextState);
-    const updated = botsDb.updateWorkingStateJson(botId, serialized);
+    const sanitizedNextState = parseWorkingStateJson(serialized);
+    const latestRowBeforeWrite = botsDb.getById(botId);
+    const expectedDbJson = latestRowBeforeWrite?.working_state_json ?? existing.working_state_json;
+
+    // Write `.bot/STATE.md` first so a disk I/O error never leaves SQLite ahead of disk.
+    try {
+      botWorkspaceStore.writeWorkingState(currentRecord.projectPath, currentRecord.name, sanitizedNextState);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new AppError(`Failed to write Bot working state file: ${message}`, {
+        code: 'BOT_WORKSPACE_WRITE_FAILED',
+        statusCode: 500,
+      });
+    }
+
+    const updated = options.expectedWorkingState !== undefined
+      ? botsDb.compareAndSwapWorkingStateJson(botId, expectedDbJson, serialized)
+      : botsDb.updateWorkingStateJson(botId, serialized);
     if (!updated) {
+      try {
+        botWorkspaceStore.writeWorkingState(currentRecord.projectPath, currentRecord.name, current);
+      } catch (rollbackError) {
+        console.warn('[BotsService] Failed to restore .bot/STATE.md after CAS conflict:', {
+          botId,
+          error: rollbackError instanceof Error ? rollbackError.message : String(rollbackError),
+        });
+      }
+      if (options.expectedWorkingState !== undefined) {
+        throw new AppError('Bot working state changed concurrently; refusing stale overwrite.', {
+          code: 'BOT_WORKING_STATE_CONFLICT',
+          statusCode: 409,
+        });
+      }
       throw new AppError(`Bot not found: ${botId}`, {
         code: 'BOT_NOT_FOUND',
         statusCode: 404,
       });
     }
-    return mapBotRow(updated);
+    const mapped = mapBotRow(updated);
+    broadcastBotsChanged(mapped.botId, 'working_state_patched');
+    return mapped;
   },
 
   /**
@@ -786,6 +1116,7 @@ export const botsService = {
     }
 
     await botDeactivationHook?.(botId, targetStatus);
+    broadcastBotsChanged(botId, targetStatus);
 
     return {
       bot: mapBotRow(result.bot),
@@ -795,6 +1126,112 @@ export const botsService = {
 
   archiveBot(botId: string): Promise<{ bot: BotRecord; disabledJobCount: number }> {
     return this.deactivateBot(botId, 'archived');
+  },
+
+  /**
+   * Permanently deletes an already-`archived` Bot:
+   * - Rejects active Bots with `409 BOT_NOT_ARCHIVED` so deletion stays a safe two-step workflow;
+   * - Stops workspace watchers / consolidators / tokens via deactivation hook and releases memory handles;
+   * - Atomically unbinds historical sessions (`bot_id = NULL`, keeping chats as regular project sessions),
+   *   removes bound scheduled jobs, and deletes the `bots` row (freeing `project_path`);
+   * - Preserves workspace root `AGENTS.md` and `MEMORY.md`; optionally removes `.bot/`
+   *   (`STATE.md`, `episodes/`, `knowledge/`, `ledger.jsonl`, `index.db`, `consolidation-cursors.json`)
+   *   when requested.
+   */
+  async deleteBot(
+    botId: string,
+    options: { cleanWorkspaceMeta?: boolean } = {},
+    memoryManager: BotMemoryManager = botMemoryManager,
+  ): Promise<{
+    botId: string;
+    projectPath: string;
+    unboundSessionCount: number;
+    deletedJobCount: number;
+    workspaceMetaCleaned: boolean;
+    workspaceMetaCleanupError: string | null;
+  }> {
+    const existing = botsDb.getById(botId);
+    if (!existing) {
+      throw new AppError(`Bot not found: ${botId}`, {
+        code: 'BOT_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+    if (existing.status !== 'archived') {
+      throw new AppError(`Bot "${existing.name}" must be archived before it can be permanently deleted.`, {
+        code: 'BOT_NOT_ARCHIVED',
+        statusCode: 409,
+      });
+    }
+
+    await botDeactivationHook?.(botId, 'deleted');
+
+    // Serialize deletion & optional `.bot/` cleanup on the workspace memory queue so any
+    // in-flight read completes first and any queued write sees the fence and aborts cleanly.
+    const { deleted, workspaceMetaCleaned, workspaceMetaCleanupError } = await memoryManager.runWorkspaceExclusive(
+      existing.project_path,
+      () => {
+        memoryManager.close(botId, existing.project_path);
+
+        const deletedRow = botsDb.deleteArchivedBot(botId);
+        if (deletedRow.status === 'not_found') {
+          throw new AppError(`Bot not found: ${botId}`, {
+            code: 'BOT_NOT_FOUND',
+            statusCode: 404,
+          });
+        }
+        if (deletedRow.status === 'not_archived') {
+          throw new AppError(`Bot "${deletedRow.bot.name}" must be archived before it can be permanently deleted.`, {
+            code: 'BOT_NOT_ARCHIVED',
+            statusCode: 409,
+          });
+        }
+
+        let cleaned = false;
+        let cleanupError: string | null = null;
+        if (options.cleanWorkspaceMeta) {
+          try {
+            cleaned = botWorkspaceStore.removeWorkspaceMetaDir(deletedRow.bot.project_path);
+          } catch (error) {
+            cleanupError = error instanceof Error ? error.message : String(error);
+            console.warn('[BotsService] Failed to remove workspace .bot/ directory during Bot deletion:', {
+              botId,
+              projectPath: deletedRow.bot.project_path,
+              error: cleanupError,
+            });
+          }
+        }
+
+        return {
+          deleted: deletedRow,
+          workspaceMetaCleaned: cleaned,
+          workspaceMetaCleanupError: cleanupError,
+        };
+      },
+    );
+
+    if (deleted.deletedJobCount > 0) {
+      broadcastScheduledJobsChanged();
+    }
+    broadcastBotsChanged(botId, 'deleted');
+    for (const sessionId of deleted.unboundSessionIds) {
+      void broadcastSessionUpserted(sessionId, { metadataOnly: true }).catch((error) => {
+        console.warn('[BotsService] Failed to broadcast unbound session after Bot deletion:', {
+          botId,
+          sessionId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }
+
+    return {
+      botId,
+      projectPath: deleted.bot.project_path,
+      unboundSessionCount: deleted.unboundSessionIds.length,
+      deletedJobCount: deleted.deletedJobCount,
+      workspaceMetaCleaned,
+      workspaceMetaCleanupError,
+    };
   },
 
   /**
@@ -809,6 +1246,16 @@ export const botsService = {
         statusCode: 404,
       });
     }
+    const activeInProject = botsDb.getByProjectPath(existing.project_path, { includeArchived: false });
+    if (activeInProject && activeInProject.bot_id !== botId) {
+      throw new AppError(
+        `Workspace "${existing.project_path}" already has active Bot "${activeInProject.name}". Each workspace can only have one active Bot.`,
+        {
+          code: 'BOT_PROJECT_CONFLICT',
+          statusCode: 409,
+        },
+      );
+    }
     const updated = botsDb.update(botId, { status: 'active' as BotStatus });
     if (!updated) {
       throw new AppError(`Bot not found: ${botId}`, {
@@ -816,65 +1263,19 @@ export const botsService = {
         statusCode: 404,
       });
     }
-    return mapBotRow(updated);
-  },
-
-  /**
-   * Lists Bot disk directories still queued for cleanup (e.g. after an earlier force-delete I/O failure).
-   */
-  listPendingStorageCleanups(): BotStorageCleanupRow[] {
-    return botsDb.listPendingStorageCleanups();
-  },
-
-  /**
-   * Idempotently drains persisted Bot disk cleanup entries one by one.
-   *
-   * Each entry is removed from `bot_storage_cleanup_queue` only after `purgeBotMemory`
-   * succeeds; failures record `last_error` and leave the entry queued for the next retry
-   * or startup sweep.
-   */
-  async drainPendingStorageCleanups(
-    memoryManager: BotMemoryManager = botMemoryManager,
-    options: { botIds?: string[] } = {},
-  ): Promise<{ cleanedBotIds: string[]; failed: Array<{ botId: string; error: string }> }> {
-    const allowed = options.botIds ? new Set(options.botIds) : null;
-    const pending = botsDb
-      .listPendingStorageCleanups()
-      .filter((entry) => !allowed || allowed.has(entry.bot_id));
-
-    const cleanedBotIds: string[] = [];
-    const failed: Array<{ botId: string; error: string }> = [];
-
-    for (const entry of pending) {
-      // Never purge disk memory for a Bot whose identity row still exists in SQLite
-      // (e.g. a previous project force-delete failed before the project row was deleted).
-      if (botsDb.getById(entry.bot_id)) {
-        botsDb.markStorageCleanupCompleted(entry.bot_id);
-        continue;
-      }
-      try {
-        await memoryManager.purgeBotMemory(entry.bot_id);
-        botsDb.markStorageCleanupCompleted(entry.bot_id);
-        cleanedBotIds.push(entry.bot_id);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        botsDb.recordStorageCleanupFailure(entry.bot_id, message);
-        failed.push({ botId: entry.bot_id, error: message });
-      }
-    }
-
-    return { cleanedBotIds, failed };
+    const hydrated = hydrateBotFromWorkspace(updated);
+    botActivationHook?.(hydrated);
+    broadcastBotsChanged(hydrated.botId, 'resumed');
+    return hydrated;
   },
 
   /**
    * Builds the `ProjectDeleteLifecycleHook` registered at the server composition root:
-   * - Soft archive (`force = false`): keeps Bot rows and disk ledgers, disables all bound
-   *   scheduled jobs, and invokes deactivation hooks for in-flight turns/tokens.
-   * - Force delete (`force = true`): persists all affected Bot ids into
-   *   `bot_storage_cleanup_queue` and deletes bound scheduled jobs BEFORE the project row
-   *   is removed, invokes deactivation hooks, and drains the cleanup queue after the DB
-   *   cascade commits. Any I/O failure leaves the failed Bot id(s) persisted so
-   *   `drainPendingStorageCleanups` can resume cleanly after failure or restart.
+   * - Soft archive (`force = false`): keeps Bot rows and workspace memory files intact, disables
+   *   all bound scheduled jobs, and invokes deactivation hooks for in-flight turns/tokens.
+   * - Force delete (`force = true`): invokes deactivation hooks, closes workspace `.bot/index.db`
+   *   handles, and deletes bound scheduled jobs atomically in the project deletion transaction
+   *   (cascading `bots` rows while leaving user workspace files untouched).
    */
   createProjectDeleteLifecycleHook(
     memoryManager: BotMemoryManager = botMemoryManager,
@@ -895,9 +1296,9 @@ export const botsService = {
         for (const bot of preDeleteBots) {
           await botDeactivationHook?.(bot.bot_id, 'project_force_deleted');
         }
-        // Close index handles before DB delete so file descriptors do not block disk purge.
+        // Close workspace index handle before DB delete so file descriptors are released cleanly.
         for (const bot of preDeleteBots) {
-          memoryManager.close(bot.bot_id);
+          memoryManager.close(bot.bot_id, projectPath);
         }
 
         let committedBotIds: string[] = [];
@@ -913,26 +1314,8 @@ export const botsService = {
             if (committedDeletedJobCount > 0) {
               broadcastScheduledJobsChanged();
             }
-            if (committedBotIds.length === 0) {
-              return;
-            }
             for (const botId of committedBotIds) {
-              memoryManager.close(botId);
-            }
-            const result = await botsService.drainPendingStorageCleanups(memoryManager, {
-              botIds: committedBotIds,
-            });
-            if (result.failed.length > 0) {
-              const summary = result.failed
-                .map((item) => `${item.botId}: ${item.error}`)
-                .join('; ');
-              throw new AppError(
-                `Failed to purge Bot storage directories (queued for retry): ${summary}`,
-                {
-                  code: 'BOT_STORAGE_CLEANUP_PENDING',
-                  statusCode: 500,
-                },
-              );
+              memoryManager.close(botId, projectPath);
             }
           },
         };

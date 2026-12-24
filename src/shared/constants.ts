@@ -81,6 +81,7 @@ type SettingsMainTabMeta = {
  */
 export const SETTINGS_MAIN_TABS: SettingsMainTabMeta[] = [
   { id: 'agents', label: 'Agents', keywords: 'agents subagents claude code', icon: Bot },
+  { id: 'bots', label: 'Bot Memory', keywords: 'bots memory embedding vector semantic omlx ollama', icon: Bot },
   { id: 'appearance', label: 'Appearance', keywords: 'appearance theme dark light language', icon: Palette },
   { id: 'git', label: 'Git', keywords: 'git github commits', icon: GitBranch },
   { id: 'api', label: 'API Tokens', keywords: 'api tokens auth keys', icon: KeyRound },
@@ -114,6 +115,17 @@ export const DEPTH_TIER_DEFAULTS: Record<string, string> = {
   high: 'High',
   xhigh: 'Xhigh',
   max: 'Max',
+};
+
+/**
+ * Fallback display labels for non-depth effort mode strings (e.g. `ultra`, `thinking`).
+ * Shared across `BotFormModal` and `BotConsolidationSettingsSection`.
+ */
+export const EFFORT_MODE_TITLES: Record<string, string> = {
+  ultra: 'Ultra',
+  ultracode: 'Ultracode',
+  persistent: 'Persistent',
+  thinking: 'Thinking',
 };
 
 // ---------------------------
@@ -323,3 +335,6 @@ export const BOT_COORDINATOR_PROVIDERS = ['zcode', 'claude', 'codex', 'antigravi
 
 /** Custom browser event dispatched whenever a Bot is created, updated, archived, restored, or its L1 state changes. */
 export const BOTS_CHANGED_EVENT = 'cloudcli:bots-changed';
+
+/** Custom browser event dispatched (e.g. from CommandPalette) to open the sidebar's global Tasks Hub dialog. */
+export const OPEN_TASKS_HUB_EVENT = 'cloudcli:open-tasks-hub';

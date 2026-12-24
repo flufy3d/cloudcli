@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -10,12 +10,6 @@ import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 
 import {
-  createBotMemoryManager,
-  createBotsRouter,
-  setBotDeactivationHook,
-} from '@/modules/bots/index.js';
-import type { BotMemoryManager } from '@/modules/bots/index.js';
-import {
   closeConnection,
   initializeDatabase,
   projectsDb,
@@ -24,6 +18,11 @@ import {
   userDb,
 } from '@/modules/database/index.js';
 import { AppError } from '@/shared/utils.js';
+
+import { createBotMemoryManager } from '../bot-memory-manager.service.js';
+import type { BotMemoryManager } from '../bot-memory-manager.service.js';
+import { createBotsRouter } from '../bots.routes.js';
+import { setBotDeactivationHook } from '../bots.service.js';
 
 type ApiEnvelope = {
   success?: boolean;
@@ -58,22 +57,20 @@ function readBot(body: ApiEnvelope): Record<string, unknown> {
 
 async function withBotsRoutes(runTest: (ctx: RoutesTestContext) => Promise<void>): Promise<void> {
   const previousDatabasePath = process.env.DATABASE_PATH;
-  const previousBotsDir = process.env.CLOUDCLI_BOTS_DIR;
   const tempDir = await mkdtemp(path.join(tmpdir(), 'cloudcli-bots-routes-'));
   const databasePath = path.join(tempDir, 'auth.db');
-  const botsDir = path.join(tempDir, 'bots');
   const projectPath = path.join(tempDir, 'workspace-routes');
+  await mkdir(projectPath, { recursive: true });
 
   closeConnection();
   process.env.DATABASE_PATH = databasePath;
-  process.env.CLOUDCLI_BOTS_DIR = botsDir;
   await initializeDatabase();
 
   const user = userDb.createUser('bots-route-tester', 'hash-placeholder');
   const createdProject = projectsDb.createProjectPath(projectPath, 'Bots Route Workspace');
   assert.ok(createdProject.project);
 
-  const memoryManager = createBotMemoryManager({ baseDir: botsDir });
+  const memoryManager = createBotMemoryManager({ externalProviders: [] });
   const deactivatedEvents: Array<{ botId: string; reason: string }> = [];
   setBotDeactivationHook((botId, reason) => {
     deactivatedEvents.push({ botId, reason });
@@ -139,11 +136,6 @@ async function withBotsRoutes(runTest: (ctx: RoutesTestContext) => Promise<void>
     } else {
       process.env.DATABASE_PATH = previousDatabasePath;
     }
-    if (previousBotsDir === undefined) {
-      delete process.env.CLOUDCLI_BOTS_DIR;
-    } else {
-      process.env.CLOUDCLI_BOTS_DIR = previousBotsDir;
-    }
     await rm(tempDir, { recursive: true, force: true });
   }
 }
@@ -184,7 +176,12 @@ test('/api/bots covers CRUD, cross-project listing, permission elevation guard, 
     const bot = readBot(created.body);
     const botId = bot.botId as string;
     assert.ok(botId);
-    assert.equal(bot.permissionMode, 'default');
+    const board = await request('POST', `/api/bots/${botId}/followups`, { action: 'list' });
+    assert.equal(board.status, 200);
+    assert.equal(readData(board.body).enabled, false);
+    const spoof = await request('POST', `/api/bots/${botId}/followups`, { action: 'list', owner: userId });
+    assert.equal(spoof.status, 400);
+    assert.equal(bot.permissionMode, 'acceptEdits');
     assert.equal(bot.defaultProvider, 'claude');
     assert.equal(bot.scheduledJobCount, 0);
     assert.equal(bot.activeSessionCount, 0);
@@ -480,5 +477,37 @@ test('/api/bots/:botId/memory supports query/filter pagination, manual invalidat
     const missingBotMem = await request('GET', '/api/bots/unknown-bot-id/memory');
     assert.equal(missingBotMem.status, 404);
     assert.equal(missingBotMem.body.error?.code, 'BOT_NOT_FOUND');
+
+    // DELETE /api/bots/:botId rejects active Bots with 409 BOT_NOT_ARCHIVED.
+    const rejectActiveDelete = await request('DELETE', `/api/bots/${botId}`);
+    assert.equal(rejectActiveDelete.status, 409);
+    assert.equal(rejectActiveDelete.body.error?.code, 'BOT_NOT_ARCHIVED');
+
+    // Archiving then calling DELETE /api/bots/:botId succeeds and returns 404 on subsequent lookup.
+    const archivedForDelete = await request('POST', `/api/bots/${botId}/archive`);
+    assert.equal(archivedForDelete.status, 200);
+
+    const deletedRes = await request('DELETE', `/api/bots/${botId}?cleanWorkspaceMeta=true`);
+    assert.equal(deletedRes.status, 200);
+    assert.equal(readData(deletedRes.body).botId, botId);
+
+    const afterDelete = await request('GET', `/api/bots/${botId}`);
+    assert.equal(afterDelete.status, 404);
+    assert.equal(afterDelete.body.error?.code, 'BOT_NOT_FOUND');
+  });
+});
+
+test('/api/bots/settings/embedding/{test,models} reject invalid payloads with 400', async () => {
+  await withBotsRoutes(async ({ request }) => {
+    const badTest = await request('POST', '/api/bots/settings/embedding/test', {
+      endpointUrl: 'ftp://invalid.example.com',
+      model: 'bge-m3',
+    });
+    assert.equal(badTest.status, 400);
+
+    const badModels = await request('POST', '/api/bots/settings/embedding/models', {
+      endpointUrl: 'not-a-url',
+    });
+    assert.equal(badModels.status, 400);
   });
 });

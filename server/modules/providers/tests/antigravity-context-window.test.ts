@@ -9,7 +9,7 @@
  * 3. `AntigravitySessionsProvider.fetchHistory` and `getTokenUsage` overriding
  *    stale `1048576` snapshots, preserving modern near-threshold snapshots,
  *    and populating `total` on transcript fallback.
- * 4. `AntigravityRuntimeProvider` print and ACP paths (Turn 1 DB commit, Turn 2
+ * 4. `AntigravityRuntimeProvider` ACP path (Turn 1 DB commit, Turn 2
  *    same-model live reading, Turn 3 mid-session model switch).
  */
 
@@ -269,7 +269,7 @@ test('AntigravitySessionsProvider overrides stale 1048576 snapshots and fills tr
   }
 });
 
-//----------------- RUNTIME (PRINT + ACP) TESTS ------------
+//----------------- RUNTIME (ACP) TESTS ------------
 
 const sharedStubDir = fsSync.mkdtempSync(path.join(os.tmpdir(), 'agy-ctx-shared-stub-'));
 const sharedStubPath = path.join(sharedStubDir, 'agy');
@@ -280,14 +280,6 @@ fsSync.writeFileSync(
 const fs = require('fs');
 const path = require('path');
 const Database = require(${JSON.stringify(betterSqlitePath)});
-
-if (process.argv[2] !== 'acp') {
-  const sid = process.env.AGY_PRINT_CONV_ID;
-  console.log(JSON.stringify({ event: 'init', conversation_id: sid, init: { cwd: '/tmp' } }));
-  console.log(JSON.stringify({ event: 'step_update', step_update: { step_index: 1, type: 'PLANNER_RESPONSE', content: 'ok', usage: { input_tokens: 1000, output_tokens: 50, total_tokens: 1050 } } }));
-  console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', usage: { input_tokens: 1000, output_tokens: 50, total_tokens: 1050 } } }));
-  process.exit(0);
-}
 
 const dbPath = process.env.AGY_TEST_DB_PATH;
 const convId = process.env.AGY_TEST_CONV_ID;
@@ -416,44 +408,6 @@ const createContext = (): ProviderRuntimeContext => ({
   resolveResumeModel: async () => undefined,
 });
 
-test('AntigravityRuntimeProvider print path uses real DB context window (and 0 when absent, never 1048576)', async () => {
-  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-ctx-print-'));
-
-  const restoreEnv = withEnv({
-    CLOUDCLI_ANTIGRAVITY_ACP: '0',
-    CLOUDCLI_ANTIGRAVITY_DATA_DIR: dataDir,
-    AGY_PRINT_CONV_ID: 'print-conv-with-db',
-  });
-
-  try {
-    writeConversationDb(path.join(dataDir, 'conversations', 'print-conv-with-db.db'), [
-      { idx: 0, data: buildGenMetadataBlob(512_000) },
-    ]);
-    await fs.mkdir(path.join(dataDir, 'brain', 'print-conv-with-db'), { recursive: true });
-
-    const runtime = new AntigravityRuntimeProvider();
-    const { messages, writer } = createWriter();
-    await runtime.run('hello', { sessionId: 'app-print-1' }, writer, createContext());
-
-    const totals = messages
-      .filter((m) => m.kind === 'status' && m.text === 'token_budget')
-      .map((m) => (m.tokenBudget as { total: number }).total);
-    assert.deepEqual(totals, [512_000, 512_000]);
-
-    // Without a conversation DB, total is 0 (unknown), never hardcoded 1048576
-    process.env.AGY_PRINT_CONV_ID = 'print-conv-no-db';
-    const second = createWriter();
-    await runtime.run('hello', { sessionId: 'app-print-2' }, second.writer, createContext());
-    const missingTotals = second.messages
-      .filter((m) => m.kind === 'status' && m.text === 'token_budget')
-      .map((m) => (m.tokenBudget as { total: number }).total);
-    assert.deepEqual(missingTotals, [0, 0]);
-  } finally {
-    restoreEnv();
-    await fs.rm(dataDir, { recursive: true, force: true });
-  }
-});
-
 test('AntigravityRuntimeProvider ACP path tracks real DB window across Turn 1 commit, Turn 2 reuse, and Turn 3 model switch', async () => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-ctx-acp-data-'));
   const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-ctx-acp-ws-'));
@@ -465,7 +419,6 @@ test('AntigravityRuntimeProvider ACP path tracks real DB window across Turn 1 co
   const blobClaude = buildGenMetadataBlob(840_000).toString('hex');
 
   const restoreEnv = withEnv({
-    CLOUDCLI_ANTIGRAVITY_ACP: '1',
     CLOUDCLI_ANTIGRAVITY_DATA_DIR: dataDir,
     AGY_TEST_DB_PATH: dbPath,
     AGY_TEST_CONV_ID: convId,

@@ -12,6 +12,7 @@ export { chatRunRegistry } from './services/chat-run-registry.service.js';
 // broadcastScheduledJobsChanged: used by the scheduled-jobs module so every
 // open composer banner and Scheduled tab refetches after any job change.
 export {
+  broadcastBotsChanged,
   broadcastExecutionTasksChanged,
   broadcastQueuedMessageDispatched,
   broadcastScheduledJobsChanged,
@@ -29,7 +30,11 @@ export {
 // worker sessions are tracked by the execution kernel without a reverse import.
 // setBotSessionTurnHook: injected by `server/index.ts` so Bot turns acquire
 // per-`botId` single-flight locks, build context, and inject session MCP.
+// abortDetachedChatTurn: used by the im-channels module to abort an active IM
+// run through the gateway so `chatRunRegistry` settles with `client_abort` and
+// never aborts an unrelated Web-initiated run.
 export {
+  abortDetachedChatTurn,
   emitRuntimeFailureFallback,
   runDetachedChatTurn,
   setBotSessionTurnHook,

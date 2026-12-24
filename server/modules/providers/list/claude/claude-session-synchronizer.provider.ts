@@ -2,6 +2,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { sessionsDb } from '@/modules/database/index.js';
+import { isBotContextPollutedTitle, stripBotContextEnvelopeText } from '@/shared/bot-context-envelope.js';
 import {
   buildLookupMap,
   extractFirstValidJsonlData,
@@ -219,10 +220,21 @@ export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
     // both only fill a nameless row and never drift an existing name.
     const scan = await this.scanTranscript(filePath, parsed.sessionId);
     const extractedTitle = scan.title;
-    const generated = extractedTitle?.generated ?? false;
-    let derivedName = extractedTitle?.name;
+    const sanitizeCandidate = (raw: string | null | undefined): string | undefined => {
+      if (!raw) {
+        return undefined;
+      }
+      const stripped = stripBotContextEnvelopeText(raw).trim();
+      if (!stripped || isBotContextPollutedTitle(stripped)) {
+        return undefined;
+      }
+      return stripped;
+    };
+    const sanitizedExtracted = sanitizeCandidate(extractedTitle?.name);
+    const generated = Boolean(sanitizedExtracted && (extractedTitle?.generated ?? false));
+    let derivedName = sanitizedExtracted;
     if (!derivedName && !generated) {
-      derivedName = nameMap.get(parsed.sessionId);
+      derivedName = sanitizeCandidate(nameMap.get(parsed.sessionId));
     }
 
     // App-created sessions are keyed by an app id, so disk-discovered provider
@@ -231,6 +243,7 @@ export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
       ?? sessionsDb.getSessionById(parsed.sessionId);
     const resolvedName = resolveSessionTitle({
       nameLocked: existingSession?.name_locked === 1,
+      isBotSession: Boolean(existingSession?.bot_id),
       existingName: existingSession?.custom_name,
       fallbackTitle: 'Untitled Claude Session',
       derived: { name: derivedName ?? null, generated },

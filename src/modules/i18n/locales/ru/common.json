@@ -218,12 +218,13 @@
   },
   "versionUpdate": {
     "title": "Доступно обновление",
+    "upToDate": "Установлена последняя версия",
     "buttons": {
       "close": "Закрыть",
       "later": "Позже"
     },
     "ariaLabels": {
-      "closeModal": "Закрыть модальное окно обновления версии",
+      "closeModal": "Закрыть",
       "showSidebar": "Показать боковую панель",
       "settings": "Настройки",
       "updateAvailable": "Доступно обновление",

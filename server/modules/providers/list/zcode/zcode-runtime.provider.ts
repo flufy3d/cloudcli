@@ -49,6 +49,10 @@ import type {
   ProviderRuntimeContext,
   ProviderRuntimeWriter,
   ProviderTokenUsageResult,
+  SideQuestionOutcome,
+  SideQuestionRequest,
+  SideQuestionSink,
+  ZcodeBashWatchdogCause,
 } from '@/shared/types.js';
 import { createCompleteMessage, createNormalizedMessage, generateMessageId, readObjectRecord, readOptionalString } from '@/shared/utils.js';
 import { notifyRunFailed, notifyRunStopped, rememberSessionReplyPreview } from '@/modules/notifications/index.js';
@@ -62,6 +66,7 @@ import {
 
 import { ZCodeMcpProvider } from './zcode-mcp.provider.js';
 import { zcodeBackgroundWork } from './zcode-background-work.js';
+import { ZCodeIdleSessions } from './zcode-idle-sessions.js';
 import { SESSION_LOST_METHOD } from './zcode-codec.js';
 import { listZCodeEngineTurns, observeZCodeEngineTurn } from './zcode-engine-turns.js';
 import { protocolClient } from './zcode-protocol.client.js';
@@ -81,6 +86,8 @@ import {
   resolveZCodeModelDefaultReasoningLevel,
   resolveZCodeModelRef,
 } from './zcode-models.provider.js';
+import { createZcodeBashWatchdog } from './zcode-background-bash-watchdog.js';
+import { askZCodeSideQuestion, hasActiveZCodeSideQuestionForParent } from './zcode-side-question.js';
 import { EngineSilenceTimeoutError, ZCodeRunLifecycle, resolveSilenceTimeoutMs } from './zcode-run-lifecycle.js';
 import type { RunHandle, RunSettle } from './zcode-run-lifecycle.js';
 
@@ -356,6 +363,13 @@ function bashSettleReconcileIntervalMs(): number {
 const bashSettleWatches = new Map<string, { timer: NodeJS.Timeout; engineSessionId: string }>();
 
 /**
+ * Read timeout for one watchdog output probe. A hung probe only delays the
+ * stall verdict to a later tick, so it fails fast instead of stalling the
+ * reconciler tick's fire-and-forget evaluation.
+ */
+const ZCODE_BASH_WATCHDOG_PROBE_TIMEOUT_MS = 5_000;
+
+/**
  * The acknowledgement a backgrounded Bash call completes with. Three wordings
  * exist engine-side (a `run_in_background` launch, an assistant-mode blocking
  * budget moved the call, the user backgrounded it manually) and all share the
@@ -374,6 +388,21 @@ const BACKGROUND_LAUNCH_ACK = /\bbackground\S*\s.*\bID:\s*(exec_[0-9a-f]{8}-[0-9
  * prompt went out, and the next run then resumes the still-unwritten session.
  */
 const sessionsAwaitingFirstPrompt = new Set<string>();
+
+/** Shared by the runtime, fork provider, and `zcode-side-question.ts` (via `deps`) so a directory release cannot race activation. */
+export const idleSessions = new ZCodeIdleSessions(
+  (id, appId) => sessionsAwaitingFirstPrompt.has(id)
+    || !!runLifecycle.handleOf(appId)
+    || zcodeBackgroundWork.hasSession(appId)
+    || runLifecycle.hasPendingPermissionsForSession(id)
+    || listZCodeEngineTurns().some((turn) => turn.engineSessionId === id)
+    || hasActiveZCodeSideQuestionForParent(id),
+  (id) => {
+    appliedPermissionModes.delete(id);
+    sessionsAwaitingFirstPrompt.delete(id);
+    runLifecycle.releaseSessionTarget(id);
+  },
+);
 
 /**
  * ZCode permissions facet: answers the engine's pending
@@ -494,7 +523,7 @@ const ZCODE_COMMAND_CLIENT_ID = 'cloudcli';
  * error the caller reports instead of a silent no-op.
  */
 async function sendZCodeCommand(
-  command: { commandId: string; sessionId: string; type: 'sendText' | 'stop'; payload: AnyRecord },
+  command: { commandId: string; sessionId: string; type: 'sendText' | 'stop' | 'cancelBackgroundWork'; payload: AnyRecord },
   acceptedStatuses: readonly string[],
   timeoutMs?: number,
 ): Promise<AnyRecord> {
@@ -547,6 +576,82 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
   readonly supportsTaskExecution = true;
   /** Phase 1.0 probe confirmed ZCode supports session-isolated HTTP MCP headers on session/create & resume. */
   readonly supportsCoordinator = true;
+  /** Answers `/btw` side questions on a disposable read-only `selection_side_chat` branch. */
+  readonly askSideQuestion = (
+    request: SideQuestionRequest,
+    sink: SideQuestionSink,
+  ): Promise<SideQuestionOutcome> => askZCodeSideQuestion(request, sink, { idleSessions });
+  /**
+   * Cancels leaked background Bash tasks: one running past its max-runtime
+   * budget, or one whose engine output has gone quiet for the stall budget.
+   * The bash settle reconciler's tick is the heartbeat; cancellation rides
+   * the engine's native `cancelBackgroundWork` command, which kills the
+   * task's process group, and the settled card is retired locally because
+   * the engine injects no settlement message for a watchdog cancel.
+   */
+  private readonly bashWatchdog = createZcodeBashWatchdog({
+    probe: async (engineSessionId, taskId) => {
+      try {
+        const result = await protocolClient.sendRequest<AnyRecord>(
+          'v4/conversation/backgroundBashOutput',
+          { sessionId: engineSessionId, workId: taskId },
+          ZCODE_BASH_WATCHDOG_PROBE_TIMEOUT_MS,
+        );
+        // An empty string is a valid silent signature — the exact leak shape
+        // this watchdog exists for — so only a missing/non-string field may
+        // collapse to "probe failed".
+        const output = result?.output;
+        return typeof output === 'string' ? output : undefined;
+      } catch (error) {
+        console.warn('[ZCode] background Bash watchdog probe failed:', {
+          engineSessionId,
+          taskId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return undefined;
+      }
+    },
+    cancel: async ({ appSessionKey, engineSessionId, taskId, cause, writer }) => {
+      // Between the tick's decision and this call the task may have settled
+      // normally; cancelling or writing a fake notice for it would be wrong.
+      if (!this.bashCardOutstanding(appSessionKey, taskId)) {
+        return { ok: true };
+      }
+      try {
+        await sendZCodeCommand(
+          {
+            commandId: randomUUID(),
+            sessionId: engineSessionId,
+            type: 'cancelBackgroundWork',
+            payload: { workId: taskId },
+          },
+          ['accepted'],
+        );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        // Rejections for tasks the engine no longer runs mean the leak is
+        // over; anything else is a real failure the retry may still fix.
+        const stale = message.includes('background_task_not_running')
+          || message.includes('background_task_not_found');
+        if (!stale) {
+          console.warn(`[ZCode] background Bash watchdog cancel failed for ${taskId} (${cause}): ${message}`);
+          return { ok: false, error: message };
+        }
+      }
+      if (!this.bashCardOutstanding(appSessionKey, taskId)) {
+        return { ok: true };
+      }
+      this.retireWatchdogCancelledTask(appSessionKey, engineSessionId, taskId, cause, writer);
+      return { ok: true };
+    },
+    onGiveUp: (appSessionKey, taskId, cause) => {
+      console.warn(
+        `[ZCode] background Bash ${taskId} survived both watchdog cancels (${cause}); giving up on session ${appSessionKey}`,
+      );
+    },
+    logger: { warn: (message) => console.warn(message) },
+  });
+
   constructor() {
     // Installed once per process: the bridge is stateless over the lifecycle
     // registries, so a single installation serves every run. (Per-run
@@ -589,6 +694,7 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     const suppressNotifications = options.suppressNotifications === true;
     let zcodeSessionId: string;
     let dynamicMcpInjected = false;
+    await idleSessions.beginOpen();
     try {
       const resolved = await this.resolveOrCreateSession(appSessionId, options, context, writer);
       zcodeSessionId = resolved.sessionId;
@@ -603,6 +709,8 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
         outcome: { failed: true, error },
       });
       throw error;
+    } finally {
+      idleSessions.endOpen();
     }
 
     // Register the session's persistent event-channel target for interactive
@@ -626,7 +734,13 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     const abortKey = appSessionId ?? zcodeSessionId;
     const notifySessionId = appSessionId ?? zcodeSessionId;
     const silenceTimeoutMs = resolveSilenceTimeoutMs();
-    const handle = runLifecycle.startRun({ abortKey, sessionId: zcodeSessionId, appSessionId, writer });
+    const handle = runLifecycle.startRun({
+      abortKey,
+      sessionId: zcodeSessionId,
+      appSessionId,
+      writer,
+      unattended: options.unattended === true,
+    });
 
     try {
       // The run's listener owns the whole stream from the moment the run
@@ -740,6 +854,9 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
       if (handle.owner === 'run') {
         context.resetLiveMessageState?.(zcodeSessionId);
         runLifecycle.dispose(handle);
+        if (options.residentBetweenTurns === false) {
+          void idleSessions.archive(appSessionId ?? zcodeSessionId);
+        }
       }
     }
   }
@@ -905,6 +1022,11 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
    */
   listEngineTurns(): ActiveEngineTurn[] {
     return listZCodeEngineTurns();
+  }
+
+  /** Archive requests use the same work and directory guards as idle release. */
+  releaseSession(sessionId: string): Promise<void> {
+    return idleSessions.archive(sessionId);
   }
 
   /**
@@ -1097,6 +1219,7 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     if (outstanding.length === 0) {
       clearInterval(watch.timer);
       bashSettleWatches.delete(appSessionKey);
+      this.bashWatchdog.clearSession(appSessionKey);
       return;
     }
     const settlements = readZCodeBackgroundSettlements(watch.engineSessionId);
@@ -1119,6 +1242,63 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
       writer.send(frame);
       this.retireZCodeBashTask(appSessionKey, frame, watch.engineSessionId, writer, false);
     }
+    // The watchdog rides this tick, on the set still outstanding *after* the
+    // settlement pass above — a task this tick just settled normally must not
+    // enter the watchdog. Its evaluation is fire-and-forget — a slow output
+    // probe only delays that task's verdict to a later tick, never the
+    // settlement handling above.
+    const stillOutstanding = zcodeBackgroundWork.list()
+      .find((work) => work.sessionId === appSessionKey)
+      ?.tasks.filter((task) => task.taskType === LOCAL_BASH_TASK_TYPE) ?? [];
+    void this.bashWatchdog.evaluate(stillOutstanding, {
+      appSessionKey,
+      engineSessionId: watch.engineSessionId,
+      writer,
+    });
+  }
+
+  /**
+   * Whether the registry still lists one local Bash card for the session.
+   * The watchdog checks before cancelling and again before writing its
+   * synthetic notice: between the tick's decision and the cancel command the
+   * task may have settled normally, and a settled task must get neither a
+   * cancel nor a fake settlement row.
+   */
+  private bashCardOutstanding(appSessionKey: string, taskId: string): boolean {
+    return zcodeBackgroundWork.list().some((work) => work.sessionId === appSessionKey
+      && work.tasks.some((task) => task.taskId === taskId));
+  }
+
+  /**
+   * Settles a watchdog-cancelled strip card locally: the engine kills the
+   * task without injecting the `<task-notification>` message the normal
+   * retirement paths key on, so the card would otherwise never leave the
+   * strip and the timeline would never show the cancellation. The synthetic
+   * notice goes out first (same order as the settle reconciler), with the
+   * settlement vocabulary's `stopped` status so the live row folds.
+   */
+  private retireWatchdogCancelledTask(
+    appSessionKey: string,
+    engineSessionId: string,
+    taskId: string,
+    cause: ZcodeBashWatchdogCause,
+    writer: ProviderRuntimeWriter,
+  ): void {
+    const frame = createNormalizedMessage({
+      // Derived from the engine task id so replays re-announce the same row
+      // instead of minting a new one (same pattern as the cancelled notice).
+      id: `${taskId}_watchdog_cancel_notice`,
+      sessionId: engineSessionId,
+      provider: 'zcode',
+      kind: 'task_notification',
+      taskId,
+      status: 'stopped',
+      summary: cause === 'stall'
+        ? 'Background command cancelled by the watchdog: stalled with no output'
+        : 'Background command cancelled by the watchdog: run-time limit exceeded',
+    });
+    writer.send(frame);
+    this.retireZCodeBashTask(appSessionKey, frame, engineSessionId, writer, false);
   }
 
   /**
@@ -1162,6 +1342,7 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     writer: ProviderRuntimeWriter,
     context: ProviderRuntimeContext,
   ): void {
+    idleSessions.touch(handle.sessionId);
     protocolClient.removeSessionListener(handle.sessionId, eventListener);
     if (zcodeBackgroundWork.hasSession(handle.abortKey) && runLifecycle.isNewestRunForEngineSession(handle)) {
       this.armSubagentWatcher(handle.sessionId, handle.abortKey, writer, context);
@@ -1278,10 +1459,12 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
       const sessionId = readOptionalString(params?.sessionId);
       if (!sessionId) {
         runLifecycle.retractAllPermissions('ZCode engine connection was lost');
+        idleSessions.forget();
         runLifecycle.releaseSessionTarget();
         return;
       }
       runLifecycle.retractSessionPermissions(sessionId, 'ZCode engine connection was lost');
+      idleSessions.forget(sessionId);
       runLifecycle.releaseSessionTarget(sessionId);
       return;
     }
@@ -1293,10 +1476,12 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
 
     if (event.type === 'session.closed') {
       runLifecycle.retractSessionPermissions(event.sessionId, 'The session has closed');
+      idleSessions.forget(event.sessionId);
       runLifecycle.releaseSessionTarget(event.sessionId);
       return;
     }
 
+    idleSessions.touch(event.sessionId);
     if (!runLifecycle.hasPendingPermissionsForSession(event.sessionId)) {
       return;
     }
@@ -1351,7 +1536,7 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     context: ProviderRuntimeContext,
     writer: ProviderRuntimeWriter,
   ): Promise<{ sessionId: string; resumed: boolean; dynamicMcpInjected: boolean }> {
-    const existingSessionId = appSessionId
+    const existingSessionId = appSessionId && options.forceNewSession !== true
       ? context.resolveProviderSessionId(appSessionId)
       : null;
 
@@ -1365,14 +1550,20 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     const extraMcpServers = Array.isArray(options.sessionMcpServers)
       ? (options.sessionMcpServers as ZCodeSessionExtraMcpServer[])
       : [];
-    const mcpServers = mcpWorkspacePath
-      ? await this.buildSessionMcpServers(appSessionId, mcpWorkspacePath, extraMcpServers)
-      : undefined;
-    const dynamicMcpInjected = extraMcpServers.length > 0 && Boolean(mcpServers);
+    const disableMcp = options.disableMcp === true;
+    const mcpServers = disableMcp
+      ? []
+      : mcpWorkspacePath
+        ? await this.buildSessionMcpServers(appSessionId, mcpWorkspacePath, extraMcpServers)
+        : undefined;
+    const dynamicMcpInjected = !disableMcp && extraMcpServers.length > 0 && Boolean(mcpServers);
 
     if (existingSessionId) {
       const resumed = await this.tryResumeSession(existingSessionId, mcpServers);
       if (resumed) {
+        const directory = readOptionalString(resumed.session?.workspace?.workspacePath)
+          ?? readOptionalString(options.workspacePath) ?? readOptionalString(options.cwd) ?? '';
+        idleSessions.track(existingSessionId, directory, appSessionId ?? existingSessionId);
         console.debug(`[ZCodeRuntime] Resumed existing session: ${existingSessionId}`);
         await this.repairSessionModelSelection(existingSessionId, resumed, options, context);
         return { sessionId: existingSessionId, resumed: true, dynamicMcpInjected };
@@ -1425,6 +1616,10 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     // engine validates the value against the model's own level list and just
     // logs `session_create.thought_level_skipped` for unsupported levels.
     const createThoughtLevel = createModelSelection?.modelSelection?.options?.reasoningLevel;
+    const toolAllowlist = Array.isArray(options.toolAllowlist)
+      ? options.toolAllowlist.filter((entry): entry is string => typeof entry === 'string')
+      : undefined;
+    const unattended = options.unattended === true;
 
     try {
       const result = await protocolClient.sendRequest<AnyRecord>(
@@ -1439,6 +1634,8 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
             : {}),
           ...(createThoughtLevel ? { thoughtLevel: createThoughtLevel } : {}),
           ...(mcpServers ? { mcpServers } : {}),
+          ...(toolAllowlist !== undefined ? { toolAllowlist } : {}),
+          ...(unattended ? { dynamicWorkflowEnabled: false, offPeakToolEnabled: false } : {}),
         }
       );
 
@@ -1455,6 +1652,8 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
         throw new Error('session/create returned no sessionId');
       }
 
+      idleSessions.track(newSessionId, readOptionalString(result?.session?.workspace?.workspacePath) ?? workspacePath,
+        appSessionId ?? newSessionId);
       writer.setSessionId?.(newSessionId);
       sessionsAwaitingFirstPrompt.add(newSessionId);
 
@@ -1641,10 +1840,11 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     options: AnyRecord,
   ): Promise<void> {
     const permissionMode = readOptionalString(options.permissionMode) ?? 'default';
+    const strictPermissionMode = options.strictPermissionMode === true;
 
     const zcodeMode = PERMISSION_MODE_MAP[permissionMode] ?? 'build';
 
-    if (appliedPermissionModes.get(sessionId) === zcodeMode) {
+    if (!strictPermissionMode && appliedPermissionModes.get(sessionId) === zcodeMode) {
       return;
     }
 
@@ -1658,7 +1858,13 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
       console.debug(`[ZCodeRuntime] Set mode for session ${sessionId}: ${permissionMode} → ${zcodeMode}`);
     } catch (error) {
       console.warn(`[ZCodeRuntime] Failed to set mode ${zcodeMode} for session ${sessionId}:`, error);
-      if (options.residentBetweenTurns === false || options.strictResume === true) throw error;
+      if (
+        options.residentBetweenTurns === false
+        || options.strictResume === true
+        || strictPermissionMode
+      ) {
+        throw error;
+      }
     }
   }
 

@@ -1,0 +1,1815 @@
+import { createHash, randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+import type {
+  BotConsolidationFact,
+  BotConsolidationPlan,
+  BotConsolidationTrigger,
+  BotWorkingState,
+  PatchBotWorkingStateInput,
+  PersistedConsolidationCursor,
+  PersistedPendingConsolidation,
+} from '@/shared/types.js';
+import { getErrorCode, isExistingDirectory, normalizeMemoryFactBody } from '@/shared/utils.js';
+
+const PERSONA_START_MARKER = '<!-- cloudcli-bot:persona:start -->';
+const PERSONA_END_MARKER = '<!-- cloudcli-bot:persona:end -->';
+const PERSONA_EMPTY_PLACEHOLDER = '<!-- Persona not configured yet. Chat with this Bot to generate one, or edit here directly. -->';
+const STATE_EMPTY_PLACEHOLDER = '<!-- none -->';
+
+const BOT_DIR_NAME = '.bot';
+const AGENTS_FILENAME = 'AGENTS.md';
+const MEMORY_FILENAME = 'MEMORY.md';
+const STATE_FILENAME = 'STATE.md';
+const LEDGER_FILENAME = 'ledger.jsonl';
+const CONSOLIDATION_CURSORS_FILENAME = 'consolidation-cursors.json';
+const EPISODES_DIR_NAME = 'episodes';
+const KNOWLEDGE_DIR_NAME = 'knowledge';
+const MEMORY_ARCHIVE_FILENAME = 'memory-archive.md';
+const MEMORY_ARCHIVE_HINT_LINE = '> 更早的长期记忆已自动归档至 .bot/knowledge/memory-archive.md，对话时按语义自动召回。';
+const MEMORY_RECORD_TAG_REGEX = /\s*<!--\s*mem:([^\s>]+)\s*-->\s*$/;
+
+const VALID_PENDING_FACT_CATEGORIES: readonly string[] = ['observation', 'experience', 'decision', 'preference'];
+/** Widest epoch value `Date` can represent (±8,640,000,000,000,000 ms). */
+const MAX_ABS_EPOCH_MS = 8_640_000_000_000_000;
+
+/**
+ * Resolves the absolute path to a Bot workspace's `AGENTS.md`.
+ * Consumed by `bots.service.ts` and tests.
+ */
+export function getBotAgentsFilePath(projectPath: string): string {
+  return path.join(projectPath, AGENTS_FILENAME);
+}
+
+/**
+ * Resolves the absolute path to a Bot workspace's `MEMORY.md`.
+ * Consumed by `bots.service.ts` and tests.
+ */
+export function getBotMemoryFilePath(projectPath: string): string {
+  return path.join(projectPath, MEMORY_FILENAME);
+}
+
+/**
+ * Resolves the absolute path to a Bot workspace's `.bot/STATE.md`.
+ * Consumed by `bots.service.ts` and tests.
+ */
+export function getBotStateFilePath(projectPath: string): string {
+  return path.join(projectPath, BOT_DIR_NAME, STATE_FILENAME);
+}
+
+/**
+ * Resolves the absolute path to a Bot workspace's `.bot/ledger.jsonl` — the sole
+ * append-only structured memory event ledger for this workspace.
+ * Consumed by `bot-ledger.store.ts` and tests.
+ */
+export function getBotLedgerPath(projectPath: string): string {
+  return path.join(projectPath, BOT_DIR_NAME, LEDGER_FILENAME);
+}
+
+/**
+ * Resolves the directory path for a Bot's daily mid-term episode logs (`.bot/episodes`).
+ * Consumed by `bot-workspace.store.ts`, `bot-auto-consolidator.service.ts`, and tests.
+ */
+export function getBotEpisodesDirPath(projectPath: string): string {
+  return path.join(projectPath, BOT_DIR_NAME, EPISODES_DIR_NAME);
+}
+
+/**
+ * Formats a Date into the local calendar `YYYY-MM-DD` key used for daily episode files.
+ * Consumed by `bot-workspace.store.ts` and `bot-auto-consolidator.service.ts`.
+ */
+export function formatEpisodeDateKey(date: Date = new Date()): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * Accepts only a real calendar date written as `YYYY-MM-DD`. `dateKey` becomes part of an episode
+ * file path, so anything else (path fragments, `2026-02-30`, `2026-13-01`) must be refused
+ * before it reaches the filesystem. Consumed by the checkpoint parser and `appendEpisodeEntry`.
+ */
+function isRealEpisodeDateKey(dateKey: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateKey);
+  if (!match) {
+    return false;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const probe = new Date(year, month - 1, day);
+  return probe.getFullYear() === year && probe.getMonth() === month - 1 && probe.getDate() === day;
+}
+
+/**
+ * Resolves the daily episode Markdown path `<projectPath>/.bot/episodes/YYYY-MM-DD.md`.
+ * Consumed by `bot-workspace.store.ts` and tests.
+ */
+export function getBotEpisodeFilePath(projectPath: string, dateKey: string): string {
+  return path.join(getBotEpisodesDirPath(projectPath), `${dateKey}.md`);
+}
+
+function getBotConsolidationCursorsPath(projectPath: string): string {
+  return path.join(projectPath, BOT_DIR_NAME, CONSOLIDATION_CURSORS_FILENAME);
+}
+
+function getBotMemoryArchiveFilePath(projectPath: string): string {
+  return path.join(projectPath, BOT_DIR_NAME, KNOWLEDGE_DIR_NAME, MEMORY_ARCHIVE_FILENAME);
+}
+
+function buildInitialMemoryArchiveContent(botName: string): string {
+  const safeName = botName.trim() || 'Bot';
+  return [
+    `# Archived Core Memory — ${safeName}`,
+    '',
+    '> Automatically archived from `MEMORY.md` when core memory exceeds its active budget. Entries remain active in recall.',
+    '',
+    '## 用户偏好与习惯',
+    '',
+    '## 关键决策与原则',
+    '',
+  ].join('\n');
+}
+
+function atomicWriteUtf8(filePath: string, content: string): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tempPath = `${filePath}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tempPath, content, 'utf8');
+    fs.renameSync(tempPath, filePath);
+  } catch (error) {
+    try {
+      fs.unlinkSync(tempPath);
+    } catch {
+      // Best-effort temp cleanup.
+    }
+    throw error;
+  }
+}
+
+type GitExcludeTarget = {
+  excludePath: string;
+  entry: string;
+  acceptedExistingEntries: ReadonlySet<string>;
+};
+
+/**
+ * Escapes Git ignore / fnmatch pattern metacharacters inside a repository-relative
+ * path so directory names containing `[id]`, `*`, `?`, `\`, leading `#`/`!`, or
+ * trailing spaces match literally in `.git/info/exclude`.
+ */
+function escapeGitIgnorePath(repoRelativePath: string): string {
+  return repoRelativePath
+    .split('/')
+    .map((segment, index) => {
+      let escaped = segment.replace(/[\\*?[\]]/g, '\\$&');
+      if (index === 0 && (escaped.startsWith('#') || escaped.startsWith('!'))) {
+        escaped = `\\${escaped}`;
+      }
+      if (escaped.endsWith(' ')) {
+        escaped = escaped.replace(/ +$/, (spaces) => spaces.replace(/ /g, '\\ '));
+      }
+      return escaped;
+    })
+    .join('/');
+}
+
+/**
+ * Walks upward from `projectPath` to locate the enclosing Git repository or linked
+ * worktree root so Bot workspaces bound to subdirectories still write `.bot/` into
+ * `<common-git-dir>/info/exclude` using a repo-relative anchored literal pattern.
+ */
+function resolveGitExcludeTarget(projectPath: string): GitExcludeTarget | null {
+  const startDir = path.resolve(projectPath);
+  let current = startDir;
+
+  while (true) {
+    const dotGitPath = path.join(current, '.git');
+    let stat: fs.Stats | null = null;
+    try {
+      stat = fs.statSync(dotGitPath);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        console.warn('[BotWorkspaceStore] Failed to stat .git while locating exclude file:', {
+          projectPath,
+          dotGitPath,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return null;
+      }
+    }
+
+    if (stat) {
+      let excludePath: string | null = null;
+      if (stat.isDirectory()) {
+        excludePath = path.join(dotGitPath, 'info', 'exclude');
+      } else if (stat.isFile()) {
+        try {
+          const content = fs.readFileSync(dotGitPath, 'utf8');
+          const match = content.match(/^gitdir:\s*(.+)$/m);
+          if (match?.[1]) {
+            const gitDir = path.resolve(current, match[1].trim());
+            const commondirFile = path.join(gitDir, 'commondir');
+            if (fs.existsSync(commondirFile)) {
+              const commonRel = fs.readFileSync(commondirFile, 'utf8').trim();
+              excludePath = commonRel
+                ? path.resolve(gitDir, commonRel, 'info', 'exclude')
+                : path.join(gitDir, 'info', 'exclude');
+            } else {
+              excludePath = path.join(gitDir, 'info', 'exclude');
+            }
+          }
+        } catch (error) {
+          console.warn('[BotWorkspaceStore] Failed to read .git file while locating exclude file:', {
+            projectPath,
+            dotGitPath,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return null;
+        }
+      }
+
+      if (!excludePath) {
+        return null;
+      }
+
+      const rel = path.relative(current, startDir).split(path.sep).join('/');
+      if (!rel) {
+        return {
+          excludePath,
+          entry: '.bot/',
+          acceptedExistingEntries: new Set(['.bot/', '.bot', '/.bot/', '/.bot']),
+        };
+      }
+      const escapedRel = escapeGitIgnorePath(rel);
+      const anchored = `/${escapedRel}/.bot/`;
+      return {
+        excludePath,
+        entry: anchored,
+        acceptedExistingEntries: new Set([
+          anchored,
+          `${escapedRel}/.bot/`,
+          `/${escapedRel}/.bot`,
+          `${escapedRel}/.bot`,
+          '.bot/',
+          '.bot',
+        ]),
+      };
+    }
+
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return null;
+    }
+    current = parent;
+  }
+}
+
+/**
+ * Idempotently appends `.bot/` (or `/<subdir>/.bot/` when bound to a repository subdirectory)
+ * to the enclosing Git repo's `.git/info/exclude` (supporting regular repos and linked worktrees)
+ * so Bot metadata and ledgers never pollute `git status`.
+ * Consumed by `bot-workspace.store.ts` and `bot-ledger.store.ts`.
+ */
+export function ensureGitExcludeForBotDir(projectPath: string): void {
+  const target = resolveGitExcludeTarget(projectPath);
+  if (!target) {
+    return;
+  }
+  try {
+    fs.mkdirSync(path.dirname(target.excludePath), { recursive: true });
+    const existing = fs.existsSync(target.excludePath) ? fs.readFileSync(target.excludePath, 'utf8') : '';
+    const lines = existing.split(/\r?\n/).map((line) => line.trim());
+    if (lines.some((line) => target.acceptedExistingEntries.has(line))) {
+      return;
+    }
+    const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
+    fs.appendFileSync(target.excludePath, `${prefix}${target.entry}\n`, 'utf8');
+  } catch (error) {
+    console.warn('[BotWorkspaceStore] Could not update .git/info/exclude for .bot/:', {
+      projectPath,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+function formatPersonaBlock(soulPrompt: string): string {
+  const trimmed = soulPrompt.trim();
+  const body = trimmed || PERSONA_EMPTY_PLACEHOLDER;
+  return `${PERSONA_START_MARKER}\n${body}\n${PERSONA_END_MARKER}`;
+}
+
+function buildInitialAgentsContent(botName: string, soulPrompt: string): string {
+  return [
+    `# ${botName} — Persona & Operating Rules`,
+    '',
+    '> Managed by CloudCLI Bot. You can refine this via chat proposals or edit this file directly.',
+    '',
+    formatPersonaBlock(soulPrompt),
+    '',
+  ].join('\n');
+}
+
+function buildInitialMemoryContent(botName: string): string {
+  return [
+    `# Memory — ${botName}`,
+    '',
+    '> Core long-term memory: stable user preferences, key environment details, and durable decisions.',
+    '',
+    '## Preferences & Principles',
+    '',
+    '## Decisions & Knowledge',
+    '',
+  ].join('\n');
+}
+
+function formatWorkingStateMarkdown(botName: string, state: BotWorkingState): string {
+  const goalsSection = state.activeGoals.length > 0
+    ? state.activeGoals.map((goal) => `- [ ] ${goal.replace(/\r?\n+/g, ' ').trim()}`).join('\n')
+    : STATE_EMPTY_PLACEHOLDER;
+  const blockersSection = state.blockers.length > 0
+    ? state.blockers.map((blocker) => `- ${blocker.replace(/\r?\n+/g, ' ').trim()}`).join('\n')
+    : STATE_EMPTY_PLACEHOLDER;
+  const wakeupSection = state.nextWakeupNote.trim() || STATE_EMPTY_PLACEHOLDER;
+
+  return [
+    `# Workbench State — ${botName}`,
+    '',
+    '> Short-term working state auto-maintained by the Bot.',
+    '',
+    '## Active Goals',
+    goalsSection,
+    '',
+    '## Blockers',
+    blockersSection,
+    '',
+    '## Next Wakeup Note',
+    wakeupSection,
+    '',
+  ].join('\n');
+}
+
+function stripHtmlComments(text: string): string {
+  return text.replace(/<!--[\s\S]*?-->/g, '').trim();
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string');
+}
+
+/**
+ * Validates the nested `plan` of a pending checkpoint and rebuilds it from its known fields.
+ * Everything the consolidator dereferences during replay is checked here: a malformed field would
+ * otherwise make every recovery attempt throw while the checkpoint stays on disk. Harmless
+ * deviations the consolidator already tolerates (`null` for an optional field) are normalized
+ * instead of rejected, so a usable checkpoint is never discarded.
+ */
+function parsePersistedPendingPlan(raw: unknown): { plan?: BotConsolidationPlan; rejection?: string } {
+  if (!isPlainRecord(raw)) {
+    return { rejection: 'plan is not an object' };
+  }
+  if (typeof raw.episodeSummary !== 'string') {
+    return { rejection: 'plan.episodeSummary is not a string' };
+  }
+
+  let episodeBullets: string[] | undefined;
+  if (raw.episodeBullets !== undefined && raw.episodeBullets !== null) {
+    if (!isStringArray(raw.episodeBullets)) {
+      return { rejection: 'plan.episodeBullets is not a string array' };
+    }
+    episodeBullets = [...raw.episodeBullets];
+  }
+
+  let statePatch: PatchBotWorkingStateInput | undefined;
+  if (raw.statePatch !== undefined && raw.statePatch !== null) {
+    const patch = raw.statePatch;
+    if (!isPlainRecord(patch)) {
+      return { rejection: 'plan.statePatch is not an object' };
+    }
+    if (patch.activeGoals !== undefined && patch.activeGoals !== null && !isStringArray(patch.activeGoals)) {
+      return { rejection: 'plan.statePatch.activeGoals is not a string array' };
+    }
+    if (patch.blockers !== undefined && patch.blockers !== null && !isStringArray(patch.blockers)) {
+      return { rejection: 'plan.statePatch.blockers is not a string array' };
+    }
+    if (patch.nextWakeupNote !== undefined && patch.nextWakeupNote !== null && typeof patch.nextWakeupNote !== 'string') {
+      return { rejection: 'plan.statePatch.nextWakeupNote is not a string' };
+    }
+    const candidate: PatchBotWorkingStateInput = {
+      ...(isStringArray(patch.activeGoals) ? { activeGoals: [...patch.activeGoals] } : {}),
+      ...(isStringArray(patch.blockers) ? { blockers: [...patch.blockers] } : {}),
+      ...(typeof patch.nextWakeupNote === 'string' ? { nextWakeupNote: patch.nextWakeupNote } : {}),
+    };
+    statePatch = Object.keys(candidate).length > 0 ? candidate : undefined;
+  }
+
+  let durableFacts: BotConsolidationFact[] | undefined;
+  if (raw.durableFacts !== undefined && raw.durableFacts !== null) {
+    if (!Array.isArray(raw.durableFacts)) {
+      return { rejection: 'plan.durableFacts is not an array' };
+    }
+    durableFacts = [];
+    for (const [index, item] of raw.durableFacts.entries()) {
+      if (!isPlainRecord(item) || typeof item.content !== 'string') {
+        return { rejection: `plan.durableFacts[${index}].content is not a string` };
+      }
+      if (typeof item.category !== 'string' || !VALID_PENDING_FACT_CATEGORIES.includes(item.category)) {
+        return { rejection: `plan.durableFacts[${index}].category is not a known memory category` };
+      }
+      const fact: BotConsolidationFact = { content: item.content, category: item.category as BotConsolidationFact['category'] };
+      const importance = item.importance;
+      if (importance !== undefined && importance !== null) {
+        if (typeof importance !== 'number' || !Number.isInteger(importance) || importance < 1 || importance > 5) {
+          return { rejection: `plan.durableFacts[${index}].importance is not an integer 1..5` };
+        }
+        fact.importance = importance;
+      }
+      const tags = item.tags;
+      if (tags !== undefined && tags !== null) {
+        if (!isStringArray(tags)) {
+          return { rejection: `plan.durableFacts[${index}].tags is not a string array` };
+        }
+        fact.tags = [...tags];
+      }
+      const supersedesRecordId = item.supersedesRecordId;
+      if (supersedesRecordId !== undefined && supersedesRecordId !== null) {
+        if (
+          typeof supersedesRecordId !== 'string'
+          || !supersedesRecordId.trim()
+          || supersedesRecordId.trim().length > 200
+        ) {
+          return { rejection: `plan.durableFacts[${index}].supersedesRecordId is not a valid recordId` };
+        }
+        fact.supersedesRecordId = supersedesRecordId.trim();
+      }
+      durableFacts.push(fact);
+    }
+  }
+
+  let invalidatedRecordIds: string[] | undefined;
+  if (raw.invalidatedRecordIds !== undefined && raw.invalidatedRecordIds !== null) {
+    if (!isStringArray(raw.invalidatedRecordIds)) {
+      return { rejection: 'plan.invalidatedRecordIds is not a string array' };
+    }
+    const cleanedIds: string[] = [];
+    const seenIds = new Set<string>();
+    for (const [index, rawId] of raw.invalidatedRecordIds.entries()) {
+      const trimmed = rawId.trim();
+      if (!trimmed || trimmed.length > 200) {
+        return { rejection: `plan.invalidatedRecordIds[${index}] is not a valid recordId` };
+      }
+      if (!seenIds.has(trimmed)) {
+        seenIds.add(trimmed);
+        cleanedIds.push(trimmed);
+      }
+    }
+    if (cleanedIds.length > 0) {
+      invalidatedRecordIds = cleanedIds;
+    }
+  }
+
+  const hasContent = Boolean(
+    raw.episodeSummary.trim()
+    || statePatch
+    || (durableFacts && durableFacts.length > 0)
+    || (invalidatedRecordIds && invalidatedRecordIds.length > 0),
+  );
+  if (!hasContent) {
+    return { rejection: 'plan has no episodeSummary, statePatch, durableFacts, or invalidatedRecordIds' };
+  }
+
+  return {
+    plan: {
+      episodeSummary: raw.episodeSummary,
+      ...(episodeBullets ? { episodeBullets } : {}),
+      ...(statePatch ? { statePatch } : {}),
+      ...(durableFacts ? { durableFacts } : {}),
+      ...(invalidatedRecordIds ? { invalidatedRecordIds } : {}),
+    },
+  };
+}
+
+/**
+ * Strictly validates one pending-consolidation checkpoint read back from disk. Returns either the
+ * normalized `pending` or a `rejection` reason; the caller keeps the cursor position either way
+ * and logs the rejection.
+ */
+function parsePersistedPendingConsolidation(raw: unknown): {
+  pending?: PersistedPendingConsolidation;
+  rejection?: string;
+} {
+  if (raw === undefined || raw === null) {
+    return {};
+  }
+  if (!isPlainRecord(raw)) {
+    return { rejection: 'checkpoint is not an object' };
+  }
+  if (typeof raw.baseOpKey !== 'string' || !raw.baseOpKey.trim()) {
+    return { rejection: 'baseOpKey is missing' };
+  }
+  if (typeof raw.dateKey !== 'string' || !isRealEpisodeDateKey(raw.dateKey)) {
+    return { rejection: 'dateKey is not a real YYYY-MM-DD date' };
+  }
+  if (
+    typeof raw.timestampMs !== 'number'
+    || !Number.isInteger(raw.timestampMs)
+    || Math.abs(raw.timestampMs) > MAX_ABS_EPOCH_MS
+  ) {
+    return { rejection: 'timestampMs is not a valid integer epoch time' };
+  }
+  if (
+    raw.trigger !== 'idle'
+    && raw.trigger !== 'clear'
+    && raw.trigger !== 'rotation'
+    && raw.trigger !== 'compact'
+  ) {
+    return { rejection: 'trigger is not a known consolidation trigger' };
+  }
+
+  const parsedPlan = parsePersistedPendingPlan(raw.plan);
+  if (!parsedPlan.plan) {
+    return { rejection: parsedPlan.rejection ?? 'plan is missing' };
+  }
+
+  const state = raw.baselineWorkingState;
+  if (
+    !isPlainRecord(state)
+    || !isStringArray(state.activeGoals)
+    || !isStringArray(state.blockers)
+    || typeof state.nextWakeupNote !== 'string'
+  ) {
+    return { rejection: 'baselineWorkingState is malformed' };
+  }
+  const baselineWorkingState: BotWorkingState = {
+    activeGoals: [...state.activeGoals],
+    blockers: [...state.blockers],
+    nextWakeupNote: state.nextWakeupNote,
+  };
+
+  return {
+    pending: {
+      baseOpKey: raw.baseOpKey,
+      dateKey: raw.dateKey,
+      timestampMs: raw.timestampMs,
+      trigger: raw.trigger,
+      plan: parsedPlan.plan,
+      baselineWorkingState,
+    },
+  };
+}
+
+function parseMemoryBulletLine(rawLine: string): { isBullet: boolean; body: string; recordId: string | null } {
+  const trimmed = rawLine.trim();
+  if (!/^[-*]\s+/.test(trimmed)) {
+    return { isBullet: false, body: '', recordId: null };
+  }
+  const tagMatch = MEMORY_RECORD_TAG_REGEX.exec(trimmed);
+  const recordId = tagMatch?.[1] ?? null;
+  const withoutTag = trimmed.replace(MEMORY_RECORD_TAG_REGEX, '');
+  const body = stripHtmlComments(withoutTag.replace(/^[-*]\s+/, '')).trim();
+  return { isBullet: true, body, recordId };
+}
+
+function formatMemoryBullet(cleaned: string, recordId?: string): string {
+  return recordId?.trim() ? `- ${cleaned} <!-- mem:${recordId.trim()} -->` : `- ${cleaned}`;
+}
+
+function computeUtf8Sha256(raw: string): string {
+  return createHash('sha256').update(raw, 'utf8').digest('hex');
+}
+
+type ParsedMemoryBullet = {
+  lineIndex: number;
+  leadingIndent: string;
+  bulletMarker: '-' | '*';
+  body: string;
+  normalizedBody: string;
+  recordId: string | null;
+  category: 'preference' | 'decision';
+};
+
+type ParsedMemoryDocument = {
+  sha256: string;
+  lines: string[];
+  bullets: ParsedMemoryBullet[];
+};
+
+function parseMemoryDocumentContent(raw: string): ParsedMemoryDocument {
+  const lines = raw.split(/\r?\n/);
+  const bullets: ParsedMemoryBullet[] = [];
+  let h2Category: 'preference' | 'decision' = 'decision';
+  let currentCategory: 'preference' | 'decision' = 'decision';
+  let activeFenceChar: '`' | '~' | null = null;
+  let activeFenceLen = 0;
+
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    const rawLine = lines[lineIndex] ?? '';
+    const trimmed = rawLine.trim();
+
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch?.[1]) {
+      const fenceToken = fenceMatch[1];
+      const fenceChar = fenceToken[0] as '`' | '~';
+      if (activeFenceChar === null) {
+        activeFenceChar = fenceChar;
+        activeFenceLen = fenceToken.length;
+        continue;
+      }
+      if (
+        activeFenceChar === fenceChar
+        && fenceToken.length >= activeFenceLen
+        && new RegExp(`^${fenceChar}{${activeFenceLen},}\\s*$`).test(trimmed)
+      ) {
+        activeFenceChar = null;
+        activeFenceLen = 0;
+        continue;
+      }
+    }
+    if (activeFenceChar !== null) {
+      continue;
+    }
+
+    if (/^#\s+/.test(trimmed)) {
+      h2Category = 'decision';
+      currentCategory = 'decision';
+      continue;
+    }
+
+    if (/^##\s+/.test(trimmed)) {
+      const headingText = trimmed.replace(/^##\s+/, '').trim().toLowerCase();
+      h2Category = (
+        headingText.includes('preference')
+        || headingText.includes('偏好')
+        || headingText.includes('习惯')
+      )
+        ? 'preference'
+        : 'decision';
+      currentCategory = h2Category;
+      continue;
+    }
+
+    if (/^###\s+/.test(trimmed)) {
+      const headingText = trimmed.replace(/^###\s+/, '').trim().toLowerCase();
+      if (
+        headingText.includes('preference')
+        || headingText.includes('偏好')
+        || headingText.includes('习惯')
+      ) {
+        currentCategory = 'preference';
+      } else if (
+        headingText.includes('decision')
+        || headingText.includes('决策')
+      ) {
+        currentCategory = 'decision';
+      } else {
+        currentCategory = h2Category;
+      }
+      continue;
+    }
+
+    // Only top-level bullets (0-1 leading space, no tabs) become standalone ledger facts;
+    // indented sub-bullets remain attached to their parent note in MEMORY.md.
+    const markerMatch = /^([ ]{0,1})([-*])\s+/.exec(rawLine);
+    if (!markerMatch) {
+      continue;
+    }
+    const parsed = parseMemoryBulletLine(rawLine);
+    if (!parsed.isBullet || !parsed.body) {
+      continue;
+    }
+    const normalizedBody = normalizeMemoryFactBody(parsed.body);
+    if (!normalizedBody) {
+      continue;
+    }
+    bullets.push({
+      lineIndex,
+      leadingIndent: markerMatch[1] ?? '',
+      bulletMarker: markerMatch[2] === '*' ? '*' : '-',
+      body: parsed.body,
+      normalizedBody,
+      recordId: parsed.recordId,
+      category: currentCategory,
+    });
+  }
+
+  return {
+    sha256: computeUtf8Sha256(raw),
+    lines,
+    bullets,
+  };
+}
+
+function extractPersonaBlock(raw: string): { found: boolean; value: string } {
+  const startIdx = raw.indexOf(PERSONA_START_MARKER);
+  if (startIdx === -1) {
+    return { found: false, value: '' };
+  }
+  const contentStart = startIdx + PERSONA_START_MARKER.length;
+  const endIdx = raw.indexOf(PERSONA_END_MARKER, contentStart);
+  if (endIdx === -1) {
+    return { found: false, value: '' };
+  }
+  const inner = raw.slice(contentStart, endIdx);
+  return { found: true, value: stripHtmlComments(inner) };
+}
+
+function parseBulletItem(line: string): { text: string; completed: boolean } | null {
+  const trimmed = line.trim();
+  const checkboxMatch = trimmed.match(/^[-*]\s+\[([ xX])\]\s+(.+)$/);
+  if (checkboxMatch) {
+    return {
+      completed: checkboxMatch[1].toLowerCase() === 'x',
+      text: checkboxMatch[2].trim(),
+    };
+  }
+  const plainMatch = trimmed.match(/^[-*]\s+(.+)$/);
+  if (plainMatch) {
+    return {
+      completed: false,
+      text: plainMatch[1].trim(),
+    };
+  }
+  return null;
+}
+
+/**
+ * Parses `.bot/STATE.md` into structured `BotWorkingState`.
+ * Checked goal checkboxes (`- [x] ...`) are treated as completed and omitted from `activeGoals`.
+ */
+function parseWorkingStateMarkdown(raw: string): BotWorkingState {
+  const activeGoals: string[] = [];
+  const blockers: string[] = [];
+  const wakeupLines: string[] = [];
+
+  let section: 'none' | 'goals' | 'blockers' | 'wakeup' = 'none';
+
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (/^##\s+/.test(trimmed)) {
+      const heading = trimmed.replace(/^##\s+/, '').trim().toLowerCase();
+      if (heading.includes('active goal') || heading.includes('主线目标')) {
+        section = 'goals';
+      } else if (heading.includes('blocker') || heading.includes('阻塞')) {
+        section = 'blockers';
+      } else if (heading.includes('wakeup') || heading.includes('唤醒')) {
+        section = 'wakeup';
+      } else {
+        section = 'none';
+      }
+      continue;
+    }
+
+    if (!trimmed || /^<!--[\s\S]*-->$/.test(trimmed)) {
+      continue;
+    }
+
+    if (section === 'goals') {
+      const item = parseBulletItem(trimmed);
+      if (item && !item.completed && item.text) {
+        activeGoals.push(item.text);
+      }
+    } else if (section === 'blockers') {
+      const item = parseBulletItem(trimmed);
+      if (item && !item.completed && item.text) {
+        blockers.push(item.text);
+      }
+    } else if (section === 'wakeup') {
+      wakeupLines.push(rawLine.trimEnd());
+    }
+  }
+
+  return {
+    activeGoals,
+    blockers,
+    nextWakeupNote: stripHtmlComments(wakeupLines.join('\n')),
+  };
+}
+
+/**
+ * File-backed Markdown store for a Bot's exclusive workspace (`AGENTS.md`, `MEMORY.md`, `.bot/STATE.md`).
+ *
+ * All operations are idempotent and safely no-op when `projectPath` does not exist on disk
+ * (e.g. unit tests registering virtual project paths).
+ *
+ * Consumed by `server/modules/bots/bots.service.ts` and tests.
+ */
+export const botWorkspaceStore = {
+  /**
+   * Ensures `AGENTS.md`, `MEMORY.md`, and `.bot/STATE.md` exist in a Bot's workspace directory
+   * without overwriting any pre-existing user files.
+   */
+  initializeWorkspace(input: {
+    projectPath: string;
+    botName: string;
+    soulPrompt: string;
+    workingState: BotWorkingState;
+  }): boolean {
+    if (!isExistingDirectory(input.projectPath)) {
+      return false;
+    }
+
+    ensureGitExcludeForBotDir(input.projectPath);
+    fs.mkdirSync(path.join(input.projectPath, BOT_DIR_NAME, EPISODES_DIR_NAME), { recursive: true });
+    fs.mkdirSync(path.join(input.projectPath, BOT_DIR_NAME, KNOWLEDGE_DIR_NAME), { recursive: true });
+
+    const agentsPath = getBotAgentsFilePath(input.projectPath);
+    if (!fs.existsSync(agentsPath)) {
+      atomicWriteUtf8(agentsPath, buildInitialAgentsContent(input.botName, input.soulPrompt));
+    } else if (input.soulPrompt.trim()) {
+      const existing = fs.readFileSync(agentsPath, 'utf8');
+      const block = extractPersonaBlock(existing);
+      if (!block.found && !existing.includes(input.soulPrompt.trim())) {
+        const separator = existing.endsWith('\n') ? '\n' : '\n\n';
+        atomicWriteUtf8(agentsPath, `${existing}${separator}${formatPersonaBlock(input.soulPrompt)}\n`);
+      }
+    }
+
+    const memoryPath = getBotMemoryFilePath(input.projectPath);
+    if (!fs.existsSync(memoryPath)) {
+      atomicWriteUtf8(memoryPath, buildInitialMemoryContent(input.botName));
+    }
+
+    const statePath = getBotStateFilePath(input.projectPath);
+    if (!fs.existsSync(statePath)) {
+      atomicWriteUtf8(statePath, formatWorkingStateMarkdown(input.botName, input.workingState));
+    }
+
+    return true;
+  },
+
+  /**
+   * Reads the Bot's persona from `<projectPath>/AGENTS.md` when present.
+   * Returns `null` when the workspace directory or `AGENTS.md` does not exist.
+   */
+  readPersona(projectPath: string, maxChars: number): string | null {
+    if (!isExistingDirectory(projectPath)) {
+      return null;
+    }
+    const agentsPath = getBotAgentsFilePath(projectPath);
+    if (!fs.existsSync(agentsPath)) {
+      return null;
+    }
+    try {
+      const raw = fs.readFileSync(agentsPath, 'utf8');
+      const extracted = extractPersonaBlock(raw);
+      const text = extracted.found ? extracted.value : raw.trim();
+      return text.length > maxChars ? text.slice(0, maxChars) : text;
+    } catch (error) {
+      console.warn('[BotWorkspaceStore] Failed to read AGENTS.md:', {
+        agentsPath,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+  },
+
+  /**
+   * Persists the Bot's persona into `<projectPath>/AGENTS.md`, preserving any surrounding
+   * repository instructions outside the managed persona markers.
+   */
+  writePersona(projectPath: string, botName: string, soulPrompt: string): boolean {
+    if (!isExistingDirectory(projectPath)) {
+      return false;
+    }
+
+    const agentsPath = getBotAgentsFilePath(projectPath);
+    if (!fs.existsSync(agentsPath)) {
+      atomicWriteUtf8(agentsPath, buildInitialAgentsContent(botName, soulPrompt));
+      return true;
+    }
+
+    const existing = fs.readFileSync(agentsPath, 'utf8');
+    const startIdx = existing.indexOf(PERSONA_START_MARKER);
+    const endIdx = startIdx >= 0
+      ? existing.indexOf(PERSONA_END_MARKER, startIdx + PERSONA_START_MARKER.length)
+      : -1;
+
+    if (startIdx >= 0 && endIdx >= 0) {
+      const before = existing.slice(0, startIdx);
+      const after = existing.slice(endIdx + PERSONA_END_MARKER.length);
+      atomicWriteUtf8(agentsPath, `${before}${formatPersonaBlock(soulPrompt)}${after}`);
+      return true;
+    }
+
+    if (!soulPrompt.trim()) {
+      return false;
+    }
+
+    const separator = existing.endsWith('\n') ? '\n' : '\n\n';
+    atomicWriteUtf8(agentsPath, `${existing}${separator}${formatPersonaBlock(soulPrompt)}\n`);
+    return true;
+  },
+
+  /**
+   * Reads the Bot's short-term workbench state from `<projectPath>/.bot/STATE.md` when present.
+   * Returns `null` when the workspace directory or `.bot/STATE.md` does not exist.
+   */
+  readWorkingState(projectPath: string): BotWorkingState | null {
+    if (!isExistingDirectory(projectPath)) {
+      return null;
+    }
+    const statePath = getBotStateFilePath(projectPath);
+    if (!fs.existsSync(statePath)) {
+      return null;
+    }
+    try {
+      const raw = fs.readFileSync(statePath, 'utf8');
+      return parseWorkingStateMarkdown(raw);
+    } catch (error) {
+      console.warn('[BotWorkspaceStore] Failed to read .bot/STATE.md:', {
+        statePath,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+  },
+
+  /**
+   * Persists the Bot's short-term workbench state to `<projectPath>/.bot/STATE.md`.
+   */
+  writeWorkingState(projectPath: string, botName: string, state: BotWorkingState): boolean {
+    if (!isExistingDirectory(projectPath)) {
+      return false;
+    }
+    ensureGitExcludeForBotDir(projectPath);
+    const statePath = getBotStateFilePath(projectPath);
+    atomicWriteUtf8(statePath, formatWorkingStateMarkdown(botName, state));
+    return true;
+  },
+
+  /**
+   * Idempotently appends one structured mid-term episode entry into
+   * `<projectPath>/.bot/episodes/YYYY-MM-DD.md` keyed by `entry.opId`.
+   */
+  appendEpisodeEntry(
+    projectPath: string,
+    botName: string,
+    entry: {
+      opId: string;
+      dateKey?: string;
+      timestamp?: Date;
+      trigger: BotConsolidationTrigger;
+      sessionId: string;
+      summary: string;
+      bullets?: string[];
+    },
+  ): boolean {
+    if (!isExistingDirectory(projectPath)) {
+      return false;
+    }
+    const summary = entry.summary.trim();
+    if (!summary) {
+      return false;
+    }
+
+    ensureGitExcludeForBotDir(projectPath);
+    const timestamp = entry.timestamp ?? new Date();
+    const dateKey = entry.dateKey ?? formatEpisodeDateKey(timestamp);
+    if (!isRealEpisodeDateKey(dateKey)) {
+      // `dateKey` is interpolated into the file path; anything but a plain date could escape `.bot/episodes`.
+      console.warn('[BotWorkspaceStore] Rejected episode entry whose dateKey is not a real YYYY-MM-DD date:', {
+        projectPath,
+        dateKey,
+        opId: entry.opId,
+      });
+      return false;
+    }
+    const episodePath = getBotEpisodeFilePath(projectPath, dateKey);
+    const opMarker = `<!-- op:${entry.opId} -->`;
+
+    const existing = fs.existsSync(episodePath) ? fs.readFileSync(episodePath, 'utf8') : '';
+    if (existing.includes(opMarker)) {
+      return false;
+    }
+
+    const hh = String(timestamp.getHours()).padStart(2, '0');
+    const mm = String(timestamp.getMinutes()).padStart(2, '0');
+    const triggerLabel = entry.trigger === 'clear'
+      ? '上下文清空前整理'
+      : entry.trigger === 'rotation'
+        ? '定时会话轮转整理'
+        : entry.trigger === 'compact'
+          ? '上下文压缩后整理'
+          : '对话空闲自动整理';
+    const bullets = (entry.bullets ?? [])
+      .map((item) => item.replace(/\r?\n+/g, ' ').trim())
+      .filter(Boolean);
+
+    const blockLines = [
+      `## ${hh}:${mm} · ${triggerLabel} (${entry.sessionId})`,
+      opMarker,
+      '',
+      summary.replace(/\r?\n+/g, ' ').trim(),
+      ...(bullets.length > 0 ? ['', ...bullets.map((line) => `- ${line}`)] : []),
+      '',
+    ];
+
+    const header = existing
+      ? existing.trimEnd()
+      : [
+        `# 中期记录 — ${botName} (${dateKey})`,
+        '',
+        '> 由 CloudCLI 自动整理的近期对话进展与阶段性结论。',
+      ].join('\n');
+
+    atomicWriteUtf8(episodePath, `${header}\n\n${blockLines.join('\n')}`);
+    return true;
+  },
+
+  /**
+   * Reads recent mid-term episode summaries from `<projectPath>/.bot/episodes/YYYY-MM-DD.md`
+   * within the last `days` calendar days (default 3), newest first.
+   */
+  readRecentEpisodes(
+    projectPath: string,
+    options: { days?: number; maxEntries?: number; maxChars?: number; now?: Date } = {},
+  ): Array<{ dateKey: string; heading: string; summary: string }> {
+    if (!isExistingDirectory(projectPath)) {
+      return [];
+    }
+    const episodesDir = getBotEpisodesDirPath(projectPath);
+    if (!fs.existsSync(episodesDir)) {
+      return [];
+    }
+
+    const days = Math.max(1, options.days ?? 3);
+    const maxEntries = Math.max(1, options.maxEntries ?? 6);
+    const maxChars = Math.max(80, options.maxChars ?? 900);
+    const now = options.now ?? new Date();
+    const cutoff = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    cutoff.setDate(cutoff.getDate() - (days - 1));
+    const cutoffKey = formatEpisodeDateKey(cutoff);
+
+    let filenames: string[];
+    try {
+      filenames = fs.readdirSync(episodesDir)
+        .filter((name) => /^\d{4}-\d{2}-\d{2}\.md$/.test(name))
+        .filter((name) => name.slice(0, 10) >= cutoffKey)
+        .sort()
+        .reverse();
+    } catch (error) {
+      console.warn('[BotWorkspaceStore] Failed to list .bot/episodes directory:', {
+        episodesDir,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return [];
+    }
+
+    const results: Array<{ dateKey: string; heading: string; summary: string }> = [];
+    let usedChars = 0;
+
+    for (const filename of filenames) {
+      const dateKey = filename.slice(0, 10);
+      let raw = '';
+      try {
+        raw = fs.readFileSync(path.join(episodesDir, filename), 'utf8');
+      } catch (error) {
+        console.warn('[BotWorkspaceStore] Failed to read episode file:', {
+          episodeFile: path.join(episodesDir, filename),
+          error: error instanceof Error ? error.message : String(error),
+        });
+        continue;
+      }
+
+      const sections = raw.split(/^##\s+/m).slice(1).reverse();
+      for (const section of sections) {
+        const lines = section.split(/\r?\n/);
+        const heading = (lines[0] ?? '').trim();
+        const bodyLines = lines
+          .slice(1)
+          .map((line) => line.trim())
+          .filter((line) => line && !/^<!--[\s\S]*-->$/.test(line));
+        if (!heading || bodyLines.length === 0) {
+          continue;
+        }
+        const summary = bodyLines[0].replace(/^[-*]\s+/, '').trim();
+        if (!summary) {
+          continue;
+        }
+        if (usedChars + summary.length > maxChars && results.length > 0) {
+          return results;
+        }
+        results.push({ dateKey, heading, summary });
+        usedChars += summary.length + dateKey.length + 12;
+        if (results.length >= maxEntries || usedChars >= maxChars) {
+          return results;
+        }
+      }
+    }
+
+    return results;
+  },
+
+  /**
+   * Appends or updates durable facts in `<projectPath>/MEMORY.md` with case-insensitive
+   * deduplication and optional `<!-- mem:<recordId> -->` identity anchors so ledger
+   * invalidations and superseding replacements stay strictly consistent with `MEMORY.md`.
+   */
+  appendMemoryFacts(
+    projectPath: string,
+    botName: string,
+    facts: Array<{ content: string; category?: string; recordId?: string; supersedesRecordId?: string }>,
+  ): number {
+    if (!isExistingDirectory(projectPath) || facts.length === 0) {
+      return 0;
+    }
+
+    const memoryPath = getBotMemoryFilePath(projectPath);
+    let content = fs.existsSync(memoryPath)
+      ? fs.readFileSync(memoryPath, 'utf8')
+      : buildInitialMemoryContent(botName);
+
+    const supersededIds = new Set(
+      facts
+        .map((fact) => fact.supersedesRecordId?.trim())
+        .filter((id): id is string => Boolean(id)),
+    );
+
+    const existingRecordIds = new Set<string>();
+    const existingBodiesToLineIdx = new Map<string, number>();
+    const docLines = content.split(/\r?\n/);
+    let mutatedExistingLines = false;
+
+    const keptLines: string[] = [];
+    for (const line of docLines) {
+      const parsed = parseMemoryBulletLine(line);
+      if (parsed.isBullet && parsed.recordId && supersededIds.has(parsed.recordId)) {
+        mutatedExistingLines = true;
+        continue;
+      }
+      const nextIdx = keptLines.length;
+      keptLines.push(line);
+      if (parsed.isBullet && parsed.body) {
+        if (parsed.recordId) {
+          existingRecordIds.add(parsed.recordId);
+        }
+        const key = parsed.body.toLowerCase();
+        if (!existingBodiesToLineIdx.has(key)) {
+          existingBodiesToLineIdx.set(key, nextIdx);
+        }
+      }
+    }
+
+    const freshPrefLines: string[] = [];
+    const freshDecisionLines: string[] = [];
+
+    for (const fact of facts) {
+      const cleaned = stripHtmlComments(fact.content).replace(/\r?\n+/g, ' ').trim();
+      if (!cleaned) {
+        continue;
+      }
+      const recordId = fact.recordId?.trim() || undefined;
+      if (recordId && existingRecordIds.has(recordId)) {
+        continue;
+      }
+      const key = cleaned.toLowerCase();
+      const existingLineIdx = existingBodiesToLineIdx.get(key);
+      if (existingLineIdx !== undefined) {
+        if (recordId && existingLineIdx >= 0) {
+          const prevParsed = parseMemoryBulletLine(keptLines[existingLineIdx] ?? '');
+          if (!prevParsed.recordId) {
+            keptLines[existingLineIdx] = formatMemoryBullet(cleaned, recordId);
+            existingRecordIds.add(recordId);
+            mutatedExistingLines = true;
+          }
+        }
+        continue;
+      }
+      existingBodiesToLineIdx.set(key, -1);
+      if (recordId) {
+        existingRecordIds.add(recordId);
+      }
+      const formatted = formatMemoryBullet(cleaned, recordId);
+      if (fact.category === 'preference') {
+        freshPrefLines.push(formatted);
+      } else {
+        freshDecisionLines.push(formatted);
+      }
+    }
+
+    content = keptLines.join('\n');
+    const insertedCount = freshPrefLines.length + freshDecisionLines.length;
+    if (insertedCount === 0 && !mutatedExistingLines) {
+      return 0;
+    }
+
+    const insertUnderHeading = (doc: string, headingRegex: RegExp, lines: string[]): string => {
+      if (lines.length === 0) {
+        return doc;
+      }
+      const match = headingRegex.exec(doc);
+      if (!match) {
+        const suffix = doc.endsWith('\n') ? '' : '\n';
+        return `${doc}${suffix}\n${lines.join('\n')}\n`;
+      }
+      const afterHeadingIdx = match.index + match[0].length;
+      const nextHeadingRel = doc.slice(afterHeadingIdx).search(/\n##\s+/);
+      const insertAt = nextHeadingRel === -1 ? doc.length : afterHeadingIdx + nextHeadingRel;
+      const before = doc.slice(0, insertAt).trimEnd();
+      const after = doc.slice(insertAt);
+      return `${before}\n${lines.join('\n')}${after.startsWith('\n') ? after : `\n${after}`}`;
+    };
+
+    content = insertUnderHeading(content, /^##\s+(?:Preferences & Principles|用户偏好与习惯).*$/m, freshPrefLines);
+    content = insertUnderHeading(content, /^##\s+(?:Decisions & Knowledge|关键决策与原则).*$/m, freshDecisionLines);
+
+    atomicWriteUtf8(memoryPath, content.endsWith('\n') ? content : `${content}\n`);
+    return insertedCount;
+  },
+
+  /**
+   * Removes an invalidated or superseded semantic memory entry from `<projectPath>/MEMORY.md`
+   * (and from `<projectPath>/.bot/knowledge/memory-archive.md` when present)
+   * by matching `<!-- mem:<recordId> -->` (or falling back to exact normalized `fallbackContent`
+   * for untagged lines). When `target.replacement` is supplied (another active record
+   * shares the exact same fact text), rebinds the line in-place to the surviving `recordId`
+   * instead of deleting it. Returns `true` when either file was modified.
+   */
+  removeMemoryFact(
+    projectPath: string,
+    target: {
+      recordId: string;
+      fallbackContent?: string;
+      replacement?: { recordId: string; content: string };
+    },
+  ): boolean {
+    if (!isExistingDirectory(projectPath)) {
+      return false;
+    }
+
+    const targetId = target.recordId.trim();
+    const fallbackBody = target.fallbackContent
+      ? stripHtmlComments(target.fallbackContent).replace(/\r?\n+/g, ' ').trim()
+      : '';
+    const replacementCleaned = target.replacement
+      ? stripHtmlComments(target.replacement.content).replace(/\r?\n+/g, ' ').trim()
+      : '';
+    const replacementId = target.replacement?.recordId.trim() || '';
+
+    const pruneSingleMarkdownFile = (filePath: string): boolean => {
+      if (!fs.existsSync(filePath)) {
+        return false;
+      }
+      const raw = fs.readFileSync(filePath, 'utf8');
+      const lines = raw.split(/\r?\n/);
+      let mutated = false;
+      let rebound = false;
+      let skipIndentedSubBullets = false;
+      const nextLines: string[] = [];
+
+      for (const line of lines) {
+        if (skipIndentedSubBullets) {
+          if (/^(?:[ ]{2,}|\t+)[-*]\s+/.test(line)) {
+            mutated = true;
+            continue;
+          }
+          skipIndentedSubBullets = false;
+        }
+        const isTopLevelBullet = /^([ ]{0,1})([-*])\s+/.test(line);
+        const parsed = isTopLevelBullet
+          ? parseMemoryBulletLine(line)
+          : { isBullet: false, body: '', recordId: null };
+        if (parsed.isBullet) {
+          const matchesId = Boolean(targetId && parsed.recordId === targetId);
+          const matchesUntaggedBody = Boolean(
+            !parsed.recordId
+            && fallbackBody
+            && parsed.body.toLowerCase() === fallbackBody.toLowerCase(),
+          );
+          // The user changed the text while the old record was being retired.
+          // Detach only its stale anchor so reconciliation can import the edit.
+          if (matchesId && fallbackBody && parsed.body !== fallbackBody) {
+            nextLines.push(line.replace(MEMORY_RECORD_TAG_REGEX, ''));
+            mutated = true;
+            continue;
+          }
+          if (matchesId || matchesUntaggedBody) {
+            mutated = true;
+            if (!rebound && replacementCleaned && replacementId) {
+              nextLines.push(formatMemoryBullet(replacementCleaned, replacementId));
+              rebound = true;
+            } else {
+              skipIndentedSubBullets = true;
+            }
+            continue;
+          }
+        }
+        nextLines.push(line);
+      }
+
+      if (!mutated) {
+        return false;
+      }
+      const updated = nextLines.join('\n').replace(/\n{3,}/g, '\n\n');
+      atomicWriteUtf8(filePath, updated.endsWith('\n') ? updated : `${updated}\n`);
+      return true;
+    };
+
+    const hotMutated = pruneSingleMarkdownFile(getBotMemoryFilePath(projectPath));
+    const archiveMutated = pruneSingleMarkdownFile(getBotMemoryArchiveFilePath(projectPath));
+    return hotMutated || archiveMutated;
+  },
+
+  /**
+   * Returns all `<!-- mem:<recordId> -->` anchors currently stored in
+   * `<projectPath>/.bot/knowledge/memory-archive.md`.
+   */
+  readArchivedMemoryRecordIds(projectPath: string): Set<string> {
+    const ids = new Set<string>();
+    if (!isExistingDirectory(projectPath)) {
+      return ids;
+    }
+    const archivePath = getBotMemoryArchiveFilePath(projectPath);
+    if (!fs.existsSync(archivePath)) {
+      return ids;
+    }
+    try {
+      const parsed = parseMemoryDocumentContent(fs.readFileSync(archivePath, 'utf8'));
+      for (const bullet of parsed.bullets) {
+        if (bullet.recordId) {
+          ids.add(bullet.recordId);
+        }
+      }
+    } catch (error) {
+      console.warn('[BotWorkspaceStore] Failed to read archived memory record IDs:', {
+        archivePath,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return ids;
+  },
+
+  /**
+   * Removes specific anchored `recordId` bullets from `.bot/knowledge/memory-archive.md`
+   * (used when a user manually moves an archived bullet back into `MEMORY.md`).
+   */
+  removeArchivedMemoryFacts(projectPath: string, recordIds: ReadonlySet<string>): boolean {
+    if (!isExistingDirectory(projectPath) || recordIds.size === 0) {
+      return false;
+    }
+    const archivePath = getBotMemoryArchiveFilePath(projectPath);
+    if (!fs.existsSync(archivePath)) {
+      return false;
+    }
+    const raw = fs.readFileSync(archivePath, 'utf8');
+    const lines = raw.split(/\r?\n/);
+    let mutated = false;
+    let skipSubBullets = false;
+    const nextLines: string[] = [];
+
+    for (const line of lines) {
+      if (skipSubBullets) {
+        if (/^(?:[ ]{2,}|\t+)[-*]\s+/.test(line)) {
+          mutated = true;
+          continue;
+        }
+        skipSubBullets = false;
+      }
+      if (/^([ ]{0,1})([-*])\s+/.test(line)) {
+        const parsed = parseMemoryBulletLine(line);
+        if (parsed.isBullet && parsed.recordId && recordIds.has(parsed.recordId)) {
+          mutated = true;
+          skipSubBullets = true;
+          continue;
+        }
+      }
+      nextLines.push(line);
+    }
+
+    if (!mutated) {
+      return false;
+    }
+    const updated = nextLines.join('\n').replace(/\n{3,}/g, '\n\n');
+    atomicWriteUtf8(archivePath, updated.endsWith('\n') ? updated : `${updated}\n`);
+    return true;
+  },
+
+  /**
+   * Moves `targetRecordIds` bullets (along with any attached indented sub-bullets) out of
+   * `<projectPath>/MEMORY.md` into `<projectPath>/.bot/knowledge/memory-archive.md`,
+   * preserving `<!-- mem:<recordId> -->` anchors, user blockquotes, headings, and code blocks.
+   */
+  archiveMemoryBulletsToKnowledge(
+    projectPath: string,
+    botName: string,
+    targetRecordIds: ReadonlySet<string>,
+  ): { archivedCount: number; sha256: string | null } {
+    if (!isExistingDirectory(projectPath) || targetRecordIds.size === 0) {
+      return { archivedCount: 0, sha256: this.readMemoryFileSha256(projectPath) };
+    }
+    const memoryPath = getBotMemoryFilePath(projectPath);
+    if (!fs.existsSync(memoryPath)) {
+      return { archivedCount: 0, sha256: null };
+    }
+    const rawMemory = fs.readFileSync(memoryPath, 'utf8');
+    const doc = parseMemoryDocumentContent(rawMemory);
+    const targetBullets = doc.bullets.filter(
+      (bullet): bullet is ParsedMemoryBullet & { recordId: string } => (
+        Boolean(bullet.recordId && targetRecordIds.has(bullet.recordId))
+      ),
+    );
+    if (targetBullets.length === 0) {
+      return { archivedCount: 0, sha256: doc.sha256 };
+    }
+
+    const removedLineIndices = new Set<number>();
+    const archivedPrefBlocks: string[] = [];
+    const archivedDecisionBlocks: string[] = [];
+    const existingArchiveIds = this.readArchivedMemoryRecordIds(projectPath);
+
+    for (const bullet of targetBullets) {
+      removedLineIndices.add(bullet.lineIndex);
+      const blockLines: string[] = [doc.lines[bullet.lineIndex] ?? formatMemoryBullet(bullet.body, bullet.recordId)];
+      for (let subIdx = bullet.lineIndex + 1; subIdx < doc.lines.length; subIdx += 1) {
+        const subLine = doc.lines[subIdx] ?? '';
+        if (/^(?:[ ]{2,}|\t+)[-*]\s+/.test(subLine)) {
+          removedLineIndices.add(subIdx);
+          blockLines.push(subLine);
+        } else {
+          break;
+        }
+      }
+      if (!existingArchiveIds.has(bullet.recordId)) {
+        existingArchiveIds.add(bullet.recordId);
+        const block = blockLines.join('\n');
+        if (bullet.category === 'preference') {
+          archivedPrefBlocks.push(block);
+        } else {
+          archivedDecisionBlocks.push(block);
+        }
+      }
+    }
+
+    // 1. Append newly archived blocks to `.bot/knowledge/memory-archive.md` FIRST so a crash never loses lines.
+    const archivePath = getBotMemoryArchiveFilePath(projectPath);
+    let archiveContent = fs.existsSync(archivePath)
+      ? fs.readFileSync(archivePath, 'utf8')
+      : buildInitialMemoryArchiveContent(botName);
+
+    const insertBlocksUnderHeading = (markdown: string, headingRegex: RegExp, blocks: string[]): string => {
+      if (blocks.length === 0) {
+        return markdown;
+      }
+      const match = headingRegex.exec(markdown);
+      if (!match) {
+        const suffix = markdown.endsWith('\n') ? '' : '\n';
+        return `${markdown}${suffix}\n${blocks.join('\n')}\n`;
+      }
+      const afterHeadingIdx = match.index + match[0].length;
+      const nextHeadingRel = markdown.slice(afterHeadingIdx).search(/\n##\s+/);
+      const insertAt = nextHeadingRel === -1 ? markdown.length : afterHeadingIdx + nextHeadingRel;
+      const before = markdown.slice(0, insertAt).trimEnd();
+      const after = markdown.slice(insertAt);
+      return `${before}\n${blocks.join('\n')}${after.startsWith('\n') ? after : `\n${after}`}`;
+    };
+
+    archiveContent = insertBlocksUnderHeading(
+      archiveContent,
+      /^##\s+(?:Preferences & Principles|用户偏好与习惯).*$/m,
+      archivedPrefBlocks,
+    );
+    archiveContent = insertBlocksUnderHeading(
+      archiveContent,
+      /^##\s+(?:Decisions & Knowledge|关键决策与原则).*$/m,
+      archivedDecisionBlocks,
+    );
+    atomicWriteUtf8(archivePath, archiveContent.endsWith('\n') ? archiveContent : `${archiveContent}\n`);
+
+    // 2. Remove archived lines from `MEMORY.md` and idempotently ensure the archive reference hint exists.
+    const lineBreak = rawMemory.includes('\r\n') ? '\r\n' : '\n';
+    const remainingLines = doc.lines.filter((_line, idx) => !removedLineIndices.has(idx));
+    const alreadyHasArchiveHint = remainingLines.some((line) => line.includes('memory-archive.md'));
+    if (!alreadyHasArchiveHint) {
+      const firstH2Idx = remainingLines.findIndex((line) => /^##\s+/.test(line.trim()));
+      if (firstH2Idx >= 0) {
+        remainingLines.splice(firstH2Idx, 0, MEMORY_ARCHIVE_HINT_LINE, '');
+      } else {
+        remainingLines.push('', MEMORY_ARCHIVE_HINT_LINE);
+      }
+    }
+    const nextMemory = remainingLines.join(lineBreak).replace(/(?:\r?\n){3,}/g, `${lineBreak}${lineBreak}`);
+    const normalizedMemory = nextMemory.endsWith('\n') ? nextMemory : `${nextMemory}${lineBreak}`;
+    atomicWriteUtf8(memoryPath, normalizedMemory);
+
+    return {
+      archivedCount: targetBullets.length,
+      sha256: computeUtf8Sha256(normalizedMemory),
+    };
+  },
+
+  /**
+   * Reads a compact summary of durable facts from `<projectPath>/MEMORY.md`
+   * (stripping internal `<!-- mem:... -->` anchors and skipping fenced code blocks).
+   */
+  readMemorySummary(projectPath: string, maxChars = 600): string {
+    const doc = this.parseMemoryDocument(projectPath);
+    if (!doc || doc.bullets.length === 0) {
+      return '';
+    }
+    const lines: string[] = [];
+    let total = 0;
+    for (const bullet of doc.bullets) {
+      const formatted = `- ${bullet.body}`;
+      if (total + formatted.length > maxChars && lines.length > 0) {
+        break;
+      }
+      lines.push(formatted);
+      total += formatted.length + 1;
+    }
+    return lines.join('\n');
+  },
+
+  /**
+   * Reads core `MEMORY.md` entries formatted with `[id=<recordId>]` anchors (within `maxChars`)
+   * alongside the exact whitelist of `recordId`s included in `formattedText`.
+   * Consumed by `bot-agent-extractor.service.ts` so background consolidation can supersede or
+   * invalidate only records it actually inspected.
+   */
+  readMemoryEntriesWithIds(
+    projectPath: string,
+    maxChars = 1600,
+  ): { formattedText: string; activeRecordIds: Set<string> } {
+    const activeRecordIds = new Set<string>();
+    const doc = this.parseMemoryDocument(projectPath);
+    if (!doc || doc.bullets.length === 0) {
+      return { formattedText: '', activeRecordIds };
+    }
+    const lines: string[] = [];
+    let total = 0;
+    for (const bullet of doc.bullets) {
+      const formatted = bullet.recordId
+        ? `- [id=${bullet.recordId}] ${bullet.body}`
+        : `- ${bullet.body}`;
+      if (total + formatted.length > maxChars && lines.length > 0) {
+        break;
+      }
+      lines.push(formatted);
+      total += formatted.length + 1;
+      if (bullet.recordId) {
+        activeRecordIds.add(bullet.recordId);
+      }
+    }
+    return { formattedText: lines.join('\n'), activeRecordIds };
+  },
+
+  /**
+   * Computes the current UTF-8 SHA-256 of `<projectPath>/MEMORY.md` (or `null` when absent).
+   * Consumed by `bot-memory-manager.service.ts` to track bidirectional reconciliation baselines.
+   */
+  readMemoryFileSha256(projectPath: string): string | null {
+    try {
+      return computeUtf8Sha256(fs.readFileSync(getBotMemoryFilePath(projectPath), 'utf8'));
+    } catch (error) {
+      if (getErrorCode(error) === 'ENOENT') return null;
+      throw error;
+    }
+  },
+
+  /**
+   * Parses `<projectPath>/MEMORY.md` outside fenced code blocks into structured bullets
+   * with section category (`preference` vs `decision`), normalized body, and `<!-- mem:id -->` anchors.
+   */
+  parseMemoryDocument(projectPath: string): ParsedMemoryDocument | null {
+    if (!isExistingDirectory(projectPath)) {
+      return null;
+    }
+    const memoryPath = getBotMemoryFilePath(projectPath);
+    if (!fs.existsSync(memoryPath)) {
+      return null;
+    }
+    try {
+      const raw = fs.readFileSync(memoryPath, 'utf8');
+      return parseMemoryDocumentContent(raw);
+    } catch (error) {
+      console.warn('[BotWorkspaceStore] Failed to parse MEMORY.md for reconciliation:', {
+        memoryPath,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+  },
+
+  /**
+   * Atomically updates `<!-- mem:<recordId> -->` anchors in-place on specific bullet lines of
+   * `<projectPath>/MEMORY.md` if and only if the file on disk still matches `expectedSha256`,
+   * preserving custom headings, notes, bullet markers (`-` / `*`), indentation, and code blocks.
+   */
+  rewriteMemoryDocumentAnchors(
+    projectPath: string,
+    expectedSha256: string,
+    linePatches: ReadonlyMap<number, { body: string; recordId: string | null }>,
+  ): { written: boolean; sha256: string | null } {
+    if (!isExistingDirectory(projectPath)) {
+      return { written: false, sha256: null };
+    }
+    const memoryPath = getBotMemoryFilePath(projectPath);
+    if (!fs.existsSync(memoryPath)) {
+      return { written: false, sha256: null };
+    }
+    const raw = fs.readFileSync(memoryPath, 'utf8');
+    const currentSha = computeUtf8Sha256(raw);
+    if (currentSha !== expectedSha256 || linePatches.size === 0) {
+      return { written: false, sha256: currentSha };
+    }
+
+    const lineBreak = raw.includes('\r\n') ? '\r\n' : '\n';
+    const lines = raw.split(/\r?\n/);
+    for (const [lineIndex, patch] of linePatches.entries()) {
+      if (lineIndex < 0 || lineIndex >= lines.length) {
+        continue;
+      }
+      const origLine = lines[lineIndex] ?? '';
+      const markerMatch = /^(\s*)([-*])\s+/.exec(origLine);
+      const indent = markerMatch?.[1] ?? '';
+      const marker = markerMatch?.[2] === '*' ? '*' : '-';
+      const cleaned = stripHtmlComments(patch.body).replace(/\r?\n+/g, ' ').trim();
+      if (!cleaned) {
+        continue;
+      }
+      const recordId = patch.recordId?.trim() || '';
+      lines[lineIndex] = recordId
+        ? `${indent}${marker} ${cleaned} <!-- mem:${recordId} -->`
+        : `${indent}${marker} ${cleaned}`;
+    }
+
+    const joined = lines.join(lineBreak);
+    const nextContent = joined.endsWith('\n') ? joined : `${joined}${lineBreak}`;
+    if (nextContent === raw) {
+      return { written: false, sha256: currentSha };
+    }
+    atomicWriteUtf8(memoryPath, nextContent);
+    return { written: true, sha256: computeUtf8Sha256(nextContent) };
+  },
+
+  /**
+   * Reads the persisted incremental consolidation cursor for `sessionId` from
+   * `<projectPath>/.bot/consolidation-cursors.json` (returns `null` when absent).
+   */
+  readConsolidationCursor(
+    projectPath: string,
+    sessionId: string,
+  ): PersistedConsolidationCursor | null {
+    if (!isExistingDirectory(projectPath) || !sessionId) {
+      return null;
+    }
+    const cursorsPath = getBotConsolidationCursorsPath(projectPath);
+    if (!fs.existsSync(cursorsPath)) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(cursorsPath, 'utf8')) as Record<string, unknown>;
+      const entry = parsed?.[sessionId];
+      if (!entry || typeof entry !== 'object') {
+        return null;
+      }
+      const rec = entry as Record<string, unknown>;
+      if (
+        typeof rec.processedCount !== 'number'
+        || !Number.isSafeInteger(rec.processedCount)
+        || rec.processedCount < 0
+        || typeof rec.lastMessageKey !== 'string'
+      ) {
+        console.warn('[BotWorkspaceStore] Ignored invalid consolidation cursor position:', { cursorsPath, sessionId });
+        return null;
+      }
+      const parsedPending = parsePersistedPendingConsolidation(rec.pending);
+      if (parsedPending.rejection) {
+        // The cursor position is kept; only the unusable checkpoint is dropped so the consolidator
+        // re-distills the delta instead of replaying (or tripping over) corrupt data.
+        console.warn('[BotWorkspaceStore] Ignored invalid pending consolidation checkpoint:', {
+          cursorsPath,
+          sessionId,
+          reason: parsedPending.rejection,
+        });
+      }
+      const consecutiveFailures = typeof rec.consecutiveFailures === 'number'
+        && Number.isSafeInteger(rec.consecutiveFailures)
+        && rec.consecutiveFailures > 0
+        ? rec.consecutiveFailures
+        : undefined;
+      return {
+        processedCount: rec.processedCount,
+        lastMessageKey: rec.lastMessageKey,
+        updatedAtMs: typeof rec.updatedAtMs === 'number' ? rec.updatedAtMs : 0,
+        ...(parsedPending.pending ? { pending: parsedPending.pending } : {}),
+        ...(consecutiveFailures !== undefined ? { consecutiveFailures } : {}),
+      };
+    } catch (error) {
+      console.warn('[BotWorkspaceStore] Failed to read consolidation-cursors.json:', {
+        cursorsPath,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+  },
+
+  /**
+   * Persists the incremental consolidation cursor (and optional in-flight extraction checkpoint)
+   * for `sessionId` atomically into `<projectPath>/.bot/consolidation-cursors.json`.
+   */
+  writeConsolidationCursor(
+    projectPath: string,
+    sessionId: string,
+    cursor: PersistedConsolidationCursor,
+    writeOptions: { throwOnError?: boolean } = {},
+  ): boolean {
+    if (!isExistingDirectory(projectPath) || !sessionId) {
+      return false;
+    }
+    ensureGitExcludeForBotDir(projectPath);
+    const cursorsPath = getBotConsolidationCursorsPath(projectPath);
+    let current: Record<string, PersistedConsolidationCursor> = {};
+    if (fs.existsSync(cursorsPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(cursorsPath, 'utf8')) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          current = parsed as Record<string, PersistedConsolidationCursor>;
+        }
+      } catch (error) {
+        console.warn('[BotWorkspaceStore] Overwriting corrupt consolidation-cursors.json:', {
+          cursorsPath,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    current[sessionId] = cursor;
+    const keys = Object.keys(current);
+    if (keys.length > 200) {
+      keys
+        .sort((a, b) => (current[a]?.updatedAtMs ?? 0) - (current[b]?.updatedAtMs ?? 0))
+        .slice(0, keys.length - 200)
+        .forEach((staleKey) => {
+          delete current[staleKey];
+        });
+    }
+    try {
+      atomicWriteUtf8(cursorsPath, `${JSON.stringify(current, null, 2)}\n`);
+      return true;
+    } catch (error) {
+      console.warn('[BotWorkspaceStore] Failed to write consolidation-cursors.json:', {
+        cursorsPath,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      if (writeOptions.throwOnError) {
+        throw error;
+      }
+      return false;
+    }
+  },
+
+  /**
+   * Deletes a session's persisted consolidation cursor (e.g. when the session is cleared or deleted).
+   */
+  deleteConsolidationCursor(projectPath: string, sessionId: string): boolean {
+    if (!isExistingDirectory(projectPath) || !sessionId) {
+      return false;
+    }
+    const cursorsPath = getBotConsolidationCursorsPath(projectPath);
+    if (!fs.existsSync(cursorsPath)) {
+      return false;
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(cursorsPath, 'utf8')) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !(sessionId in parsed)) {
+        return false;
+      }
+      const next = { ...(parsed as Record<string, unknown>) };
+      delete next[sessionId];
+      atomicWriteUtf8(cursorsPath, `${JSON.stringify(next, null, 2)}\n`);
+      return true;
+    } catch (error) {
+      console.warn('[BotWorkspaceStore] Failed to delete cursor from consolidation-cursors.json:', {
+        cursorsPath,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return false;
+    }
+  },
+
+  /**
+   * Removes the `<projectPath>/.bot` metadata/cache directory (`STATE.md`, `episodes/`,
+   * `knowledge/`, `ledger.jsonl`, `index.db`, `consolidation-cursors.json`) while strictly
+   * preserving root `AGENTS.md` and `MEMORY.md` files. Returns `true` when `.bot` existed
+   * and was removed, `false` when the workspace exists but has no `.bot` directory, and
+   * throws if the workspace directory itself is offline/inaccessible so deletion surfaces
+   * a clear warning instead of silently claiming cleanup succeeded.
+   */
+  removeWorkspaceMetaDir(projectPath: string): boolean {
+    if (!isExistingDirectory(projectPath)) {
+      throw new Error(`Workspace directory is unavailable or offline: ${projectPath}`);
+    }
+    const botDirPath = path.join(projectPath, BOT_DIR_NAME);
+    if (!fs.existsSync(botDirPath)) {
+      return false;
+    }
+    fs.rmSync(botDirPath, { recursive: true, force: true });
+    return true;
+  },
+};

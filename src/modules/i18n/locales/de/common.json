@@ -218,12 +218,13 @@
   },
   "versionUpdate": {
     "title": "Update verfügbar",
+    "upToDate": "Du verwendest die neueste Version",
     "buttons": {
       "close": "Schließen",
       "later": "Später"
     },
     "ariaLabels": {
-      "closeModal": "Versions-Update-Modal schließen",
+      "closeModal": "Schließen",
       "showSidebar": "Seitenleiste anzeigen",
       "settings": "Einstellungen",
       "updateAvailable": "Update verfügbar",

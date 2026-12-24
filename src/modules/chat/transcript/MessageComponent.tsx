@@ -8,6 +8,7 @@ import { getProviderDisplayName } from '@/shared/providerDisplay';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/shared/ui/Collapsible';
 import type {
   AsyncQuestion,
+  BotMemoryToolEntry,
   ChatMessage,
   DiffLine,
   Project,
@@ -28,6 +29,8 @@ import { Markdown } from '@/modules/chat/transcript/Markdown';
 import { StreamingMarkdown } from '@/modules/chat/transcript/StreamingMarkdown';
 import { MemoryCitations } from '@/modules/chat/transcript/MemoryCitations';
 import { AsyncQuestionCard } from '@/modules/chat/transcript/AsyncQuestionCard';
+import { BotContextBadge } from '@/modules/chat/transcript/BotContextBadge';
+import { BotReplyAvatarHeader } from '@/modules/chat/transcript/BotMemoryToolsBadge';
 import MessageCopyControl from '@/modules/chat/transcript/MessageCopyControl';
 import MessageModelLabel from '@/modules/chat/transcript/MessageModelLabel';
 import MessageSpeakControl from '@/modules/chat/transcript/MessageSpeakControl';
@@ -69,6 +72,8 @@ type MessageComponentProps = {
   answeringAsyncQuestionIds?: ReadonlySet<string>;
   /** Sends one answer to a mid-turn question into the conversation. */
   onAnswerAsyncQuestion?: (question: AsyncQuestion, answer: string) => void;
+  /** Read-only Bot memory/knowledge lookups executed during this turn, rendered beside the Bot avatar header. */
+  botMemoryEntries?: readonly BotMemoryToolEntry[];
 };
 
 type InteractiveOption = {
@@ -94,7 +99,7 @@ function SideQuestionDismissButton({ label, onDismiss }: { label: string; onDism
   );
 }
 
-const MessageComponent = memo(({ message, prevMessage, turnAnchorMessage, isTurnFinalAssistant = true, createDiff, onFileOpen, showRawParameters, showThinking, isThinkingStreaming, selectedProject, provider, onEditMessage, editDisabledReason, onForkFromMessage, isForking = false, onOpenQuoteSource, asyncQuestionAnswers, answeringAsyncQuestionIds, onAnswerAsyncQuestion }: MessageComponentProps) => {
+const MessageComponent = memo(({ message, prevMessage, turnAnchorMessage, isTurnFinalAssistant = true, createDiff, onFileOpen, showRawParameters, showThinking, isThinkingStreaming, selectedProject, provider, onEditMessage, editDisabledReason, onForkFromMessage, isForking = false, onOpenQuoteSource, asyncQuestionAnswers, answeringAsyncQuestionIds, onAnswerAsyncQuestion, botMemoryEntries }: MessageComponentProps) => {
   const { t } = useTranslation('chat');
   // Folds (thinking, compaction summary) render as native <details> here so
   // they stay expandable in the statically rendered exported document.
@@ -249,15 +254,7 @@ const MessageComponent = memo(({ message, prevMessage, turnAnchorMessage, isTurn
               );
             })()}
             {message.botContextBadge && (
-              <div className="mb-1 inline-flex max-w-full items-center gap-1 rounded-full border border-primary/20 bg-primary/5 px-2 py-0.5 text-[11px] font-medium text-primary">
-                <Bot className="h-3 w-3 flex-shrink-0" aria-hidden />
-                <span className="truncate">
-                  {t(`botContextBadge.${message.botContextBadge.mode}`, {
-                    name: message.botContextBadge.botName,
-                    defaultValue: `${message.botContextBadge.botName}`,
-                  })}
-                </span>
-              </div>
+              <BotContextBadge badge={message.botContextBadge} isExporting={isExporting} />
             )}
             {userCopyContent.trim().length > 0 || (!message.images?.length && !message.files?.length) ? (
               <div className="group max-w-full rounded-2xl rounded-br-md border border-border/60 bg-muted/60 px-3 py-2 text-foreground shadow-sm dark:bg-gray-800/60 sm:px-4">
@@ -294,21 +291,6 @@ const MessageComponent = memo(({ message, prevMessage, turnAnchorMessage, isTurn
                       className="cursor-not-allowed rounded p-1 opacity-40"
                     >
                       <PencilIcon className="h-3.5 w-3.5" />
-                    </button>
-                  )}
-                  {onForkFromMessage && message.transcriptAnchorId && (
-                    <button
-                      type="button"
-                      onClick={() => onForkFromMessage(message)}
-                      disabled={isForking}
-                      title={isForking ? t('message.forking', { defaultValue: 'Forking…' }) : t('message.forkFromHere', { defaultValue: 'Fork from here' })}
-                      aria-label={t('message.forkFromHere', { defaultValue: 'Fork from here' })}
-                      aria-busy={isForking}
-                      className={`rounded p-1 transition-opacity hover:bg-muted hover:opacity-100 focus-visible:opacity-100 disabled:cursor-not-allowed ${isForking ? 'opacity-100' : 'opacity-70'}`}
-                    >
-                      {isForking
-                        ? <LoaderCircleIcon className="h-3.5 w-3.5 animate-spin" />
-                        : <GitBranchIcon className="h-3.5 w-3.5" />}
                     </button>
                   )}
                   {shouldShowUserCopyControl && (
@@ -413,22 +395,26 @@ const MessageComponent = memo(({ message, prevMessage, turnAnchorMessage, isTurn
         /* Claude/Error/Tool messages on the left */
         <div className="w-full">
           {!isGrouped && (
-            <div className="mb-2 flex items-center space-x-3">
-              {message.type === 'error' ? (
-                <div className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full bg-red-600 text-sm text-white">
-                  !
-                </div>
-              ) : (
-                <div className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full p-1 text-sm text-foreground">
-                  <LLMProviderLogo provider={provider} className="h-full w-full" />
-                </div>
-              )}
-              <div className="text-sm font-medium text-gray-900 dark:text-white">
-                {message.type === 'error'
+            <BotReplyAvatarHeader
+              avatar={
+                message.type === 'error' ? (
+                  <div className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full bg-red-600 text-sm text-white">
+                    !
+                  </div>
+                ) : (
+                  <div className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full p-1 text-sm text-foreground">
+                    <LLMProviderLogo provider={provider} className="h-full w-full" />
+                  </div>
+                )
+              }
+              label={
+                message.type === 'error'
                   ? t('messageTypes.error')
-                  : getProviderDisplayName(provider)}
-              </div>
-            </div>
+                  : getProviderDisplayName(provider)
+              }
+              memoryEntries={message.type === 'error' ? undefined : botMemoryEntries}
+              isExporting={isExporting}
+            />
           )}
 
           <div className="w-full">

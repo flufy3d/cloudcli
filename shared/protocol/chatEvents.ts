@@ -67,6 +67,7 @@ export type GatewayEventKind =
   | 'queued_message_dispatched'
   | 'scheduled_messages_changed'
   | 'execution_tasks_changed'
+  | 'bots_changed'
   | 'side_question'
   | 'protocol_error';
 
@@ -123,7 +124,9 @@ export type AsyncQuestion = {
 export type BotContextBadge = {
   botId: string;
   botName: string;
-  mode: 'interactive' | 'wakeup';
+  mode: 'interactive' | 'wakeup' | 'recall';
+  /** Raw text inside `[CloudCLI Bot Context]`, shown when the user expands the badge. */
+  contextBody?: string;
 };
 
 /**

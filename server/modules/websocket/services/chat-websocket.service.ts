@@ -142,6 +142,9 @@ export type ExecutionSessionLease = {
 };
 
 export type BotSessionTurnInput = {
+  /** User bound to the resident MCP bridge, including queued sends without a socket. */
+  mcpOwner?: number | null;
+  followupOwner?: number | null;
   sessionId: string;
   provider: LLMProvider;
   botId: string;
@@ -150,6 +153,10 @@ export type BotSessionTurnInput = {
   source: BotRunSource;
   existingBotRunToken?: string;
   permissionMode?: string;
+  /** Explicit remote permission ceiling (used by IM turns so stored Web session modes never leak). */
+  permissionCeiling?: string;
+  /** Whitelist flag allowing validated IM slash commands / Skills to bypass Bot Context envelope wrapping. */
+  allowSlashPassthrough?: boolean;
 };
 
 export type BotSessionTurnPreparation =
@@ -160,7 +167,7 @@ export type BotSessionTurnPreparation =
       botSystemPrompt?: string;
       sessionMcpServers: SessionDynamicMcpServer[];
       permissionMode?: string;
-      release(): void;
+      release(outcome?: { compacted?: boolean; successful?: boolean }): void;
     }
   | {
       allowed: false;
@@ -173,7 +180,7 @@ export type BotSessionTurnHook = (
   input: BotSessionTurnInput,
 ) => Promise<BotSessionTurnPreparation>;
 
-let executionSessionHook: ((sessionId: string, prompt: string) => Promise<ExecutionSessionLease | null>) | null = null;
+let executionSessionHook: ((sessionId: string, prompt: string, requestedPermissionMode?: string) => Promise<ExecutionSessionLease | null>) | null = null;
 let botSessionTurnHook: BotSessionTurnHook | null = null;
 
 /**
@@ -182,7 +189,7 @@ let botSessionTurnHook: BotSessionTurnHook | null = null;
  * without introducing a reverse import from websocket to execution.
  */
 export function setExecutionSessionHook(
-  hook: ((sessionId: string, prompt: string) => Promise<ExecutionSessionLease | null>) | null,
+  hook: ((sessionId: string, prompt: string, requestedPermissionMode?: string) => Promise<ExecutionSessionLease | null>) | null,
 ): void {
   executionSessionHook = hook;
 }
@@ -199,6 +206,7 @@ export function setBotSessionTurnHook(hook: BotSessionTurnHook | null): void {
 const CLIENT_RESERVED_RUNTIME_OPTIONS = new Set([
   'cwd',
   'projectPath',
+  'forceNewSession',
   'residentBetweenTurns',
   'suppressNotifications',
   'toolOutput',
@@ -214,6 +222,12 @@ const CLIENT_RESERVED_RUNTIME_OPTIONS = new Set([
   'botRunSource',
   'botRunToken',
   'onBeforeEngineLaunch',
+  'unattendedApprovalTimeoutMs',
+  'onRunCreated',
+  'onOutboundEvent',
+  'permissionCeiling',
+  'allowSlashPassthrough',
+  'strictPermissionMode',
 ]);
 
 
@@ -834,18 +848,25 @@ async function dispatchRun(
   let botSystemPrompt: string | undefined;
   let botSessionMcpServers: SessionDynamicMcpServer[] = [];
   let botPermissionModeOverride: string | undefined;
-  let releaseBotTurn: (() => void) | null = null;
+  let releaseBotTurn: ((outcome?: { compacted?: boolean; successful?: boolean }) => void) | null = null;
 
   if (session.bot_id && botSessionTurnHook) {
     const rawSource = extraRuntimeOptions.botRunSource;
-    const source: BotRunSource = rawSource === 'scheduled' || rawSource === 'callback'
+    const source: BotRunSource = rawSource === 'scheduled' || rawSource === 'callback' || rawSource === 'im'
       ? rawSource
       : 'interactive';
     const existingBotRunToken = typeof extraRuntimeOptions.botRunToken === 'string'
       ? extraRuntimeOptions.botRunToken
       : undefined;
+    const permissionCeiling = typeof extraRuntimeOptions.permissionCeiling === 'string'
+      ? extraRuntimeOptions.permissionCeiling
+      : undefined;
+    const allowSlashPassthrough = extraRuntimeOptions.allowSlashPassthrough === true;
 
+    const mcpOwner = source === 'interactive' ? readTaskOwnerId(userId) : null;
     const prepared = await botSessionTurnHook({
+      mcpOwner,
+      followupOwner: ws ? mcpOwner : null,
       sessionId,
       provider,
       botId: session.bot_id,
@@ -854,6 +875,8 @@ async function dispatchRun(
       source,
       existingBotRunToken,
       permissionMode: initialPermissionMode,
+      ...(permissionCeiling !== undefined ? { permissionCeiling } : {}),
+      ...(allowSlashPassthrough ? { allowSlashPassthrough: true } : {}),
     });
     if (!prepared.allowed) {
       if (ws) {
@@ -915,15 +938,33 @@ async function dispatchRun(
             timeoutMs: unattendedApprovalTimeoutMs,
           });
           if (typeof dependencies.runtime.resolveToolApproval === 'function') {
+            const timeoutSourceLabel = extraRuntimeOptions.botRunSource === 'im'
+              ? 'IM run'
+              : 'Unattended scheduled run';
             dependencies.runtime.resolveToolApproval(event.requestId, {
               allow: false,
-              message: `Unattended scheduled run timed out waiting for approval${toolLabel} after ${seconds}s.`,
+              message: `${timeoutSourceLabel} timed out waiting for approval${toolLabel} after ${seconds}s.`,
             });
           }
         }, unattendedApprovalTimeoutMs);
         timer.unref?.();
         pendingApprovalTimers.set(event.requestId, timer);
       }
+    : undefined;
+
+  let compactedInTurn = false;
+  const onCompactionLifecycle = releaseBotTurn
+    ? (event: { phase: 'running' | 'done' | 'failed'; trigger?: 'manual' | 'auto' }) => {
+        if (event.phase === 'done') {
+          compactedInTurn = true;
+        } else if (event.phase === 'failed') {
+          compactedInTurn = false;
+        }
+      }
+    : undefined;
+
+  const onOutboundEvent = typeof extraRuntimeOptions.onOutboundEvent === 'function'
+    ? (extraRuntimeOptions.onOutboundEvent as (message: NormalizedMessage) => void)
     : undefined;
 
   const run = chatRunRegistry.startRun({
@@ -936,6 +977,8 @@ async function dispatchRun(
     sessionName: readSessionSummary(data.options) ?? session.custom_name,
     ...(baseRowId !== undefined ? { baseRowId } : {}),
     ...(onPermissionLifecycle ? { onPermissionLifecycle } : {}),
+    ...(onCompactionLifecycle ? { onCompactionLifecycle } : {}),
+    ...(onOutboundEvent ? { onOutboundEvent } : {}),
   });
 
   if (!run) {
@@ -949,6 +992,17 @@ async function dispatchRun(
       );
     }
     return { started: false, busy: true, error: 'A run is already in progress for this session.' };
+  }
+
+  if (typeof extraRuntimeOptions.onRunCreated === 'function') {
+    try {
+      (extraRuntimeOptions.onRunCreated as (info: { runId: string; appSessionId: string }) => void)({
+        runId: run.runId,
+        appSessionId: sessionId,
+      });
+    } catch (error) {
+      console.warn('[Chat] onRunCreated observer failed:', error);
+    }
   }
 
   const onInputAccepted = extraRuntimeOptions.onInputAccepted;
@@ -981,7 +1035,7 @@ async function dispatchRun(
     // stored mode fills in — a manual rework turn keeps the task's autonomy
     // instead of silently dropping back to asking for every command.
     const permissionMode = botPermissionModeOverride ?? initialPermissionMode;
-    if (permissionMode) {
+    if (permissionMode && extraRuntimeOptions.botRunSource !== 'im') {
       sessionsDb.setSessionPermissionMode(sessionId, permissionMode);
     }
 
@@ -1017,11 +1071,16 @@ async function dispatchRun(
         : {}),
       ...(mergedSessionMcpServers.length > 0 ? { sessionMcpServers: mergedSessionMcpServers } : {}),
       ...(botSystemPrompt ? { botSystemPrompt } : {}),
+      ...(extraRuntimeOptions.botRunSource === 'im' ? { strictPermissionMode: true } : {}),
     };
     delete runtimeOptions.botRunSource;
     delete runtimeOptions.botRunToken;
     delete runtimeOptions.onBeforeEngineLaunch;
     delete runtimeOptions.unattendedApprovalTimeoutMs;
+    delete runtimeOptions.onRunCreated;
+    delete runtimeOptions.onOutboundEvent;
+    delete runtimeOptions.permissionCeiling;
+    delete runtimeOptions.allowSlashPassthrough;
 
     if (typeof onInputAccepted === 'function') {
       runtimeOptions.onInputAccepted = () => {
@@ -1051,7 +1110,10 @@ async function dispatchRun(
     // Take over manual interactive turns inside worker sessions so merge/cleanup
     // cannot race with an active manual correction.
     if (ws !== null && executionSessionHook) {
-      executionLease = await executionSessionHook(sessionId, command);
+      const requestedPermissionMode = typeof runtimeOptions.permissionMode === 'string'
+        ? runtimeOptions.permissionMode
+        : undefined;
+      executionLease = await executionSessionHook(sessionId, command, requestedPermissionMode);
       if (executionLease?.cwd) runtimeOptions.cwd = executionLease.cwd;
       if (executionLease?.permissionMode) {
         delete runtimeOptions.toolsSettings;
@@ -1149,19 +1211,32 @@ async function dispatchRun(
     }
   } finally {
     clearPendingApprovalTimers();
-    releaseBotTurn?.();
     if (taskRunToken && revokeTaskCapability) {
       revokeTaskCapability(taskRunToken);
     }
-    // Safety net: a runtime that crashed (or resolved) without emitting its
-    // terminal `complete` would otherwise leave the session stuck in
-    // "processing" forever on every connected client. Scoped to THIS run —
-    // a queued message can start the session's next run before this promise
-    // settles, and the session-keyed completeRun would kill that new run.
-    chatRunRegistry.completeRunIfCurrent(
-      run,
-      deferred || launchRevoked ? { exitCode: 0, reason: 'engine_completed' } : { exitCode: 1, reason: 'dispatch_failed' },
-    );
+    try {
+      // Safety net: a runtime that crashed (or resolved) without emitting its
+      // terminal `complete` would otherwise leave the session stuck in
+      // "processing" forever on every connected client. Scoped to THIS run —
+      // a queued message can start the session's next run before this promise
+      // settles, and the session-keyed completeRun would kill that new run.
+      // Settled BEFORE `releaseBotTurn` so post-compaction consolidation sees
+      // `isSessionBusy(sessionId) === false`.
+      chatRunRegistry.completeRunIfCurrent(
+        run,
+        deferred || launchRevoked ? { exitCode: 0, reason: 'engine_completed' } : { exitCode: 1, reason: 'dispatch_failed' },
+      );
+    } finally {
+      const outcomeRecord = readObjectRecord(runtimeOutcome);
+      const runAborted = run.endReason === 'client_abort' || outcomeRecord?.terminalStatus === 'interrupted';
+      const successful = !failure
+        && !deferred
+        && !launchRevoked
+        && !runAborted
+        && outcomeRecord?.success !== false
+        && outcomeRecord?.terminalStatus !== 'failed';
+      releaseBotTurn?.({ compacted: compactedInTurn && successful, successful });
+    }
     sessionsDb.touchSession(sessionId);
     if (executionLease) {
       const leaseToSettle = executionLease;
@@ -1609,6 +1684,14 @@ export async function runDetachedChatTurn(
     botRunSource?: BotRunSource;
     /** Pre-acquired per-Bot single-flight token when the caller (e.g. scheduled dispatcher) owns the lease. */
     botRunToken?: string;
+    /** Explicit remote permission ceiling for IM turns (never trusts stored Web session mode). */
+    permissionCeiling?: string;
+    /** Allows validated IM slash commands / Skills to bypass Bot Context envelope wrapping. */
+    allowSlashPassthrough?: boolean;
+    /** Invoked synchronously once `chatRunRegistry.startRun` assigns a `runId`, before engine launch. */
+    onRunCreated?: (info: { runId: string; appSessionId: string }) => void;
+    /** Invoked synchronously with every normalized outbound event emitted during this run. */
+    onOutboundEvent?: (message: NormalizedMessage) => void;
     /** Synchronous last-chance permit check executed immediately before `runtime.run`. */
     onBeforeEngineLaunch?: () => { allowed: true } | { allowed: false; reason?: string };
     /**
@@ -1699,6 +1782,10 @@ export async function runDetachedChatTurn(
       ...(input.suppressNotifications === true ? { suppressNotifications: true } : {}),
       ...(input.botRunSource ? { botRunSource: input.botRunSource } : {}),
       ...(input.botRunToken ? { botRunToken: input.botRunToken } : {}),
+      ...(input.permissionCeiling ? { permissionCeiling: input.permissionCeiling } : {}),
+      ...(input.allowSlashPassthrough === true ? { allowSlashPassthrough: true } : {}),
+      ...(input.onRunCreated ? { onRunCreated: input.onRunCreated } : {}),
+      ...(input.onOutboundEvent ? { onOutboundEvent: input.onOutboundEvent } : {}),
       ...(input.onBeforeEngineLaunch ? { onBeforeEngineLaunch: input.onBeforeEngineLaunch } : {}),
       ...(typeof input.unattendedApprovalTimeoutMs === 'number'
         ? { unattendedApprovalTimeoutMs: input.unattendedApprovalTimeoutMs }
@@ -1706,6 +1793,44 @@ export async function runDetachedChatTurn(
     },
     !waitForInputAcceptance && input.onRunStarted ? () => input.onRunStarted?.() : undefined,
   );
+}
+
+/**
+ * Aborts an active detached chat turn (e.g. triggered by IM `/stop`) through the
+ * gateway so `chatRunRegistry` settles with `client_abort` and never terminates
+ * an unrelated run started by another channel (such as the Web composer).
+ *
+ * Consumers: `server/modules/im-channels/` via `server/modules/websocket/index.ts`.
+ */
+export async function abortDetachedChatTurn(
+  input: {
+    sessionId: string;
+    expectedRunId?: string;
+  },
+  dependencies: ChatWebSocketDependencies,
+): Promise<{
+  aborted: boolean;
+  reason?: 'no_active_run' | 'run_id_mismatch' | 'abort_failed';
+}> {
+  const run = chatRunRegistry.getRun(input.sessionId);
+  if (!run || run.status !== 'running') {
+    return { aborted: false, reason: 'no_active_run' };
+  }
+  if (input.expectedRunId && run.runId !== input.expectedRunId) {
+    return { aborted: false, reason: 'run_id_mismatch' };
+  }
+
+  const success = await dependencies.runtime.abort(run.provider, input.sessionId);
+  if (!success) {
+    return { aborted: false, reason: 'abort_failed' };
+  }
+
+  chatRunRegistry.completeRunIfCurrent(run, {
+    exitCode: 0,
+    aborted: true,
+    reason: 'client_abort',
+  });
+  return { aborted: true };
 }
 
 export function handleChatConnection(

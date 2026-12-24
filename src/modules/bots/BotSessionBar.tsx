@@ -1,5 +1,5 @@
 import { useCallback, useState } from 'react';
-import { AlertTriangle, BookOpen, Bot, Info, Play, Settings2, X } from 'lucide-react';
+import { AlertTriangle, BookOpen, Bot, Play, Settings2, Trash2, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { api } from '@/shared/api';
@@ -7,6 +7,7 @@ import { getProviderDisplayName } from '@/shared/providerDisplay';
 import { Button } from '@/shared/ui';
 import { cn } from '@/shared/utils';
 import type { Project } from '@/shared/types';
+import { BotDeleteConfirmDialog } from '@/modules/bots/BotDeleteConfirmDialog';
 import { BotFormModal } from '@/modules/bots/BotFormModal';
 import { useBotDetail } from '@/modules/bots/hooks/useBotDetail';
 import { dispatchBotsChanged, readBotApiErrorMessage } from '@/modules/bots/utils/workingStateBytes';
@@ -14,32 +15,41 @@ import { dispatchBotsChanged, readBotApiErrorMessage } from '@/modules/bots/util
 type BotSessionBarProps = {
   botId: string;
   selectedProject: Project;
+  /** Live permission mode selected in the chat composer so the header reflects interactive turns accurately. */
+  currentPermissionMode?: string;
   isMemoryPanelOpen: boolean;
   onToggleMemoryPanel: () => void;
+  /** Sends a conversational persona-refinement prompt into the active Bot session. */
+  onTunePersona?: () => void;
+  /** Opens `<workspace>/AGENTS.md` in the in-app editor. */
+  onOpenAgentsFile?: () => void;
 };
 
 /**
  * Used by ChatInterface at the top of a Bot-bound conversation to display the
- * owning Bot badge, status, permission ceiling, docked Workbench & Memory toggle,
+ * owning Bot badge, status, effective session permission mode, docked Workbench & Memory toggle,
  * configuration trigger, and read-only archive notice.
  */
 export function BotSessionBar({
   botId,
   selectedProject,
+  currentPermissionMode,
   isMemoryPanelOpen,
   onToggleMemoryPanel,
+  onTunePersona,
+  onOpenAgentsFile,
 }: BotSessionBarProps) {
   const { t } = useTranslation('bots');
   const { bot, reload } = useBotDetail(botId);
 
   // Controls visibility of the inline Bot configuration modal.
   const [isConfigOpen, setIsConfigOpen] = useState(false);
+  // Controls visibility of the permanent-deletion confirmation dialog for archived Bots.
+  const [isDeleteOpen, setIsDeleteOpen] = useState(false);
   // True while restoring an archived Bot directly from the banner.
   const [resuming, setResuming] = useState(false);
   // Visible error banner when restoring an archived Bot fails.
   const [resumeError, setResumeError] = useState<string | null>(null);
-  // Informational notice after saving L0 edits so the user knows `/clear` is required.
-  const [l0Notice, setL0Notice] = useState<string | null>(null);
 
   const handleResume = useCallback(async () => {
     setResuming(true);
@@ -64,7 +74,16 @@ export function BotSessionBar({
   }
 
   const isInactive = bot.status !== 'active';
-  const permissionLabel = t(`permissions.${bot.permissionMode}`, { defaultValue: bot.permissionMode });
+  const effectivePermissionMode = currentPermissionMode?.trim() || bot.permissionMode;
+  const permissionLabel = t(`permissions.${effectivePermissionMode}`, { defaultValue: effectivePermissionMode });
+  const unattendedCeilingLabel = t(`permissions.${bot.permissionMode}`, { defaultValue: bot.permissionMode });
+  const permissionTitle = effectivePermissionMode !== bot.permissionMode
+    ? t('sessionBar.permissionTooltip', {
+        current: permissionLabel,
+        unattended: unattendedCeilingLabel,
+        defaultValue: 'Current chat: {{current}} · Unattended schedules limit: {{unattended}}',
+      })
+    : undefined;
   const providerLabel = getProviderDisplayName(bot.defaultProvider);
 
   return (
@@ -93,7 +112,10 @@ export function BotSessionBar({
             />
             {t(`status.${bot.status}`)}
           </span>
-          <span className="hidden rounded-md border border-border/60 bg-muted/40 px-2 py-0.5 text-[11px] text-muted-foreground sm:inline-flex">
+          <span
+            title={permissionTitle}
+            className="hidden rounded-md border border-border/60 bg-muted/40 px-2 py-0.5 text-[11px] text-muted-foreground sm:inline-flex"
+          >
             {providerLabel} · {permissionLabel}
           </span>
         </div>
@@ -101,16 +123,20 @@ export function BotSessionBar({
         <div className="flex flex-shrink-0 items-center gap-1.5">
           <Button
             type="button"
-            variant={isMemoryPanelOpen ? 'secondary' : 'outline'}
+            variant="ghost"
             size="sm"
+            aria-pressed={isMemoryPanelOpen}
             onClick={onToggleMemoryPanel}
             className={cn(
               'h-7 gap-1.5 px-2.5 text-xs',
-              isMemoryPanelOpen && 'border border-primary/40 bg-primary/10 text-primary hover:bg-primary/15',
+              isMemoryPanelOpen
+                ? 'border border-primary/40 bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary'
+                : 'text-muted-foreground hover:text-foreground',
             )}
           >
             <BookOpen className="h-3.5 w-3.5" />
             <span>{t('actions.workspaceAndMemory')}</span>
+            {bot.followupUnread && <span className="rounded-full bg-primary px-1.5 text-primary-foreground">{bot.followupUnread}</span>}
           </Button>
           <Button
             type="button"
@@ -133,17 +159,30 @@ export function BotSessionBar({
               {t('sessionBar.archivedNotice')}
             </span>
           </div>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={resuming}
-            onClick={() => void handleResume()}
-            className="h-6 gap-1 border-amber-300 bg-background/80 px-2 text-[11px] text-amber-900 hover:bg-background dark:border-amber-700 dark:text-amber-100"
-          >
-            <Play className="h-3 w-3" />
-            <span>{t('sessionBar.resumeNow')}</span>
-          </Button>
+          <div className="flex flex-shrink-0 items-center gap-1.5">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={resuming}
+              onClick={() => void handleResume()}
+              className="h-6 gap-1 border-amber-300 bg-background/80 px-2 text-[11px] text-amber-900 hover:bg-background dark:border-amber-700 dark:text-amber-100"
+            >
+              <Play className="h-3 w-3" />
+              <span>{t('sessionBar.resumeNow')}</span>
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={resuming}
+              onClick={() => setIsDeleteOpen(true)}
+              className="h-6 gap-1 border-destructive/40 bg-background/80 px-2 text-[11px] text-destructive hover:bg-destructive/10 hover:text-destructive"
+            >
+              <Trash2 className="h-3 w-3" />
+              <span>{t('sessionBar.deleteNow')}</span>
+            </Button>
+          </div>
         </div>
       )}
 
@@ -167,33 +206,19 @@ export function BotSessionBar({
         </div>
       )}
 
-      {l0Notice && (
-        <div className="flex items-center justify-between gap-2 border-t border-blue-200/70 bg-blue-50/75 px-3 py-1.5 text-xs text-blue-700 dark:border-blue-900/60 dark:bg-blue-950/35 dark:text-blue-300 sm:px-4">
-          <div className="flex items-center gap-1.5">
-            <Info className="h-3.5 w-3.5 flex-shrink-0" />
-            <span>{l0Notice}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setL0Notice(null)}
-            className="text-blue-600/70 hover:text-blue-800 dark:text-blue-300"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
-
       <BotFormModal
         isOpen={isConfigOpen}
         bot={bot}
         projects={[selectedProject]}
         defaultProjectPath={selectedProject.fullPath}
         onClose={() => setIsConfigOpen(false)}
-        onSaved={(_saved, { l0Changed }) => {
-          if (l0Changed) {
-            setL0Notice(t('notices.l0SavedHint'));
-          }
-        }}
+        onTunePersona={onTunePersona}
+        onOpenAgentsFile={onOpenAgentsFile}
+      />
+
+      <BotDeleteConfirmDialog
+        bot={isDeleteOpen ? bot : null}
+        onClose={() => setIsDeleteOpen(false)}
       />
     </div>
   );

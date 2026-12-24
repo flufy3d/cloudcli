@@ -45,7 +45,7 @@ process.stdin.on('data', (chunk) => {
   }
 });
 function handle(frame) {
-  log({ ...frame, pid: process.pid, argv: process.argv.slice(2) });
+  log({ ...frame, pid: process.pid, argv: process.argv.slice(2), executionSessionEnv: process.env.CLOUDCLI_EXECUTION_SESSION ?? null });
   const mode = process.env.AGY_ACP_STUB_MODE;
   if (frame.method === 'initialize') {
     if (mode === 'silent-init') {
@@ -337,6 +337,63 @@ test('print-root conversations resume over ACP now that the store is shared', as
     const handle = await manager.acquire('app-print-only', { cwd: stubDir, resumeProviderSessionId: 'print-only' });
     assert.equal(handle.sessionId, 'print-only');
     assert.equal(handle.continuity, 'resumed');
+  } finally {
+    await manager.destroyAll();
+  }
+});
+
+test('clearing an idle resident session immediately starts a fresh ACP conversation', async () => {
+  const manager = buildManager('clear');
+  try {
+    const first = await manager.acquire('app-clear', { cwd: stubDir });
+    manager.release('app-clear', first);
+    manager.releaseSession('app-clear');
+    const next = await manager.acquire('app-clear', { cwd: stubDir });
+    assert.notEqual(next.client, first.client);
+    assert.equal(next.continuity, 'started');
+  } finally {
+    await manager.destroyAll();
+  }
+});
+
+test('non-resident release waits for the ACP child process to exit before resolving', async () => {
+  const manager = buildManager('non-resident');
+  try {
+    const handle = await manager.acquire('app-ephemeral', { cwd: stubDir });
+    let exited = false;
+    void handle.client.whenExit().then(() => {
+      exited = true;
+    });
+
+    await manager.release('app-ephemeral', handle, { residentBetweenTurns: false });
+
+    assert.equal(exited, true);
+    assert.equal(handle.client.isClosed(), true);
+    assert.equal(manager.size, 0);
+  } finally {
+    await manager.destroyAll();
+  }
+});
+
+test('disableMcp spawns ACP without default customizations, dynamic MCPs, or execution session env', async () => {
+  const manager = buildManager('disable-mcp');
+  try {
+    const handle = await manager.acquire('bot-consolidate-antigravity-test', {
+      cwd: stubDir,
+      disableMcp: true,
+      sessionMcpServers: [{ type: 'http', name: 'cloudcli-bot', url: 'http://127.0.0.1:3030/mcp/bot' }],
+    });
+    await manager.release('bot-consolidate-antigravity-test', handle, { residentBetweenTurns: false });
+
+    const logged = fs.readFileSync(framesLog, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { method: string; argv: string[]; executionSessionEnv: string | null; params?: { mcpServers?: unknown[] } });
+    const sessionNew = logged.find((entry) => entry.method === 'session/new');
+    assert.ok(sessionNew, 'expected session/new frame');
+    assert.ok(sessionNew.argv.includes('--include-default-customizations=false'));
+    assert.equal(sessionNew.executionSessionEnv, null);
+    assert.deepEqual(sessionNew.params?.mcpServers, []);
   } finally {
     await manager.destroyAll();
   }

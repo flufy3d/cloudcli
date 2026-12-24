@@ -1,17 +1,37 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Clock, Loader2, Plus, RefreshCw, X } from 'lucide-react';
 
-import type { LLMProvider, ScheduledJob } from '@/shared/types';
+import type { Project, ProjectSession, ScheduledJob, ScheduledJobFormInput } from '@/shared/types';
+import { formatWorkspaceProjectLabel } from '@/shared/utils';
 import { useScheduledJobs } from '@/modules/scheduled-jobs/hooks/useScheduledJobs';
 import { ScheduledJobForm } from '@/modules/scheduled-jobs/ScheduledJobForm';
 import { ScheduledJobList } from '@/modules/scheduled-jobs/ScheduledJobList';
 import { ScheduledJobRuns } from '@/modules/scheduled-jobs/ScheduledJobRuns';
 
 type ScheduledJobsPanelProps = {
-  projectPath: string;
-  /** Opens a run's session in the chat pane; omitted on surfaces without navigation. */
+  /** DB project id used to paginate additional sessions inside the reuse target picker. */
+  projectId?: string;
+  /** Workspace path in single-project mode; omitted when `allProjects` is true. */
+  projectPath?: string;
+  /** Lists and manages jobs across all workspaces (used by the sidebar's global Tasks Hub). */
+  allProjects?: boolean;
+  /** Registered projects used to resolve workspace display names and edit-form session lists in global mode. */
+  projects?: Project[];
+  /** Whether to show the "+ New task" button. Defaults to true for single-project workspace tabs. */
+  allowCreate?: boolean;
+  /** Hides the built-in heading block when embedded inside a tabbed dialog that provides its own header. */
+  embedded?: boolean;
+  /** Shown when global scheduled tasks are turned off in settings while viewing existing jobs. */
+  paused?: boolean;
+  /** Existing conversations in this workspace that a `reuse` job can bind to. */
+  sessions?: ProjectSession[];
+  /** Whether more workspace sessions exist on the server beyond `sessions`. */
+  hasMoreSessions?: boolean;
+  /** Opens a run's session in the current workspace's chat pane. */
   onNavigateToSession?: (sessionId: string) => void;
+  /** Opens a run's session with its owning job metadata so cross-project callers can switch workspaces. */
+  onNavigateToJobSession?: (sessionId: string, job: ScheduledJob) => void;
 };
 
 /**
@@ -30,13 +50,30 @@ function scheduleChanged(editingJob: ScheduledJob, input: { cronExpression?: str
 }
 
 /**
- * Rendered by the workspace's Scheduled tab: this project's scheduled tasks,
- * with create/edit, pause/resume, run-now, delete and run history.
+ * Used by the project-workspace module (single-project Scheduled tab) and the
+ * sidebar module (cross-project Tasks Hub) to manage scheduled tasks and inspect
+ * their run history.
  */
-export default function ScheduledJobsPanel({ projectPath, onNavigateToSession }: ScheduledJobsPanelProps) {
+export default function ScheduledJobsPanel({
+  projectId,
+  projectPath,
+  allProjects = false,
+  projects = [],
+  allowCreate = true,
+  embedded = false,
+  paused = false,
+  sessions = [],
+  hasMoreSessions,
+  onNavigateToSession,
+  onNavigateToJobSession,
+}: ScheduledJobsPanelProps) {
   const { t } = useTranslation('scheduled');
-  const { jobs, loading, error, createJob, updateJob, removeJob, runNow } = useScheduledJobs({ projectPath });
+  const { jobs, loading, error, refresh, createJob, updateJob, removeJob, runNow } = useScheduledJobs(
+    allProjects ? { allProjects: true } : { projectPath },
+  );
 
+  // Project filter applied in cross-project management mode; empty string means all projects.
+  const [projectFilter, setProjectFilter] = useState('');
   // Which form is open: none, creating, or editing one job.
   const [editingJob, setEditingJob] = useState<ScheduledJob | null>(null);
   const [isFormOpen, setIsFormOpen] = useState(false);
@@ -50,22 +87,60 @@ export default function ScheduledJobsPanel({ projectPath, onNavigateToSession }:
   // Bumped after "Run now" so the open history refetches and shows the run.
   const [historyToken, setHistoryToken] = useState(0);
 
+  const projectNames = useMemo(() => {
+    const names: Record<string, string> = {};
+    for (const project of projects) {
+      if (project.fullPath) names[project.fullPath] = project.displayName;
+      if (project.path) names[project.path] = project.displayName;
+    }
+    return names;
+  }, [projects]);
+
+  const temporaryLabel = t('panel.temporaryProject');
+  const getProjectLabel = useCallback(
+    (path: string) => formatWorkspaceProjectLabel(path, projectNames, temporaryLabel),
+    [projectNames, temporaryLabel],
+  );
+
+  const projectFilterOptions = useMemo(
+    () => (allProjects ? [...new Set(jobs.map((job) => job.projectPath))] : []),
+    [allProjects, jobs],
+  );
+
+  const filteredJobs = useMemo(
+    () => (allProjects && projectFilter
+      ? jobs.filter((job) => job.projectPath === projectFilter)
+      : jobs),
+    [allProjects, jobs, projectFilter],
+  );
+
+  // The open edit form already shows the job in full; keep its row out of
+  // the list so the same task isn't rendered twice.
+  const visibleJobs = useMemo(
+    () => (editingJob ? filteredJobs.filter((job) => job.id !== editingJob.id) : filteredJobs),
+    [editingJob, filteredJobs],
+  );
+
+  const editingProject = useMemo(() => {
+    if (!allProjects || !editingJob) {
+      return null;
+    }
+    return projects.find(
+      (project) => project.fullPath === editingJob.projectPath || project.path === editingJob.projectPath,
+    ) ?? null;
+  }, [allProjects, editingJob, projects]);
+
+  const editingProjectId = allProjects ? editingProject?.projectId : projectId;
+  const editingSessions = allProjects ? (editingProject?.sessions ?? []) : sessions;
+  const editingHasMoreSessions = allProjects ? Boolean(editingProject?.sessionMeta?.hasMore) : hasMoreSessions;
+
   const closeForm = useCallback(() => {
     setIsFormOpen(false);
     setEditingJob(null);
     setFormError(null);
   }, []);
 
-  const handleSave = useCallback(async (input: {
-    name: string;
-    prompt: string;
-    provider: LLMProvider;
-    permissionMode: string;
-    cronExpression?: string;
-    runAt?: string;
-    timezone: string;
-    rotateAfterDays?: number | null;
-  }) => {
+  const handleSave = useCallback(async (input: ScheduledJobFormInput) => {
     setSaving(true);
     setFormError(null);
     // Exactly one schedule form goes out — a one-off sends runAt, a recurring
@@ -76,22 +151,34 @@ export default function ScheduledJobsPanel({ projectPath, onNavigateToSession }:
       : {};
     try {
       if (editingJob) {
+        const sessionModeChanged = input.sessionMode !== editingJob.sessionMode;
+        const nextSessionId = input.sessionMode === 'reuse' ? (input.sessionId ?? null) : null;
+        const sessionIdChanged = input.sessionMode === 'reuse' && nextSessionId !== (editingJob.sessionId ?? null);
+        const isBoundReuse = input.sessionMode === 'reuse' && Boolean(nextSessionId);
+        const providerChanged = !isBoundReuse && input.provider !== editingJob.provider;
         await updateJob(editingJob.id, {
           name: input.name,
           prompt: input.prompt,
-          options: { ...editingJob.options, permissionMode: input.permissionMode },
+          options: input.options,
+          ...(providerChanged ? { provider: input.provider } : {}),
           ...schedule,
           timezone: input.timezone,
+          ...(sessionModeChanged ? { sessionMode: input.sessionMode } : {}),
+          ...(input.sessionMode === 'reuse' && (sessionModeChanged || sessionIdChanged)
+            ? { sessionId: nextSessionId }
+            : {}),
           ...(input.rotateAfterDays !== undefined ? { rotateAfterDays: input.rotateAfterDays } : {}),
         });
       } else {
         await createJob({
           name: input.name,
           prompt: input.prompt,
-          sessionMode: 'new',
+          sessionMode: input.sessionMode,
+          ...(input.sessionMode === 'reuse' && input.sessionId ? { sessionId: input.sessionId } : {}),
+          ...(input.rotateAfterDays ? { rotateAfterDays: input.rotateAfterDays } : {}),
           provider: input.provider,
           projectPath,
-          options: { permissionMode: input.permissionMode },
+          options: input.options,
           ...schedule,
           timezone: input.timezone,
         });
@@ -139,36 +226,76 @@ export default function ScheduledJobsPanel({ projectPath, onNavigateToSession }:
     }
   }, [openHistoryJobId, removeJob]);
 
-  const historyJob = jobs.find((job) => job.id === openHistoryJobId) ?? null;
+  const historyJob = visibleJobs.find((job) => job.id === openHistoryJobId) ?? null;
+  const formProjectPath = editingJob?.projectPath ?? projectPath ?? '';
 
   return (
-    <div className="h-full overflow-y-auto p-4">
-      <div className="mx-auto max-w-3xl space-y-4">
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <h3 className="flex items-center gap-2 text-sm font-medium text-foreground">
-              <Clock className="h-4 w-4 text-muted-foreground" />
-              {t('panel.title')}
-            </h3>
-            <p className="mt-1 text-sm text-muted-foreground">{t('panel.description')}</p>
+    <div className="h-full overflow-y-auto overscroll-contain p-4">
+      <div className={embedded ? 'space-y-4' : 'mx-auto max-w-3xl space-y-4'}>
+        {!embedded && (
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 className="flex items-center gap-2 text-sm font-medium text-foreground">
+                <Clock className="h-4 w-4 text-muted-foreground" />
+                {t('panel.title')}
+              </h3>
+              <p className="mt-1 text-sm text-muted-foreground">{t('panel.description')}</p>
+            </div>
+            {allowCreate && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingJob(null);
+                  setFormError(null);
+                  setIsFormOpen(true);
+                }}
+                className="flex flex-shrink-0 items-center gap-1.5 rounded-md bg-foreground px-3 py-2 text-sm font-medium text-background transition-opacity hover:opacity-90"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {t('panel.newJob')}
+              </button>
+            )}
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              setEditingJob(null);
-              setFormError(null);
-              setIsFormOpen(true);
-            }}
-            className="flex flex-shrink-0 items-center gap-1.5 rounded-md bg-foreground px-3 py-2 text-sm font-medium text-background transition-opacity hover:opacity-90"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            {t('panel.newJob')}
-          </button>
-        </div>
+        )}
 
-        {isFormOpen && (
+        {paused && (
+          <p className="text-xs text-muted-foreground">{t('panel.paused')}</p>
+        )}
+
+        {allProjects && (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+            <select
+              aria-label={t('panel.allProjects')}
+              value={projectFilter}
+              onChange={(event) => setProjectFilter(event.target.value)}
+              className="min-w-0 flex-1 truncate rounded-lg border border-border bg-background p-2 sm:max-w-xs"
+            >
+              <option value="">{t('panel.allProjects')}</option>
+              {projectFilter && !projectFilterOptions.includes(projectFilter) && (
+                <option value={projectFilter}>{getProjectLabel(projectFilter)}</option>
+              )}
+              {projectFilterOptions.map((path) => (
+                <option key={path} value={path}>{getProjectLabel(path)}</option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => void refresh()}
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-border px-3 py-1.5 text-xs hover:bg-accent"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span>{t('runs.refresh')}</span>
+            </button>
+          </div>
+        )}
+
+        {isFormOpen && (editingJob || allowCreate) && (
           <ScheduledJobForm
-            projectPath={projectPath}
+            key={editingJob?.id ?? 'new'}
+            projectId={editingProjectId}
+            projectPath={formProjectPath}
+            sessions={editingSessions}
+            hasMoreSessions={editingHasMoreSessions}
             editingJob={editingJob}
             saving={saving}
             error={formError}
@@ -188,15 +315,18 @@ export default function ScheduledJobsPanel({ projectPath, onNavigateToSession }:
             <Loader2 className="h-4 w-4 animate-spin" />
             {t('panel.loading')}
           </div>
-        ) : jobs.length === 0 ? (
+        ) : filteredJobs.length === 0 ? (
           <div className="rounded-lg border border-dashed border-border px-4 py-10 text-center text-sm text-muted-foreground">
-            {t('panel.empty')}
+            {allProjects
+              ? (projectFilter ? t('panel.noMatches') : t('panel.emptyAll'))
+              : t('panel.empty')}
           </div>
-        ) : (
+        ) : visibleJobs.length === 0 ? null : (
           <ScheduledJobList
-            jobs={jobs}
+            jobs={visibleJobs}
             runningJobId={runningJobId}
             openHistoryJobId={openHistoryJobId}
+            getProjectLabel={allProjects ? getProjectLabel : undefined}
             onToggleEnabled={(job) => void handleToggleEnabled(job)}
             onRunNow={(job) => void handleRunNow(job)}
             onEdit={(job) => {
@@ -242,7 +372,9 @@ export default function ScheduledJobsPanel({ projectPath, onNavigateToSession }:
             <ScheduledJobRuns
               jobId={historyJob.id}
               refreshToken={historyToken}
-              onOpenSession={onNavigateToSession}
+              onOpenSession={onNavigateToJobSession
+                ? (sessionId) => onNavigateToJobSession(sessionId, historyJob)
+                : onNavigateToSession}
             />
           </section>
         )}

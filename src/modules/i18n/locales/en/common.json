@@ -29,8 +29,6 @@
     "heading": "Orchestration tasks",
     "pending": "Callbacks to review",
     "empty": "No tasks in this project",
-    "confirmed": "Stop confirmed",
-    "unconfirmed": "Stop unconfirmed",
     "view": "View session",
     "merge": "Merge",
     "cleanup": "Clean up",
@@ -453,7 +451,7 @@
       "rebuildAndRestart": "Rebuild & restart"
     },
     "ariaLabels": {
-      "closeModal": "Close version upgrade modal",
+      "closeModal": "Close",
       "showSidebar": "Show sidebar",
       "settings": "Settings",
       "updateAvailable": "Update available",
@@ -486,6 +484,7 @@
     "startNewChat": "Start new chat",
     "selectProjectFirst": "Select a project first",
     "openSettings": "Open settings",
+    "openTasksHub": "Open tasks hub",
     "toggleTheme": "Toggle theme",
     "navChat": "Go to Chat",
     "navFiles": "Go to Files",

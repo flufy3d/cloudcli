@@ -4,7 +4,7 @@ import {
   APP_CONFIG_TABLE_SCHEMA_SQL,
   ASYNC_TASKS_TABLE_SCHEMA_SQL,
   BOTS_TABLE_SCHEMA_SQL,
-  BOT_STORAGE_CLEANUP_QUEUE_TABLE_SCHEMA_SQL,
+  BOT_FOLLOWUPS_SCHEMA_SQL,
   EXECUTION_BATCHES_TABLE_SCHEMA_SQL,
   EXECUTION_CALLBACKS_TABLE_SCHEMA_SQL,
   EXECUTION_CANCELLATION_TOMBSTONES_TABLE_SCHEMA_SQL,
@@ -730,11 +730,7 @@ export const runMigrations = (db: Database) => {
     addSessionBotL0SnapshotColumn(db);
     ensureProjectsForSessionPaths(db);
     db.exec(BOTS_TABLE_SCHEMA_SQL);
-    // Legacy `paused` Bots are migrated back to `active` without re-enabling any disabled
-    // scheduled jobs: automation is controlled per scheduled job, while Bot lifecycle is
-    // strictly `active` | `archived`.
-    db.exec("UPDATE bots SET status = 'active', updated_at = CURRENT_TIMESTAMP WHERE status = 'paused'");
-    db.exec(BOT_STORAGE_CLEANUP_QUEUE_TABLE_SCHEMA_SQL);
+    db.exec(BOT_FOLLOWUPS_SCHEMA_SQL);
     db.exec(SCHEDULED_MESSAGES_TABLE_SCHEMA_SQL);
     db.exec(SCHEDULED_JOBS_TABLE_SCHEMA_SQL);
     db.exec(SCHEDULED_JOB_RUNS_TABLE_SCHEMA_SQL);

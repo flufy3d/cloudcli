@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { NavigateFunction } from 'react-router-dom';
 
 import { api } from '@/shared/api';
+import { BOTS_CHANGED_EVENT } from '@/shared/constants';
 import { setProjectsForSpokenNames } from '@/shared/spokenSessionNames';
 import { getPageTitle, setPageTitle } from '@/shared/utils';
 import type { ServerEvent,
@@ -755,6 +756,14 @@ export function useProjectsState({
         return;
       }
 
+      // Bot workbench/memory updates (background consolidation or direct Markdown edits).
+      if (event.kind === 'bots_changed') {
+        window.dispatchEvent(new CustomEvent(BOTS_CHANGED_EVENT, {
+          detail: { botId: event.botId, reason: event.reason },
+        }));
+        return;
+      }
+
       const eventSessionId = typeof event.sessionId === 'string' && event.sessionId
         ? event.sessionId
         : null;
@@ -942,6 +951,47 @@ export function useProjectsState({
 
     return subscribe(handleEvent);
   }, [clearSessionAttention, isSessionProcessing, markSessionAttention, mergeSelectedSessionTitle, navigate, refreshProjectsSilently, sessionId, subscribe]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') {
+      return;
+    }
+    const handleBotsChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ botId?: string; reason?: string }>).detail;
+      if (detail?.reason !== 'deleted' || !detail.botId) {
+        return;
+      }
+      const deletedBotId = detail.botId;
+      // Immediately unbind historical sessions from the deleted Bot so chats stay open
+      // as regular project sessions and stale Bot headers/panels unmount right away.
+      setProjects((previousProjects) => {
+        let changed = false;
+        const nextProjects = previousProjects.map((project) => {
+          const sessions = project.sessions ?? [];
+          if (!sessions.some((item) => item.botId === deletedBotId)) {
+            return project;
+          }
+          changed = true;
+          return {
+            ...project,
+            sessions: sessions.map((item) => (
+              item.botId === deletedBotId ? { ...item, botId: null } : item
+            )),
+          };
+        });
+        return changed ? nextProjects : previousProjects;
+      });
+      setSelectedSession((previousSession) => (
+        previousSession?.botId === deletedBotId
+          ? { ...previousSession, botId: null }
+          : previousSession
+      ));
+    };
+    window.addEventListener(BOTS_CHANGED_EVENT, handleBotsChanged);
+    return () => {
+      window.removeEventListener(BOTS_CHANGED_EVENT, handleBotsChanged);
+    };
+  }, []);
 
   useEffect(() => {
     return () => {

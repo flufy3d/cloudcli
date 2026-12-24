@@ -4,7 +4,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 
 import { sessionsDb } from '@/modules/database/index.js';
-import { stripBotContextEnvelopeText } from '@/shared/bot-context-envelope.js';
+import { isBotContextPollutedTitle, stripBotContextEnvelopeText } from '@/shared/bot-context-envelope.js';
 import type {
   ProviderSessionFileSynchronizationDelta,
   ProviderSessionWatchTarget,
@@ -169,13 +169,15 @@ export class AntigravitySessionSynchronizer extends SqliteSessionSynchronizer<An
 
   /** Defends against a future query change accidentally reintroducing child rows. */
   protected getSessionId(row: AntigravitySummaryRow): string | null {
-    return isTopLevelConversation(row) ? super.getSessionId(row) : null;
+    const id = isTopLevelConversation(row) ? super.getSessionId(row) : null;
+    // A cleared segment still lives in agy's summaries database.
+    return id && !sessionsDb.isProviderSessionSuperseded(id, 'antigravity') ? id : null;
   }
 
   protected deriveSessionName(_db: Database.Database, row: AntigravitySummaryRow) {
     const rawTitle = readOptionalString(row.title) ?? null;
     const stripped = rawTitle ? stripBotContextEnvelopeText(rawTitle).trim() : '';
-    const title = stripped || null;
+    const title = stripped && !isBotContextPollutedTitle(stripped) ? stripped : null;
     // Antigravity maintains the summary title itself; it is engine naming.
     return { name: title, generated: title !== null };
   }

@@ -27,6 +27,7 @@ import { normalizeProviderTimestamp, normalizeSessionName, readOptionalString } 
 import { admitsWorkspacePath } from './workspace-admission.js';
 import { applySessionWorktreePlacement } from './session-worktree-placement.js';
 import { canonicalizeSessionProjectPath } from './session-project-path-canonicalization.js';
+import { isEphemeralNativeSession } from './ephemeral-native-sessions.js';
 import { resolveSessionTitle, type DerivedSessionTitle } from './session-title-resolution.js';
 
 /**
@@ -254,6 +255,10 @@ export abstract class SqliteSessionSynchronizer<Row extends SqliteSynchronizerRo
       return null;
     }
 
+    if (isEphemeralNativeSession(this.provider, sessionId)) {
+      return null;
+    }
+
     const reportedProjectPath = this.getProjectPath(row);
     if (!reportedProjectPath) {
       return null;
@@ -282,12 +287,18 @@ export abstract class SqliteSessionSynchronizer<Row extends SqliteSynchronizerRo
       ?? sessionsDb.getSessionById(sessionId);
     const nextName = resolveSessionTitle({
       nameLocked: existingSession?.name_locked === 1,
+      isBotSession: Boolean(existingSession?.bot_id),
       existingName: existingSession?.custom_name,
       fallbackTitle: this.fallbackTitle,
       derived: derivedTitle,
     });
     const { createdAtMs, updatedAtMs } = this.getRowTimestampsMs(row);
     const placement = await applySessionWorktreePlacement(projectPath);
+
+    // A clear while placement was resolving can supersede the row we read.
+    if (this.provider === 'antigravity' && sessionsDb.isProviderSessionSuperseded(sessionId, this.provider)) {
+      return null;
+    }
 
     return sessionsDb.createSession(
       sessionId,
@@ -316,6 +327,10 @@ export abstract class SqliteSessionSynchronizer<Row extends SqliteSynchronizerRo
       ?? sessionsDb.findLatestPendingAppSession(this.provider, projectPath);
 
     if (pendingAppSession && !pendingAppSession.provider_session_id) {
+      // Cleared conversations wait for their own runtime to announce a new id.
+      if (this.provider === 'antigravity' && sessionsDb.getClearedContextSegments(pendingAppSession.session_id).length) {
+        return;
+      }
       sessionsDb.assignProviderSessionId(pendingAppSession.session_id, sessionId);
     }
   }

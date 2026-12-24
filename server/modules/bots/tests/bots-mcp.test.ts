@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -10,18 +11,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
 import {
-    BOT_MCP_SERVER_NAME,
-    botsService,
-    buildBotSessionMcpServer,
-    createBotAuthService,
-    createBotMcpForward,
-    createBotMcpRouter,
-    createBotMemoryManager,
-    createBotsRuntime,
-    setBotDeactivationHook,
-} from '@/modules/bots/index.js';
-import type { BotAuthService, BotMemoryManager } from '@/modules/bots/index.js';
-import {
+    appConfigDb,
+    userDb,
     closeConnection,
     initializeDatabase,
     projectsDb,
@@ -29,6 +20,22 @@ import {
 } from '@/modules/database/index.js';
 import { sessionsService, setSessionInvalidationHook } from '@/modules/providers/index.js';
 import type { BotRecord } from '@/shared/types.js';
+
+import { manageFollowups } from '../bot-followups.service.js';
+import { createBotAuthService } from '../bot-auth.service.js';
+import type { BotAuthService } from '../bot-auth.service.js';
+import { createBotMemoryManager } from '../bot-memory-manager.service.js';
+import type { BotMemoryManager } from '../bot-memory-manager.service.js';
+import { getBotMemoryFilePath } from '../bot-workspace.store.js';
+import {
+    BOT_MCP_SERVER_NAME,
+    buildBotSessionMcpServer,
+    createBotMcpForward,
+} from '../bots-mcp-forward.js';
+import { createBotMcpRouter } from '../bots-mcp.routes.js';
+import { createBotsRuntime } from '../bots-runtime.service.js';
+import { botsService, setBotDeactivationHook } from '../bots.service.js';
+import { createQmdExternalMemoryProvider } from '../qmd-external-memory.provider.js';
 
 type McpTestContext = {
     url: URL;
@@ -63,22 +70,24 @@ async function withBotMcpServer(
     runTest: (ctx: McpTestContext) => Promise<void>,
 ): Promise<void> {
     const previousDatabasePath = process.env.DATABASE_PATH;
-    const previousBotsDir = process.env.CLOUDCLI_BOTS_DIR;
     const tempDir = await mkdtemp(path.join(tmpdir(), 'cloudcli-bots-mcp-'));
     const databasePath = path.join(tempDir, 'auth.db');
-    const botsDir = path.join(tempDir, 'bots');
     const projectPath = path.join(tempDir, 'workspace');
+    const projectPathB = path.join(tempDir, 'workspace-b');
+    await mkdir(projectPath, { recursive: true });
+    await mkdir(projectPathB, { recursive: true });
 
     closeConnection();
     process.env.DATABASE_PATH = databasePath;
-    process.env.CLOUDCLI_BOTS_DIR = botsDir;
     await initializeDatabase();
 
     const createdProject = projectsDb.createProjectPath(projectPath, 'Bot MCP Workspace');
     assert.ok(createdProject.project);
+    const createdProjectB = projectsDb.createProjectPath(projectPathB, 'Bot B MCP Workspace');
+    assert.ok(createdProjectB.project);
 
     const authService = createBotAuthService();
-    const memoryManager = createBotMemoryManager({ baseDir: botsDir });
+    const memoryManager = createBotMemoryManager({ externalProviders: [] });
     const busySessions = new Set<string>();
     const workerSessions = new Set<string>();
 
@@ -89,7 +98,7 @@ async function withBotMcpServer(
         soulPrompt: '只负责发布前回归检查与阻塞记录。',
     });
     const botB = botsService.createBot({
-        projectPath: createdProject.project.project_path,
+        projectPath: createdProjectB.project.project_path,
         slug: 'test-patrol',
         name: '测试巡检',
         soulPrompt: '只负责自动化测试巡检。',
@@ -102,7 +111,7 @@ async function withBotMcpServer(
 
     sessionsDb.createAppSession(sessionA, 'zcode', createdProject.project.project_path, 'Bot A chat');
     sessionsDb.setSessionBotId(sessionA, botA.botId);
-    sessionsDb.createAppSession(sessionB, 'zcode', createdProject.project.project_path, 'Bot B chat');
+    sessionsDb.createAppSession(sessionB, 'zcode', createdProjectB.project.project_path, 'Bot B chat');
     sessionsDb.setSessionBotId(sessionB, botB.botId);
     sessionsDb.createAppSession(plainSession, 'zcode', createdProject.project.project_path, 'Plain chat');
     sessionsDb.createAppSession(workerSession, 'zcode', createdProject.project.project_path, 'Worker chat');
@@ -171,11 +180,6 @@ async function withBotMcpServer(
             delete process.env.DATABASE_PATH;
         } else {
             process.env.DATABASE_PATH = previousDatabasePath;
-        }
-        if (previousBotsDir === undefined) {
-            delete process.env.CLOUDCLI_BOTS_DIR;
-        } else {
-            process.env.CLOUDCLI_BOTS_DIR = previousBotsDir;
         }
         await rm(tempDir, { recursive: true, force: true });
     }
@@ -310,7 +314,42 @@ test('AC-1: /mcp/bots enforces localhost non-browser origin, opaque token bindin
     });
 });
 
-test('AC-1 & MCP contract: exposes 4 strict tools without botId/token params, isolates bots, and preserves opId idempotency + 409 BOT_MEMORY_OP_CONFLICT', async () => {
+test('bot_followup accepts only the authenticated interactive turn and cannot enable itself', async () => {
+    await withBotMcpServer(async ctx => {
+        const owner = Number(userDb.createUser('followup-tester', 'unused').id);
+        appConfigDb.set('scheduled_jobs_settings', JSON.stringify({ enabled: true, ownerUserId: owner }));
+        const runtime = createBotsRuntime({
+            titleGenerator: null,
+            isSessionBusy: id => ctx.busySessions.has(id),
+            abortSessionRun: async () => true,
+            authService: ctx.authService,
+            memoryManager: ctx.memoryManager,
+        });
+        const scope = { bot: ctx.botA.botId, owner };
+        const turn = await runtime.prepareSessionTurn({
+            sessionId: ctx.sessionA, provider: 'zcode', botId: scope.bot, providerSessionId: null,
+            command: '请提醒我确认设备', source: 'interactive', followupOwner: owner,
+        });
+        assert.ok(turn.allowed);
+        ctx.busySessions.add(ctx.sessionA);
+        const client = await ctx.connectClient(ctx.authService.issueSessionToken(scope.bot, ctx.sessionA, owner).token);
+        const call = (args: Record<string, unknown>) => client.callTool({ name: 'bot_followup', arguments: args });
+        try {
+            assert.equal((await call({ action: 'enable' })).isError, true);
+            manageFollowups(scope, { action: 'enable' });
+            const response = await call({ action: 'create', kind: 'question', goal: '确认设备', zone: 'UTC',
+                due: new Date(Date.now()+3600000).toISOString() });
+            assert.ok(response.structuredContent && typeof response.structuredContent === 'object'
+                && 'id' in response.structuredContent && typeof response.structuredContent.id === 'string');
+            assert.equal(manageFollowups(scope, { action: 'list' }).items.length, 1);
+        } finally {
+            turn.release();
+            runtime.shutdown();
+        }
+    });
+});
+
+test('AC-1 & MCP contract: exposes strict tools without botId/token params, isolates bots, and preserves opId idempotency + 409 BOT_MEMORY_OP_CONFLICT', async () => {
     await withBotMcpServer(async (ctx) => {
         ctx.busySessions.add(ctx.sessionA);
         ctx.busySessions.add(ctx.sessionB);
@@ -324,15 +363,30 @@ test('AC-1 & MCP contract: exposes 4 strict tools without botId/token params, is
         const { tools } = await clientA.listTools();
         const names = tools.map((tool) => tool.name).sort();
         assert.deepEqual(names, [
+            'bot_followup',
+            'bot_memory_invalidate',
+            'bot_memory_read',
             'bot_memory_recall',
             'bot_memory_retain',
+            'bot_profile_propose',
             'bot_state_get',
             'bot_state_patch',
         ]);
 
-        // No tool input schema may expose botId, sessionId, sourceSessionId, or credentials.
+        // No tool input schema may expose botId, sessionId, sourceSessionId, or credentials,
+        // and every managed Bot MCP tool must publish human-readable title and annotations.
         const forbiddenParamPattern = /botid|sessionid|token|auth|bearer/i;
         for (const tool of tools) {
+            assert.equal(
+                typeof tool.title === 'string' && tool.title.trim().length > 0,
+                true,
+                `Tool ${tool.name} must expose a non-empty human-readable title`,
+            );
+            assert.equal(
+                typeof tool.annotations?.readOnlyHint,
+                'boolean',
+                `Tool ${tool.name} must declare annotations.readOnlyHint`,
+            );
             const schema = tool.inputSchema as {
                 properties?: Record<string, unknown>;
                 additionalProperties?: boolean;
@@ -373,6 +427,49 @@ test('AC-1 & MCP contract: exposes 4 strict tools without botId/token params, is
         assert.equal(forgedRetain.isError, true);
 
         // Legitimate Bot A state patch & memory retain with explicit opId.
+        const beforeSoul = botsService.getBotById(ctx.botA.botId)?.soulPrompt;
+        const proposedProfile = await clientA.callTool({
+            name: 'bot_profile_propose',
+            arguments: {
+                soulPrompt: '你是发布守门人，只读检查清单，变更前先确认。',
+                summary: '• 负责发版前回归核对\n• 变更前先征求确认',
+                suggestedGoals: ['完成 v2.36 回归核对', ''],
+                suggestedWakeupNote: '明日 9 点巡检 CI',
+            },
+        });
+        assert.equal(proposedProfile.isError, undefined);
+        const proposedBody = parseToolText(proposedProfile) as {
+            status: string;
+            botId: string;
+            botName: string;
+            soulPrompt: string;
+            summary: string;
+            suggestedGoals: string[];
+            suggestedWakeupNote: string;
+        };
+        assert.equal(proposedBody.status, 'proposed');
+        assert.equal(proposedBody.botId, ctx.botA.botId);
+        assert.equal(proposedBody.botName, ctx.botA.name);
+        assert.deepEqual(proposedBody.suggestedGoals, ['完成 v2.36 回归核对']);
+        assert.equal(proposedBody.suggestedWakeupNote, '明日 9 点巡检 CI');
+        assert.equal(
+            botsService.getBotById(ctx.botA.botId)?.soulPrompt,
+            beforeSoul,
+            'bot_profile_propose must be strictly read-only and never mutate L0 without user confirmation',
+        );
+
+        // Suggested workbench fields exceeding the 2048-byte L1 ceiling are rejected up front.
+        const oversizedProposal = await clientA.callTool({
+            name: 'bot_profile_propose',
+            arguments: {
+                soulPrompt: '你是发布守门人。',
+                summary: '• 超长目标测试',
+                suggestedGoals: ['目'.repeat(240), '标'.repeat(240), '长'.repeat(240)],
+            },
+        });
+        assert.equal(oversizedProposal.isError, true);
+        assert.match(String((oversizedProposal.content as Array<{ text?: string }>)[0]?.text ?? ''), /BOT_WORKING_STATE_TOO_LARGE/);
+
         const patchResult = await clientA.callTool({
             name: 'bot_state_patch',
             arguments: {
@@ -473,6 +570,73 @@ test('AC-1 & MCP contract: exposes 4 strict tools without botId/token params, is
             [supersededBody.record.recordId],
         );
 
+        // Derived Markdown chunk IDs (`md:...`) cannot be passed to `bot_memory_invalidate`.
+        const derivedChunkInvalidate = await clientA.callTool({
+            name: 'bot_memory_invalidate',
+            arguments: {
+                targetRecordId: 'md:MEMORY.md#decisions',
+            },
+        });
+        assert.equal(derivedChunkInvalidate.isError, true);
+        assert.equal((parseToolText(derivedChunkInvalidate) as { code?: string }).code, 'VALIDATION_ERROR');
+
+        // Forged botId on `bot_memory_invalidate` is rejected by strict input schema.
+        const forgedInvalidate = await clientA.callTool({
+            name: 'bot_memory_invalidate',
+            arguments: {
+                botId: ctx.botB.botId,
+                targetRecordId: supersededBody.record.recordId,
+            },
+        });
+        assert.equal(forgedInvalidate.isError, true);
+
+        // Legitimate `bot_memory_invalidate` prunes MEMORY.md, removes record from active recall, and supports idempotent opId + 409 conflict.
+        assert.match(readFileSync(getBotMemoryFilePath(ctx.projectPath), 'utf8'), /同时核对 dist-server 与 dist 前端构建产物/);
+        const invFirst = await clientA.callTool({
+            name: 'bot_memory_invalidate',
+            arguments: {
+                opId: 'op-release-inv-001',
+                targetRecordId: supersededBody.record.recordId,
+            },
+        });
+        assert.equal(invFirst.isError, undefined);
+        const invFirstBody = parseToolText(invFirst) as {
+            opId: string;
+            targetRecordId: string;
+            deduplicated: boolean;
+        };
+        assert.equal(invFirstBody.opId, 'op-release-inv-001');
+        assert.equal(invFirstBody.targetRecordId, supersededBody.record.recordId);
+        assert.equal(invFirstBody.deduplicated, false);
+        assert.doesNotMatch(readFileSync(getBotMemoryFilePath(ctx.projectPath), 'utf8'), /同时核对 dist-server 与 dist 前端构建产物/);
+
+        const invRetry = await clientA.callTool({
+            name: 'bot_memory_invalidate',
+            arguments: {
+                opId: 'op-release-inv-001',
+                targetRecordId: supersededBody.record.recordId,
+            },
+        });
+        assert.equal(invRetry.isError, undefined);
+        assert.equal((parseToolText(invRetry) as { deduplicated?: boolean }).deduplicated, true);
+
+        const invConflict = await clientA.callTool({
+            name: 'bot_memory_invalidate',
+            arguments: {
+                opId: 'op-release-inv-001',
+                targetRecordId: 'other-record-id',
+            },
+        });
+        assert.equal(invConflict.isError, true);
+        assert.equal((parseToolText(invConflict) as { code?: string }).code, 'BOT_MEMORY_OP_CONFLICT');
+
+        const recallAfterInvalidate = await clientA.callTool({
+            name: 'bot_memory_recall',
+            arguments: { query: 'dist-server' },
+        });
+        assert.equal(recallAfterInvalidate.isError, undefined);
+        assert.deepEqual((parseToolText(recallAfterInvalidate) as { hits: unknown[] }).hits, []);
+
         // Bot B sees strictly empty state and zero recall hits from Bot A.
         const stateB = await clientB.callTool({ name: 'bot_state_get', arguments: {} });
         assert.equal(stateB.isError, undefined);
@@ -532,8 +696,12 @@ test('stdio bridge forwarder sends only opaque Bearer token and surfaces server 
         assert.ok(response);
         const tools = ((response.result as { tools?: Array<{ name: string }> })?.tools ?? []).map((t) => t.name).sort();
         assert.deepEqual(tools, [
+            'bot_followup',
+            'bot_memory_invalidate',
+            'bot_memory_read',
             'bot_memory_recall',
             'bot_memory_retain',
+            'bot_profile_propose',
             'bot_state_get',
             'bot_state_patch',
         ]);
@@ -579,3 +747,174 @@ test('/mcp/bots returns fast JSON-RPC -32601 for agy server/discover probe inste
         assert.equal(errorObj?.code, -32601);
     });
 });
+
+test('bot_memory_read reads external qmd:// document slices via MCP, reports missing docs, and rejects forbidden collections', async () => {
+    await withBotMcpServer(async (ctx) => {
+        ctx.busySessions.add(ctx.sessionA);
+        const tokenA = ctx.authService.issueSessionToken(ctx.botA.botId, ctx.sessionA);
+
+        const qmdProvider = createQmdExternalMemoryProvider({
+            id: 'test-qmd-read',
+            baseUrl: 'http://127.0.0.1:8181',
+            collections: ['nexus-kb'],
+            fetchImpl: (async (input, init) => {
+                const url = String(input);
+                if (url.endsWith('/mcp')) {
+                    const body = JSON.parse(String(init?.body ?? '{}')) as {
+                        params?: { arguments?: { file?: string; fromLine?: number; maxLines?: number } };
+                    };
+                    const file = body.params?.arguments?.file ?? '';
+                    if (file === 'qmd://nexus-kb/concepts/AgentMemorySystem.md') {
+                        const fromLine = body.params?.arguments?.fromLine ?? 1;
+                        const maxLines = body.params?.arguments?.maxLines ?? 120;
+                        const allLines = [
+                            '# Agent 记忆系统架构',
+                            '## 定义',
+                            'OpenClaw 插件槽位式 vs Hermes 三层可编排式。',
+                            '## 核心要点',
+                            'lossless-claw DAG 压缩与 SQLite 持久化。',
+                        ];
+                        const slice = allLines.slice(fromLine - 1, fromLine - 1 + maxLines).join('\n');
+                        const sse = `event: message\ndata: ${JSON.stringify({
+                            jsonrpc: '2.0',
+                            id: 1,
+                            result: {
+                                content: [{
+                                    type: 'resource',
+                                    resource: {
+                                        uri: file,
+                                        title: 'Agent 记忆系统架构',
+                                        text: `<!-- Context: wiki -->\n\n${slice}`,
+                                    },
+                                }],
+                            },
+                        })}\n\n`;
+                        return new Response(sse, {
+                            status: 200,
+                            headers: { 'content-type': 'text/event-stream' },
+                        });
+                    }
+                    return new Response(JSON.stringify({
+                        jsonrpc: '2.0',
+                        id: 1,
+                        result: {
+                            isError: true,
+                            content: [{ type: 'text', text: `Document not found: ${file}` }],
+                        },
+                    }), { status: 200, headers: { 'content-type': 'application/json' } });
+                }
+                return new Response('Not Found', { status: 404 });
+            }) as typeof fetch,
+        });
+
+        ctx.memoryManager.registerExternalProvider(qmdProvider);
+        try {
+            const clientA = await ctx.connectClient(tokenA.token);
+
+            // 1. Read slice with truncation flag when more lines exist.
+            const readRes = await clientA.callTool({
+                name: 'bot_memory_read',
+                arguments: {
+                    uri: 'qmd://nexus-kb/concepts/AgentMemorySystem.md',
+                    fromLine: 1,
+                    maxLines: 3,
+                },
+            });
+            assert.notEqual(readRes.isError, true);
+            const parsedDoc = parseToolText(readRes) as {
+                found: boolean;
+                uri: string;
+                title?: string;
+                content: string;
+                fromLine: number;
+                returnedLines: number;
+                truncated: boolean;
+            };
+            assert.equal(parsedDoc.found, true);
+            assert.equal(parsedDoc.uri, 'qmd://nexus-kb/concepts/AgentMemorySystem.md');
+            assert.equal(parsedDoc.title, 'Agent 记忆系统架构');
+            assert.equal(parsedDoc.fromLine, 1);
+            assert.equal(parsedDoc.returnedLines, 3);
+            assert.equal(parsedDoc.truncated, true);
+            assert.match(parsedDoc.content, /OpenClaw 插件槽位式/);
+            assert.doesNotMatch(parsedDoc.content, /Context: wiki/);
+
+            // 2. Missing document returns { found: false }.
+            const missingRes = await clientA.callTool({
+                name: 'bot_memory_read',
+                arguments: { uri: 'qmd://nexus-kb/concepts/DoesNotExist.md' },
+            });
+            assert.notEqual(missingRes.isError, true);
+            assert.deepEqual(parseToolText(missingRes), {
+                found: false,
+                uri: 'qmd://nexus-kb/concepts/DoesNotExist.md',
+            });
+
+            // 3. Collection outside allowlist is rejected cleanly.
+            const forbiddenRes = await clientA.callTool({
+                name: 'bot_memory_read',
+                arguments: { uri: 'qmd://private-vault/secrets.md' },
+            });
+            assert.equal(forbiddenRes.isError, true);
+
+            // 4. Path traversal is rejected cleanly.
+            const traversalRes = await clientA.callTool({
+                name: 'bot_memory_read',
+                arguments: { uri: 'qmd://nexus-kb/../etc/passwd' },
+            });
+            assert.equal(traversalRes.isError, true);
+        } finally {
+            ctx.memoryManager.unregisterExternalProvider(qmdProvider.id);
+        }
+    });
+});
+
+async function verifyBotAfterClear(t: test.TestContext, provider: 'antigravity' | 'codex') {
+    await withBotMcpServer(async (ctx) => {
+        const sessionId = `${provider}-bot-clear`;
+        const botId = ctx.botA.botId;
+        sessionsDb.createAppSession(sessionId, provider, ctx.projectPath);
+        sessionsDb.setSessionBotId(sessionId, botId);
+        sessionsDb.assignProviderSessionId(sessionId, `${provider}-old`);
+        const runtime = createBotsRuntime({
+            titleGenerator: null,
+            isSessionBusy: (id) => ctx.busySessions.has(id),
+            abortSessionRun: async () => true,
+            authService: ctx.authService,
+            memoryManager: ctx.memoryManager,
+        });
+        setSessionInvalidationHook((id, reason) => runtime.onSessionInvalidated(id, reason));
+        try {
+            await sessionsService.clearSessionContext(sessionId);
+            assert.equal(sessionsDb.getSessionById(sessionId)?.bot_id, botId);
+            const turn = await runtime.prepareSessionTurn({
+                sessionId, botId, provider, source: 'interactive',
+                providerSessionId: sessionsService.resolveProviderSessionId(sessionId),
+                command: '读取参考资料',
+            });
+            assert.ok(turn.allowed);
+            try {
+                assert.match(turn.botSystemPrompt ?? turn.command, /bot_memory_read/);
+                ctx.busySessions.add(sessionId);
+                const server = turn.sessionMcpServers?.[0];
+                assert.ok(server?.type === 'stdio');
+                const token = server.env?.CLOUDCLI_BOT_MCP_TOKEN;
+                assert.ok(token);
+                const client = await ctx.connectClient(token);
+                const uri = 'qmd://docs/guide.md';
+                t.mock.method(ctx.memoryManager, 'readExternalDocument', async () => ({
+                    uri, content: 'guide', fromLine: 1, returnedLines: 1, truncated: false,
+                }));
+                const result = await client.callTool({ name: 'bot_memory_read', arguments: { uri } });
+                assert.equal(parseToolText(result).content, 'guide');
+            } finally {
+                turn.release();
+            }
+        } finally {
+            runtime.shutdown();
+        }
+    });
+}
+
+test('Antigravity /clear restores Bot guidance and bot_memory_read on the next turn', (t) => verifyBotAfterClear(t, 'antigravity'));
+test('Codex /clear restores Bot guidance and bot_memory_read on the next turn', (t) => verifyBotAfterClear(t, 'codex'));

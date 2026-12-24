@@ -2,7 +2,7 @@
  * Antigravity Provider
  *
  * Main provider class integrating all Antigravity provider facets:
- * - Runtime: CLI subprocess execution and stream-json normalization
+ * - Runtime: Resident `agy acp` subprocess execution and event translation
  * - Models: Model catalog and active model detection
  * - Auth: Installation and authentication detection
  * - MCP: mcp_config.json management
@@ -30,9 +30,11 @@ import { AntigravityMcpProvider } from './antigravity-mcp.provider.js';
 import { AntigravitySkillsProvider } from './antigravity-skills.provider.js';
 import { AntigravitySessionsProvider } from './antigravity-sessions.provider.js';
 import { AntigravitySessionSynchronizer } from './antigravity-session-synchronizer.provider.js';
+import { antigravityFork } from './antigravity-fork.provider.js';
 import { antigravityRuntime } from './antigravity-runtime.provider.js';
 
 export class AntigravityProvider extends AbstractProvider {
+  readonly fork = antigravityFork;
   readonly runtime: IProviderRuntime = antigravityRuntime;
   readonly models: IProviderModels = new AntigravityProviderModels();
   readonly auth: IProviderAuth = new AntigravityProviderAuth();

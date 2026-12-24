@@ -3,7 +3,7 @@
  *
  * One resident `agy acp` process per antigravity session, kept alive across
  * turns so the engine can push question/permission requests and background
- * task completions while no turn is in flight (docs/design/agyACP运行时.md).
+ * task completions while no turn is in flight (docs/archive/agyACP运行时_2026-12-22.md).
  *
  * Processes spawn against the user's own Antigravity data directory
  * (`~/.gemini/antigravity-cli`), so conversations stay resumable from the
@@ -38,7 +38,16 @@ import {
 } from './antigravity-acp-client.js';
 
 const TRUSTED_WORKSPACES_LIMIT = 40;
+/**
+ * Isolated CLI settings subdirectory under `<dataRoot>` used by disposable
+ * Antigravity side-question (`--cli_dir_name`) processes so `toolPermission:
+ * 'strict'` can be enforced without mutating the user's main `settings.json`.
+ * Consumed by `antigravity-fork.provider.ts` and tests.
+ */
+export const SIDE_QUESTION_CLI_DIR_NAME = 'cloudcli-side-question';
+
 let settingsWrite = Promise.resolve();
+let sideQuestionSettingsWrite = Promise.resolve();
 
 /** Updates the native settings pin before spawn. Also used by the settings tests. */
 export function ensureAcpPermissionsPinned(cwd: string): Promise<void> {
@@ -47,6 +56,42 @@ export function ensureAcpPermissionsPinned(cwd: string): Promise<void> {
   // One failed update must not poison the queue for later sessions.
   settingsWrite = write.catch(() => {});
   return write;
+}
+
+/**
+ * Ensures the isolated side-question CLI directory has `toolPermission:
+ * 'strict'` and trusts `cwd`, without touching the user's main
+ * `settings.json`. Consumed by `antigravity-fork.provider.ts` and tests.
+ */
+export function ensureSideQuestionSettingsPinned(cwd: string): Promise<void> {
+  const dir = path.join(getAntigravityDataRoot(), SIDE_QUESTION_CLI_DIR_NAME);
+  const write = sideQuestionSettingsWrite.then(() => updateSideQuestionSettings(dir, cwd));
+  sideQuestionSettingsWrite = write.catch(() => {});
+  return write;
+}
+
+async function updateSideQuestionSettings(dir: string, cwd: string): Promise<void> {
+  await fsp.mkdir(dir, { recursive: true });
+  const settingsPath = path.join(dir, 'settings.json');
+  let settings: Record<string, unknown> = {};
+  try {
+    const current = readObjectRecord(JSON.parse(await fsp.readFile(settingsPath, 'utf8')));
+    if (current) settings = current;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  settings.toolPermission = 'strict';
+  const trusted = Array.isArray(settings.trustedWorkspaces)
+    ? settings.trustedWorkspaces.filter((entry): entry is string => typeof entry === 'string')
+    : [];
+  settings.trustedWorkspaces = [...trusted.filter((entry) => entry !== cwd), cwd].slice(-TRUSTED_WORKSPACES_LIMIT);
+  const temporaryPath = path.join(dir, `.settings-${randomUUID()}.tmp`);
+  try {
+    await fsp.writeFile(temporaryPath, `${JSON.stringify(settings, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+    await fsp.rename(temporaryPath, settingsPath);
+  } finally {
+    await fsp.rm(temporaryPath, { force: true });
+  }
 }
 
 async function updatePinnedSettings(dir: string, cwd: string): Promise<void> {
@@ -96,7 +141,12 @@ async function hasNativeConversation(dataRoot: string, sessionId: string): Promi
   }
 }
 
-async function checkResumeSource(sessionId: string): Promise<void> {
+/**
+ * Verifies that `sessionId` exists in the active Antigravity data root before
+ * spawning an ACP process. Consumed by `antigravity-acp-session-manager.ts`
+ * and `antigravity-fork.provider.ts`.
+ */
+export async function checkResumeSource(sessionId: string): Promise<void> {
   const safeId = sanitizeLeafDirectoryName(sessionId, 'Antigravity session ID');
   if (safeId === '.') throw new Error('Invalid Antigravity session ID.');
   // agy 1.5.14 acknowledges loads for missing IDs. The session is only
@@ -137,6 +187,12 @@ type AcpAcquireOptions = {
   resumeProviderSessionId?: string | null;
   /** Spawns with `--dangerously-skip-permissions` (bypass modes). */
   skipPermissions?: boolean;
+  /**
+   * Disables default user customizations/MCP servers and omits the managed
+   * execution session env var so ephemeral background prompts never load user
+   * MCPs or trigger ExecutionMCP 401 rejections.
+   */
+  disableMcp?: boolean;
   /** Per-session dynamic MCP servers injected into ACP `session/new` and `session/load`. */
   sessionMcpServers?: SessionDynamicMcpServer[];
 };
@@ -232,6 +288,7 @@ type ManagedSession = {
   client: AntigravityAcpClient;
   cwd: string;
   skipPermissions: boolean;
+  disableMcp: boolean;
   dynamicMcpFingerprint: string;
   handle?: AcpSessionHandle;
   busy: boolean;
@@ -267,11 +324,15 @@ export class AntigravityAcpSessionManager {
     }
 
     const skipPermissions = options.skipPermissions === true;
-    const { mcpServers, fingerprint: dynamicMcpFingerprint } = buildAntigravitySessionMcpPayload(options.sessionMcpServers);
+    const disableMcp = options.disableMcp === true;
+    const { mcpServers, fingerprint: dynamicMcpFingerprint } = disableMcp
+      ? { mcpServers: [], fingerprint: '' }
+      : buildAntigravitySessionMcpPayload(options.sessionMcpServers);
     const resumeId = existing?.handle?.sessionId ?? options.resumeProviderSessionId;
     if (existing && !existing.client.isClosed()) {
       const matching = existing.cwd === options.cwd
         && existing.skipPermissions === skipPermissions
+        && existing.disableMcp === disableMcp
         && existing.dynamicMcpFingerprint === dynamicMcpFingerprint;
 
       if (this.events.hasPendingCards?.(appSessionId)) {
@@ -305,16 +366,23 @@ export class AntigravityAcpSessionManager {
 
       const spawnArgs = ['acp', '--add-dir', options.cwd];
       if (skipPermissions) spawnArgs.push('--dangerously-skip-permissions');
+      if (disableMcp) spawnArgs.push('--include-default-customizations=false');
+      const env: NodeJS.ProcessEnv = { ...buildAntigravitySubprocessEnv() };
+      if (disableMcp) {
+        delete env[EXECUTION_SESSION_ENV];
+      } else {
+        // One process per app session: the managed execution bridge spawned
+        // from agy's own config reads its caller's session id from here.
+        env[EXECUTION_SESSION_ENV] = appSessionId;
+      }
       const client = new AntigravityAcpClient({
         enginePath: this.enginePath,
         args: spawnArgs,
         cwd: options.cwd,
-        // One process per app session: the managed execution bridge spawned
-        // from agy's own config reads its caller's session id from here.
-        env: { ...buildAntigravitySubprocessEnv(), [EXECUTION_SESSION_ENV]: appSessionId },
+        env,
         onDiagnostic: (line) => console.debug(`[AntigravityAcp] ${line}`),
       });
-      const session: ManagedSession = { client, cwd: options.cwd, skipPermissions, dynamicMcpFingerprint, busy: true, backgroundCommands: new Set(), lastUsedAt: Date.now() };
+      const session: ManagedSession = { client, cwd: options.cwd, skipPermissions, disableMcp, dynamicMcpFingerprint, busy: true, backgroundCommands: new Set(), lastUsedAt: Date.now() };
       this.sessions.set(appSessionId, session);
       void client.whenExit().then((info) => {
         if (this.sessions.get(appSessionId) !== session) return;
@@ -350,8 +418,16 @@ export class AntigravityAcpSessionManager {
     }
   }
 
-  /** Releases a turn only if this exact handle still owns the resident process. */
-  release(appSessionId: string, handle: AcpSessionHandle, options: { residentBetweenTurns?: boolean } = {}): void {
+  /**
+   * Releases a turn only if this exact handle still owns the resident process.
+   * Non-resident turns wait for the ACP child process to exit so callers that
+   * purge native session storage immediately after `run()` do not race shutdown writes.
+   */
+  release(
+    appSessionId: string,
+    handle: AcpSessionHandle,
+    options: { residentBetweenTurns?: boolean } = {},
+  ): Promise<void> | void {
     const session = this.sessions.get(appSessionId);
     if (!session || session.handle !== handle) return;
     clearTimeout(session.cancelTimer);
@@ -363,8 +439,12 @@ export class AntigravityAcpSessionManager {
       && session.backgroundCommands.size === 0
       && !this.events.hasPendingCards?.(appSessionId)
     ) {
-      this.destroy(appSessionId);
-      return;
+      return this.stopAndWait(session).catch((error: unknown) => {
+        console.warn(
+          `[AntigravityAcp] Non-resident session ${appSessionId} exit wait timed out:`,
+          error instanceof Error ? error.message : String(error),
+        );
+      });
     }
     this.armIdleTimer(appSessionId, session);
   }
@@ -394,6 +474,9 @@ export class AntigravityAcpSessionManager {
     const session = this.sessions.get(appSessionId);
     if (!session || session.busy || session.backgroundCommands.size > 0) return;
     if (this.events.hasPendingCards?.(appSessionId)) return;
+    // acquire can run before the closing process exits. Only the caller's
+    // persisted mapping may resume a conversation after explicit release.
+    delete session.handle;
     this.destroy(appSessionId);
   }
 

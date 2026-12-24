@@ -1045,8 +1045,6 @@ export function isTopEscapeLayer(element: HTMLElement | null): boolean {
 
 // ---------------------------
 
-// ---------------------------
-
 //----------------- PROVIDER MODEL LOOKUP ------------
 
 const ONE_MILLION_CONTEXT_SUFFIX = '[1m]';
@@ -1069,3 +1067,81 @@ export const findCatalogModelOption = (
   const base = model.slice(0, -ONE_MILLION_CONTEXT_SUFFIX.length);
   return options.find((option) => option.value === base) ?? null;
 };
+
+// ---------------------------
+
+//----------------- FOCUS AND EDITABLE ELEMENTS ------------
+
+const NON_TEXT_INPUT_TYPES = new Set([
+  'button',
+  'checkbox',
+  'file',
+  'hidden',
+  'image',
+  'radio',
+  'range',
+  'reset',
+  'submit',
+]);
+
+/**
+ * Walks through open shadow roots to return the deepest currently focused element.
+ * Used by `iosPwaStatusBar` and `useVisualViewportKeyboardOffset` to detect keyboard focus.
+ */
+export function getDeepActiveElement(): Element | null {
+  if (typeof document === 'undefined') {
+    return null;
+  }
+  let active: Element | null = document.activeElement;
+  while (active?.shadowRoot?.activeElement) {
+    active = active.shadowRoot.activeElement;
+  }
+  return active;
+}
+
+/**
+ * Reports whether `element` accepts text input via a virtual or physical keyboard
+ * (text-like `<input>`, `<textarea>`, or `contentEditable` hosts that are neither disabled nor readOnly).
+ * Used by `iosPwaStatusBar` and `useVisualViewportKeyboardOffset`.
+ */
+export function isEditableElement(element: Element | null): boolean {
+  if (!element) {
+    return false;
+  }
+  if (element instanceof HTMLInputElement) {
+    return !NON_TEXT_INPUT_TYPES.has(element.type.toLowerCase()) && !element.readOnly && !element.disabled;
+  }
+  if (element instanceof HTMLTextAreaElement) {
+    return !element.readOnly && !element.disabled;
+  }
+  return element instanceof HTMLElement && element.isContentEditable;
+}
+
+// ---------------------------
+
+//----------------- WORKSPACE LABELS ------------
+
+/**
+ * Resolves a human-readable label for a workspace path across multi-project panels:
+ * registered display name first, `.worktrees/` paths folded onto their repository's
+ * display name, system temp directories mapped to `temporaryLabel`, otherwise basename.
+ * Used by the executions and scheduled-jobs modules.
+ */
+export function formatWorkspaceProjectLabel(
+  projectPath: string,
+  projectNames: Readonly<Record<string, string>>,
+  temporaryLabel: string,
+): string {
+  const direct = projectNames[projectPath];
+  if (direct) return direct;
+  const marker = '/.worktrees/';
+  const worktreeIndex = projectPath.indexOf(marker);
+  if (worktreeIndex > 0) {
+    const repoName = projectNames[projectPath.slice(0, worktreeIndex)];
+    if (repoName) return `${repoName} · ${projectPath.slice(worktreeIndex + marker.length)}`;
+  }
+  const basename = projectPath.split('/').filter(Boolean).pop() ?? projectPath;
+  return /^\/(private\/)?var\/folders\/.+\/T\//.test(projectPath)
+    ? temporaryLabel
+    : basename;
+}
