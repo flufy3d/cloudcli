@@ -539,6 +539,14 @@ const addSessionWorktreeColumns = (db: Database): void => {
   addColumnToTableIfNotExists(db, 'sessions', columnNames, 'worktree_branch', 'TEXT');
 };
 
+/** Adds the `certain` column to databases whose `session_work` table predates it. */
+const addSessionWorkCertainColumn = (db: Database): void => {
+  const columnNames = getTableInfo(db, 'session_work').map((column) => column.name);
+  if (columnNames.length > 0) {
+    addColumnToTableIfNotExists(db, 'session_work', columnNames, 'certain', 'INTEGER NOT NULL DEFAULT 1');
+  }
+};
+
 /**
  * Adds the `name_locked` flag that marks sessions the user renamed in the app.
  *
@@ -1051,6 +1059,7 @@ export const runMigrations = (db: Database) => {
     addSessionPermissionModeColumn(db);
     addForkedFromSessionIdColumn(db);
     addSessionWorktreeColumns(db);
+    addSessionWorkCertainColumn(db);
     addSessionNameLockedColumn(db);
     addSessionPinnedColumn(db);
     addSessionBotIdColumn(db);
