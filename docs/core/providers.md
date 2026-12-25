@@ -530,7 +530,7 @@ antigravity 的 `-p` 模式会先让模型回一轮，再生成压缩检查点�
 **压缩在时间线上只有一种行**：五家都用 `createCompactionMessage`（`server/shared/utils.ts`）生成 assistant `text` 行，
 `content` 是一句话（`Compacted · manual · 334k → 19k tokens · 2m 20s` / `Compacting conversation…` / `Compaction failed: …`），
 `compact` 字段带阶段、触发方式与数字；引擎留下的摘要另成一行 `isCompactSummary`，由前端折进压缩行。
-进行中与结束用同一个 id，实时与历史由同一条引擎记录推导 id：
+进行中与结束用同一个 id（claude 除外：两条记录 uuid 不同，由前端按时间丢弃过期的进行中行），实时与历史由同一条引擎记录推导 id：
 
 | 引擎 | 压缩行来源（实时 / 历史） | id | 摘要 |
 | --- | --- | --- | --- |
