@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,9 +10,11 @@ import { appConfigDb } from '@/modules/database/index.js';
 import type { SystemUpdateMode } from '@/shared/types.js';
 import { IS_PLATFORM } from '@/shared/utils.js';
 
+import { claimProcessLock, isProcessAlive, releaseProcessLock } from '../../../shared/processLock.js';
+
 import { createKeepAwakeService } from './keep-awake.service.js';
 import { createSystemRouter } from './system.routes.js';
-import { createSystemUpdateService } from './system.service.js';
+import { createSystemUpdateService, readBuiltCommit } from './system.service.js';
 
 type SystemModuleOptions = {
   appRoot: string;
@@ -20,8 +23,8 @@ type SystemModuleOptions = {
 };
 
 const CLOUDCLI_HOME = path.join(os.homedir(), '.cloudcli');
-const UPDATE_STATE_PATH = path.join(CLOUDCLI_HOME, 'update-state.json');
-const UPDATE_LOG_PATH = path.join(CLOUDCLI_HOME, 'update.log');
+/** Held by `scripts/deploy.mjs`, which builds in the same checkout and restarts PM2 too. */
+const DEPLOY_LOCK_PATH = path.join(CLOUDCLI_HOME, 'deploy.lock');
 /** A hung fetch (credential prompt, dead network) must not stall the status route. */
 const GIT_TIMEOUT_MS = 60 * 1000;
 /** Interpolated into `pm2 restart <name>` by the updater's shell, so only plain names are accepted. */
@@ -50,13 +53,36 @@ function writeTextFile(filePath: string, content: string): void {
   fs.renameSync(temporaryPath, filePath);
 }
 
-function isProcessAlive(pid: number): boolean {
+/**
+ * Where one installation keeps its update job, log and lock. Several can share
+ * this home directory, and none may show or finish another one's update.
+ */
+function resolveUpdateDirectory(appRoot: string): string {
+  const resolved = path.resolve(appRoot);
+  const identity = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  const hash = createHash('sha256').update(identity).digest('hex').slice(0, 12);
+  return path.join(CLOUDCLI_HOME, 'updates', `${path.basename(resolved)}-${hash}`);
+}
+
+/**
+ * Finishes the one update that replaces a build which still kept its job in
+ * files shared by every installation: that build's updater waits for the
+ * restarted server to record the outcome there. The job moves along, so the
+ * page that started it sees the result.
+ */
+function settleSharedFileUpdate(appRoot: string, statePath: string, logPath: string): void {
+  const sharedStatePath = path.join(CLOUDCLI_HOME, 'update-state.json');
   try {
-    process.kill(pid, 0);
-    return true;
+    const job = JSON.parse(readTextFile(sharedStatePath) ?? 'null') as { state?: string; targetCommit?: string } | null;
+    if (job?.state !== 'restarting' || !job.targetCommit || job.targetCommit !== readBuiltCommit(appRoot, readTextFile)) {
+      return;
+    }
+    const settled = JSON.stringify({ ...job, state: 'succeeded', step: null, finishedAt: new Date().toISOString() }, null, 2);
+    writeTextFile(logPath, readTextFile(path.join(CLOUDCLI_HOME, 'update.log')) ?? '');
+    writeTextFile(statePath, settled);
+    writeTextFile(sharedStatePath, settled);
   } catch (error) {
-    // EPERM means the process exists but belongs to someone else.
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
+    console.warn('[System] Could not finish the previous update:', error);
   }
 }
 
@@ -124,12 +150,19 @@ export const keepAwakeService = createKeepAwakeService({
  */
 export function createSystemModule(options: SystemModuleOptions): Router {
   const pm2AppName = resolvePm2AppName();
+  const updateDirectory = resolveUpdateDirectory(options.appRoot);
+  const statePath = path.join(updateDirectory, 'state.json');
+  const logPath = path.join(updateDirectory, 'update.log');
+  const lockPath = path.join(updateDirectory, 'update.lock');
+  if (pm2AppName && options.installMode === 'git') {
+    settleSharedFileUpdate(options.appRoot, statePath, logPath);
+  }
 
   const systemUpdateService = createSystemUpdateService({
     ...options,
     pm2AppName,
-    statePath: UPDATE_STATE_PATH,
-    logPath: UPDATE_LOG_PATH,
+    statePath,
+    logPath,
     runGit: (args) => new Promise((resolve) => {
       execFile('git', args, {
         cwd: options.appRoot,
@@ -144,6 +177,8 @@ export function createSystemModule(options: SystemModuleOptions): Router {
     readTextFile,
     writeTextFile,
     isProcessAlive,
+    claimUpdateLock: () => claimProcessLock(lockPath),
+    releaseUpdateLock: () => releaseProcessLock(lockPath),
     launchUpdater: (mode: SystemUpdateMode) => {
       const launcher = spawn(process.execPath, [
         path.join(options.appRoot, 'scripts', 'self-update.mjs'),
@@ -151,8 +186,9 @@ export function createSystemModule(options: SystemModuleOptions): Router {
         '--root', options.appRoot,
         '--mode', mode,
         '--app', pm2AppName ?? '',
-        '--state', UPDATE_STATE_PATH,
-        '--log', UPDATE_LOG_PATH,
+        '--state', statePath,
+        '--log', logPath,
+        '--deploy-lock', DEPLOY_LOCK_PATH,
       ], {
         cwd: options.appRoot,
         detached: true,
