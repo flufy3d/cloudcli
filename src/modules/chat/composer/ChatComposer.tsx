@@ -19,7 +19,7 @@ import { useVoiceAvailable } from '@/modules/chat/hooks/useVoiceAvailable';
 import type { QueuedDraft } from '@/modules/chat/hooks/useChatComposerState';
 import { createFakeSubmitEvent } from '@/modules/chat/hooks/useChatComposerState';
 import { readTokenUsageTotals } from '@/modules/chat/composer/tokenUsage';
-import type { LLMProvider, SessionActivity, ScheduledJob, ScheduledMessage,AsyncQuestion,BackgroundSendChoice,BackgroundSendPrompt,PendingPermissionRequest,PendingSteer,PermissionMode,ComposerAttachmentBlock,ComposerAttachmentItem,ComposerAttachmentQueue,ProviderModelOption,ActiveBackgroundTask } from '@/shared/types';
+import type { LLMProvider, SessionActivity, ScheduledMessage,AsyncQuestion,BackgroundSendChoice,BackgroundSendPrompt,PendingPermissionRequest,PendingSteer,PermissionMode,ComposerAttachmentBlock,ComposerAttachmentItem,ComposerAttachmentQueue,ProviderModelOption,ActiveBackgroundTask } from '@/shared/types';
 import { MCP_ELICITATION_TOOL_NAME } from '@/shared/constants';
 import { cn } from '@/shared/utils';
 import { recordViewportSample } from '@/shared/diagnostics/viewportDiagnostics';
@@ -128,8 +128,6 @@ type ChatComposerProps = {
   editRevertsFiles: boolean;
   onCancelEditMessage: () => void;
   scheduledMessages: ScheduledMessage[];
-  /** Recurring jobs bound to this session, shown above the input. */
-  scheduledJobs: ScheduledJob[];
   /** Whether the scheduled-tasks feature is on; hides the repeat entry when off. */
   scheduledJobsEnabled: boolean;
   onScheduleMessage: (scheduledFor: Date) => void;
@@ -143,7 +141,6 @@ type ChatComposerProps = {
   /** Cancels a scheduled message and puts its text back into the composer. */
   onRecallScheduledMessage: (message: ScheduledMessage) => void;
   onCancelScheduledMessage: (id: string) => void;
-  onDeleteScheduledJob: (id: string) => void;
   /** Whether the current provider schedules inside its own session (hint only). */
   supportsNativeScheduling: boolean;
   onDeleteQueuedDraft: () => void;
@@ -265,13 +262,11 @@ function ChatComposer({
   editRevertsFiles,
   onCancelEditMessage,
   scheduledMessages = [],
-  scheduledJobs = [],
   scheduledJobsEnabled = false,
   onScheduleMessage,
   onScheduleTask,
   onRecallScheduledMessage,
   onCancelScheduledMessage,
-  onDeleteScheduledJob,
   supportsNativeScheduling,
   onDeleteQueuedDraft,
   attachments,
@@ -658,10 +653,8 @@ function ChatComposer({
       {!isFullscreen && (
         <ScheduledMessageList
           scheduledMessages={scheduledMessages}
-          scheduledJobs={scheduledJobs}
           onRecall={onRecallScheduledMessage}
           onCancel={onCancelScheduledMessage}
-          onDeleteJob={onDeleteScheduledJob}
         />
       )}
 

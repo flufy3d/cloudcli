@@ -6,9 +6,11 @@
 
 模块规范（目录职责、命名、API 访问层）见 `.agents/skills/frontend-module-standards/SKILL.md`；聊天链路的服务端侧见 [chat.md](./chat.md)。
 
-Bot 列表和会话栏通过当前账户的 Bot 摘要读取跟进未读数，`bots_changed` 只触发刷新。工作台按 Bot 请求个人跟进消息与检查历史，回复和改期提交事项编号与版本。
+Bot 列表和会话栏通过 Bot 摘要读取议程未读提醒数（`agendaUnread`），`bots_changed` 触发刷新。短期工作台定位为纯只读透明观察窗（仅保留顶栏「自主复查」硬熔断开关、展开检查记录/跳转会话，以及将卡片引用到聊天输入框由对话驱动更新）。
 
 聊天输入框和快捷设置共用 `useProjectSlashCommands`，仅在当前引擎声明 `supportsContextClearing` 时显示内建 `/clear`。
+
+聊天和定时任务的多行输入框共用 `src/shared/utils.ts` 中的 `resizeComposerTextarea`，按行高、内边距和最大高度计算尺寸，保留滚动位置。
 
 ## 技术栈与入口
 
@@ -31,7 +33,9 @@ React 18 + TypeScript + Vite 7（`vite.config.js`，别名 `@` → `src/`，`@sh
 
 聊天消息**不走 Context**：走 `SessionTimelineStore`（框架无关）+ `useSessionStore` 适配器，见 [chat.md](./chat.md) 的四层结构。
 
-composer 的定时卡片同样不走 Context，也不是实时状态：`useScheduledJobs` / `useScheduledMessages` 都是普通拉取，只在创建、删除、切换会话，以及**所在会话的 run 结束时**（`isProcessing` 落沿）重新拉取——仅一次任务跑完已自停用、定时消息已发出，都要靠这次刷新才会从输入框上方消失。
+人设卡片从历史消息读取服务端确认时间，不使用浏览器存储记录应用状态。
+
+输入框上方只展示待发送和发送失败的定时消息，当前会话运行结束时刷新消息。定时任务由任务管理页展示和删除。
 
 审批附言状态既不走 Context 也不进时间线：`src/modules/chat/utils/approvalNoteStatusStore.ts` 是按会话分桶的内存 store（`useSyncExternalStore` 订阅，每会话留 10 条）。`approval_note_status` 帧由 `useChatRealtimeHandlers` 写入（时间线路由动作是 `none`，不建消息行），`chat_subscribed.approvalNoteStatuses` 在订阅时水合；阶段只升不降，`failed` / `cancelled` 是终态、不被重放的旧帧覆盖；用户关掉的状态条只记在本页，其后的非终态更新不再出现。输入框上方横幅在有挂起审批卡或本会话有附言状态时挂载。
 
