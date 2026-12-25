@@ -23,6 +23,7 @@ import {
   createBackgroundTasksStatusMessage,
   createTaskStatusMessage,
 } from '@/modules/providers/shared/background-work/task-status.js';
+import { antigravitySessionTitleService } from '@/modules/providers/services/antigravity-session-title.service.js';
 import type { IProviderRuntime } from '@/shared/interfaces.js';
 import type {
   AcpCardOutcome,
@@ -708,6 +709,9 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
         });
       }) : null;
       cancellation.signal.throwIfAborted();
+      if (catalog) {
+        antigravitySessionTitleService.syncModelAvailability(catalog);
+      }
       const resolvedModel = model && catalog
         ? findCatalogOptionForModelString(model, catalog.OPTIONS)
         : null;
@@ -1883,6 +1887,16 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
           sessionId,
           sessionName: sessionSummary,
           stopReason: 'completed',
+        });
+      }
+      if (!options.unattended && !suppressNotifications && sessionId && capturedSessionId) {
+        void antigravitySessionTitleService.enqueue({
+          appSessionId: sessionId,
+          nativeSessionId: capturedSessionId,
+          workingDirectory: cwd,
+          isNewSession: !providerSessionId,
+          ...(catalog ? { models: catalog } : {}),
+          ...(!providerSessionId ? { initialPrompt: command } : {}),
         });
       }
       settled = true;

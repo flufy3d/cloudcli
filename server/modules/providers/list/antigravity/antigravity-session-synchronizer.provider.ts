@@ -16,6 +16,7 @@ import {
 } from '@/shared/utils.js';
 
 import { SqliteSessionSynchronizer } from '../../shared/sessions/sqlite-session-synchronizer.provider.js';
+import { antigravitySessionTitleService } from '../../services/antigravity-session-title.service.js';
 
 import {
   getAntigravityAcpDataRoot,
@@ -178,8 +179,12 @@ export class AntigravitySessionSynchronizer extends SqliteSessionSynchronizer<An
     const rawTitle = readOptionalString(row.title) ?? null;
     const stripped = rawTitle ? stripBotContextEnvelopeText(rawTitle).trim() : '';
     const title = stripped && !isBotContextPollutedTitle(stripped) ? stripped : null;
-    // Antigravity maintains the summary title itself; it is engine naming.
-    return { name: title, generated: title !== null };
+    // Downgrade Antigravity's native (typically English) summary title to
+    // fallback-only only while CloudCLI's Chinese title generator is active and
+    // healthy for this session; when disabled, when `gemini-helium-low` is
+    // unavailable, or after a generation failure, let the engine title apply.
+    const suppressEngineTitle = antigravitySessionTitleService.shouldSuppressEngineTitle(readOptionalString(row.id));
+    return { name: title, generated: !suppressEngineTitle && title !== null };
   }
 
   /**
