@@ -77,6 +77,15 @@ type GetFullHistoryArgs = {
 const MAX_CACHED_HISTORY_BYTES = 64 * 1024 * 1024;
 const MAX_CACHE_ENTRIES = 8;
 
+/** Serialized row by row: one string for a long history would be tens of megabytes. */
+function estimateRetainedBytes({ messages, ...rest }: FetchHistoryResult): number {
+  let bytes = Buffer.byteLength(JSON.stringify(rest)) * 2;
+  for (const message of messages) {
+    bytes += Buffer.byteLength(JSON.stringify(message)) * 2 + 128;
+  }
+  return bytes;
+}
+
 export function createSessionHistoryCache(
   maxTotalBytes = MAX_CACHED_HISTORY_BYTES,
   maxEntries = MAX_CACHE_ENTRIES,
@@ -156,7 +165,7 @@ export function createSessionHistoryCache(
           mtimeMs: stat.mtimeMs,
           size: stat.size,
           contextWindow,
-          retainedBytes: Buffer.byteLength(JSON.stringify(full)) * 2 + full.messages.length * 128,
+          retainedBytes: estimateRetainedBytes(full),
           full,
         });
         evictOverBudget();
