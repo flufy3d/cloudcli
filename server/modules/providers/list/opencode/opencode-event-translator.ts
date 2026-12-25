@@ -48,6 +48,7 @@ import { readBackgroundLaunch, type OpenCodeBackgroundLaunch } from './opencode-
 import type { OpenCodeEventEnvelope } from './opencode-event-stream.js';
 import { formatOpenCodeToolBlock } from './opencode-tool-output.js';
 import { isOpenCodeQuestionTool, toQuestionCardInput } from './opencode-question.js';
+import { toSessionMcpToolName } from './opencode-session-mcp.js';
 
 const PROVIDER = 'opencode' as const;
 
@@ -404,7 +405,7 @@ export class OpenCodeSessionEventTranslator {
       timestamp,
       provider: PROVIDER,
       kind: 'tool_use',
-      toolName: isQuestion ? 'AskUserQuestion' : engineToolName,
+      toolName: isQuestion ? 'AskUserQuestion' : toSessionMcpToolName(engineToolName) ?? engineToolName,
       toolInput: isQuestion ? toQuestionCardInput(engineToolInput) : engineToolInput,
       toolId: callId,
     });

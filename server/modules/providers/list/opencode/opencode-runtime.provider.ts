@@ -10,8 +10,9 @@
  * (`opencode-prompt-attachments.ts`).
  *
  * One `run()` = ensure the service → create/reuse the provider session
- * anchored to the project directory → apply the permission mode → switch
- * the model (variant = reasoning effort) → POST the prompt → forward
+ * anchored to the project directory → register the session's own MCP servers
+ * (`opencode-session-mcp.ts`) → apply the permission mode and a Bot's
+ * instructions → switch the model (variant = reasoning effort) → POST the prompt → forward
  * translated events until an execution terminal. A `/compact` message takes
  * the same path but POSTs the session's compaction instead of a prompt; the
  * summarization runs as a turn of its own, whose execution terminal ends the run.
@@ -42,9 +43,11 @@ import { notifyRunFailed, notifyRunStopped } from '@/modules/notifications/index
 import type { IProviderRuntime } from '@/shared/interfaces.js';
 import type {
   AnyRecord,
+  ProviderMcpServer,
   ProviderPermissionDecision,
   ProviderRuntimeContext,
   ProviderRuntimeWriter,
+  SessionDynamicMcpServer,
   SideQuestionRequest,
   SideQuestionSink,
 } from '@/shared/types.js';
@@ -74,9 +77,16 @@ import {
   noteEngineSessionEvent,
 } from './opencode-engine-renames.js';
 import { OpenCodeInteractionBridge } from './opencode-interaction-bridge.js';
+import { OpenCodeMcpProvider } from './opencode-mcp.provider.js';
 import { buildOpenCodePromptFiles, buildOpenCodePromptText } from './opencode-prompt-attachments.js';
 import { OpenCodeRunRegistry, OpenCodeTokenBudgetTracker, type OpenCodeActiveRun, type OpenCodeRunSettlement } from './opencode-run-registry.js';
 import { OpenCodeServiceError, OpenCodeServiceSupervisor, connectOpenCodeApiClient, opencodeServiceSupervisor } from './opencode-service.js';
+import {
+  OpenCodeSessionMcpManager,
+  buildOpenCodeSessionMcpServers,
+  describeMissingBotSupport,
+  resolveOpenCodeSessionMcpRules,
+} from './opencode-session-mcp.js';
 import {
   OpenCodeSessionSettingsApplier,
   resolveOpenCodeSessionSettings,
@@ -166,7 +176,13 @@ type RuntimeDependencies = {
   adoptExternalRun?: OpenCodeExternalRunAdopter;
   /** Grace period before an interrupt is assumed to have landed; default 5s. */
   abortSettleGraceMs?: number;
+  /** The MCP servers of the user's OpenCode configuration; default read from disk. */
+  listUserMcpServers?: () => Promise<ProviderMcpServer[]>;
 };
+
+const listUserMcpServersFromConfig = (): Promise<ProviderMcpServer[]> => (
+  new OpenCodeMcpProvider().listServersForScope('user')
+);
 
 /**
  * Builds the runtime wired to the production supervisor and event stream.
@@ -195,6 +211,7 @@ export function createOpenCodeRuntime(dependencies: RuntimeDependencies = {}): I
   const supervisor = dependencies.supervisor ?? new OpenCodeServiceSupervisor();
   const createClient = dependencies.createClient ?? ((endpoint) => new OpenCodeApiClient(endpoint));
   const abortSettleGraceMs = dependencies.abortSettleGraceMs ?? 5_000;
+  const listUserMcpServers = dependencies.listUserMcpServers ?? listUserMcpServersFromConfig;
 
   // Reconnects only boot the service while a run is in flight (runs create
   // their registry entry before awaiting the stream); with nobody chatting a
@@ -223,6 +240,42 @@ export function createOpenCodeRuntime(dependencies: RuntimeDependencies = {}): I
       ?? Promise.reject(new OpenCodeApiError('GET', '/api/shell', 503, 'OpenCode service is not running')),
   });
   const settings = new OpenCodeSessionSettingsApplier();
+
+  /** Whether the engine works for the session: a run or background work. */
+  const hasSessionWork = (sessionId: string): boolean => (
+    Boolean(runs.get(sessionId)) || runs.isBackgroundWorkPending(sessionId)
+  );
+  const sessionMcp = new OpenCodeSessionMcpManager({ isSessionBusy: hasSessionWork });
+
+  /**
+   * Registers the servers only this session may use and returns the rules that
+   * expose them. The injected ones (a Bot's tools) are required. The execution
+   * bridge is not: without its own copy the session keeps the one the user's
+   * configuration registers.
+   */
+  const applySessionMcp = async (
+    activeClient: OpenCodeApiClient,
+    appSessionId: string,
+    directory: string,
+    injected: SessionDynamicMcpServer[],
+  ): Promise<ReturnType<typeof resolveOpenCodeSessionMcpRules>> => {
+    let servers = injected;
+    try {
+      servers = buildOpenCodeSessionMcpServers(appSessionId, injected, await listUserMcpServers());
+    } catch (error) {
+      console.warn('[OpenCode] failed to read the configured MCP servers:', error);
+    }
+    try {
+      await sessionMcp.apply(activeClient, appSessionId, directory, servers);
+    } catch (error) {
+      if (injected.length > 0) {
+        throw error;
+      }
+      console.warn('[OpenCode] failed to register the session MCP servers:', error);
+      servers = [];
+    }
+    return resolveOpenCodeSessionMcpRules(appSessionId, servers);
+  };
   /** App sessions whose pending set is being re-read right now. */
   const reconcilingPending = new Set<string>();
 
@@ -335,6 +388,7 @@ export function createOpenCodeRuntime(dependencies: RuntimeDependencies = {}): I
   });
   supervisor.onExit(() => {
     settings.reset();
+    sessionMcp.reset();
     runs.settleAll({ outcome: 'lost', error: 'The OpenCode service exited while the run was in progress.' });
   });
 
@@ -419,7 +473,7 @@ export function createOpenCodeRuntime(dependencies: RuntimeDependencies = {}): I
     throw new Error(message);
   };
 
-  const run = async (
+  const runTurn = async (
     command: string,
     options: AnyRecord,
     writer: ProviderRuntimeWriter,
@@ -433,6 +487,10 @@ export function createOpenCodeRuntime(dependencies: RuntimeDependencies = {}): I
     const sessionSummary = readOptionalString(options.sessionSummary);
     const userId = writer.userId === undefined || writer.userId === null ? null : String(writer.userId);
     const strictResume = options.strictResume === true;
+    const injectedMcpServers = Array.isArray(options.sessionMcpServers)
+      ? options.sessionMcpServers as SessionDynamicMcpServer[]
+      : [];
+    const botSystemPrompt = readOptionalString(options.botSystemPrompt) ?? null;
     const suppressNotifications = options.suppressNotifications === true;
     const identity: RunIdentity = {
       appSessionId,
@@ -467,6 +525,7 @@ export function createOpenCodeRuntime(dependencies: RuntimeDependencies = {}): I
         // its name forever.
         const created = await activeClient.createSession({ directory: workingDir });
         providerSessionId = created.id;
+        settings.noteCreated(providerSessionId);
         // The writer swallows session_created and persists the provider id.
         writer.setSessionId?.(providerSessionId);
         writer.send(createNormalizedMessage({
@@ -478,7 +537,19 @@ export function createOpenCodeRuntime(dependencies: RuntimeDependencies = {}): I
       } else if (strictResume) {
         await activeClient.getSession(providerSessionId);
       }
-      await settings.apply(activeClient, providerSessionId, resolveOpenCodeSessionSettings(options.permissionMode));
+      const modeSettings = resolveOpenCodeSessionSettings(options.permissionMode);
+      try {
+        const mcpRules = await applySessionMcp(activeClient, appSessionId, workingDir, injectedMcpServers);
+        await settings.apply(activeClient, providerSessionId, {
+          ...modeSettings,
+          permissions: [...modeSettings.permissions, ...mcpRules],
+        });
+        await settings.applyInstructions(activeClient, providerSessionId, botSystemPrompt);
+      } catch (error) {
+        const isBotTurn = injectedMcpServers.length > 0 || botSystemPrompt !== null;
+        const missingSupport = isBotTurn ? describeMissingBotSupport(error) : null;
+        throw missingSupport ? new Error(missingSupport) : error;
+      }
 
       const resolvedModel = await context.resolveResumeModel(appSessionId, readOptionalString(options.model));
       if (resolvedModel) {
@@ -570,6 +641,17 @@ export function createOpenCodeRuntime(dependencies: RuntimeDependencies = {}): I
     bridge.detach(providerSessionId);
     if (failure) {
       throw failure;
+    }
+  };
+
+  const run: IProviderRuntime['run'] = async (command, options, writer, context) => {
+    try {
+      await runTurn(command, options, writer, context);
+    } finally {
+      const appSessionId = readOptionalString(options.sessionId);
+      if (appSessionId) {
+        sessionMcp.release(appSessionId, { immediately: options.residentBetweenTurns === false });
+      }
     }
   };
 
@@ -749,8 +831,8 @@ export function createOpenCodeRuntime(dependencies: RuntimeDependencies = {}): I
   return {
     /** Supports strictResume, full session-work tracking, and confirmed interrupt settlement. */
     supportsTaskExecution: true,
-    /** Current `opencode serve` HTTP API has no per-session transport-level MCP header injection. */
-    supportsCoordinator: false,
+    /** Every session runs its own copy of the execution bridge (see `opencode-session-mcp.ts`). */
+    supportsCoordinator: true,
     run,
     abort,
     /**
@@ -768,9 +850,7 @@ export function createOpenCodeRuntime(dependencies: RuntimeDependencies = {}): I
     getSessionActivity(sessionId: string) {
       return runs.get(sessionId) ? { queued: false, reporting: false } : null;
     },
-    hasSessionWork(sessionId: string): boolean {
-      return Boolean(runs.get(sessionId)) || runs.isBackgroundWorkPending(sessionId);
-    },
+    hasSessionWork,
     permissions: {
       resolve(requestId: string, decision: ProviderPermissionDecision): void {
         bridge.resolve(requestId, decision);

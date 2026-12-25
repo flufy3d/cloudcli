@@ -4,6 +4,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 
 import { sessionsDb } from '@/modules/database/index.js';
+import { stripBotContextEnvelope } from '@/shared/bot-context-envelope.js';
 import { parseFilesInputTag, parseImagesInputTag } from '@/shared/image-attachments.js';
 import type { IProviderSessions } from '@/shared/interfaces.js';
 import type {
@@ -44,6 +45,7 @@ import { readOpenCodeContextUsage } from './opencode-context-usage.js';
 import { buildOpenCodeTextRowKey } from './opencode-event-translator.js';
 import { connectOpenCodeApiClient } from './opencode-service.js';
 import { formatOpenCodeToolBlock } from './opencode-tool-output.js';
+import { toSessionMcpToolName } from './opencode-session-mcp.js';
 import { toClientToolName } from './opencode-subagent.js';
 import { isOpenCodeQuestionTool, toQuestionCardInput } from './opencode-question.js';
 import {
@@ -589,12 +591,13 @@ const toSubagentActivity = (rows: OpenCodeHistoryRow[]): SubagentActivity[] => {
       const isEngineTool = partType === 'tool';
       const state = isEngineTool ? readObjectRecord(partData.state) ?? {} : {};
       const status = readOptionalString(state.status);
+      const engineToolName = readOptionalString(partData.tool) ?? 'Tool';
       const tool: SubagentActivity = {
         kind: 'tool',
         timestamp,
         toolId: readOptionalString(partData.callID) ?? row.part_id ?? undefined,
         toolName: isEngineTool
-          ? readOptionalString(partData.tool) ?? 'Tool'
+          ? toSessionMcpToolName(engineToolName) ?? engineToolName
           : partType === 'patch' ? 'Patch' : 'Agent',
         toolInput: isEngineTool ? state.input ?? partData.input ?? {} : partData,
       };
@@ -844,7 +847,7 @@ export class OpenCodeSessionsProvider implements IProviderSessions {
         ?? readOptionalString(part?.tool)
         ?? 'Tool';
       const isQuestion = isOpenCodeQuestionTool(engineToolName);
-      const toolName = isQuestion ? 'AskUserQuestion' : engineToolName;
+      const toolName = isQuestion ? 'AskUserQuestion' : toSessionMcpToolName(engineToolName) ?? engineToolName;
       const toolId = readOptionalString(raw.callID)
         ?? readOptionalString(raw.toolCallId)
         ?? readOptionalString(part?.id)
@@ -1203,8 +1206,12 @@ export class OpenCodeSessionsProvider implements IProviderSessions {
           ? parseFilesInputTag(parsedImages.text)
           : { text: rawContent, attachments: [] };
         const compactAnnotation = readCompactionAnnotation(partData.compact);
+        // The rows are streamed one by one, so they never pass through the
+        // shared `prepareTranscriptMessages`, which does this for other engines.
+        const botContext = messageRole === 'user' ? stripBotContextEnvelope(parsedFiles.text) : null;
+        const visibleText = botContext?.strippedText ?? parsedFiles.text;
         if (
-          parsedFiles.text.trim()
+          visibleText.trim()
           || parsedImages.attachments.length > 0
           || parsedFiles.attachments.length > 0
         ) {
@@ -1215,7 +1222,8 @@ export class OpenCodeSessionsProvider implements IProviderSessions {
             provider: PROVIDER,
             kind: 'text',
             role: messageRole === 'user' ? 'user' : 'assistant',
-            content: parsedFiles.text,
+            content: visibleText,
+            ...(botContext ? { botContextBadge: botContext.badge } : {}),
             images: parsedImages.attachments.length > 0 ? parsedImages.attachments : undefined,
             files: parsedFiles.attachments.length > 0 ? parsedFiles.attachments : undefined,
             // The live stream never announces this row — it sends fragments
